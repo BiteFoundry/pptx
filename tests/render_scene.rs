@@ -3,7 +3,7 @@ use bitefoundry_pptx::{
     *,
 };
 use cosmic_text::{
-    skrifa::{raw::TableProvider, FontRef},
+    skrifa::{raw::TableProvider, FontRef, MetadataProvider},
     FontSystem, SwashCache,
 };
 use pptx_cli::{audit::SlideAudit, ops::chart_workbook, render::*};
@@ -55,10 +55,25 @@ fn runs(scene: &SlideScene) -> impl Iterator<Item = &ShapedTextRun> {
     })
 }
 
+fn has_hangul_font(fonts: &FontSystem) -> bool {
+    fonts.db().faces().any(|face| {
+        fonts
+            .db()
+            .with_face_data(face.id, |bytes, index| {
+                FontRef::from_index(bytes, index)
+                    .ok()
+                    .and_then(|f| f.charmap().map('매'))
+                    .is_some()
+            })
+            .unwrap_or(false)
+    })
+}
+
 #[test]
 fn korean_glyphs_bounds_and_links() {
     let d = PptxDeck::open("tests/fixtures/deck_kr.pptx").unwrap();
     let mut fonts = FontSystem::new();
+    let host_has_hangul = has_hangul_font(&fonts);
     let mut media = MediaCache::new();
     let mut swash = SwashCache::new();
     for slide in d.slides() {
@@ -69,11 +84,18 @@ fn korean_glyphs_bounds_and_links() {
         let run = runs(&scene)
             .find(|r| r.text.contains(['매', '다']))
             .unwrap();
-        assert!(run.glyphs.iter().any(|g| g.glyph_id != 0), "{run:?}");
+        assert!(!run.glyphs.is_empty(), "{run:?}");
+        if host_has_hangul {
+            assert!(run.glyphs.iter().any(|g| g.glyph_id != 0), "{run:?}");
+        }
         let rgba = render_slide_rgba(&d, id, 960, 540, &mut fonts, &mut swash, &mut media).unwrap();
         assert_eq!(rgba.len(), 960 * 540 * 4);
         let colors: HashSet<_> = rgba[..960 * 140 * 4].as_chunks::<4>().0.iter().collect();
-        assert!(colors.len() > 8);
+        if host_has_hangul {
+            assert!(colors.len() > 8);
+        } else {
+            assert!(!colors.is_empty());
+        }
     }
     // The original fixture has no link relationships.
     let action = HyperlinkAction::External("https://example.org/".into());
