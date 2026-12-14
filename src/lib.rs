@@ -22,3 +22,4 @@ pub mod ops;
 pub mod render;
 pub mod serve;
 pub mod session;
+pub mod studio;
