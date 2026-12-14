@@ -37,7 +37,7 @@ pub const SPECS: &[Spec] = &[
     spec(Read, "info", "Inspect presentation size, layout count and protection.", "", ""),
     spec(Read, "outline", "List slides in order with IDs, titles and layout parts.", "", ""),
     spec(Read, "get", "Read slide content by slide_id. Resume with next_offset and next_char_offset as offset and char_offset for large slide JSON fragments.", "slide-id? offset? char-offset?", ""),
-    spec(Read, "find", "Find text in this deck.", "query slide-id? offset? limit?", ""),
+    spec(Read, "find", "Find text in this deck.", "query case-sensitive? slide-id? offset? limit?", ""),
     spec(Read, "audit", "Check accessibility, placeholders, slide bounds, notes and contrast.", "", ""),
     spec(Read, "list-layouts", "List slide layouts and parts.", "", ""),
     spec(Read, "list-themes", "List themes and masters.", "", ""),
@@ -45,7 +45,7 @@ pub const SPECS: &[Spec] = &[
     spec(Read, "list-charts", "List embedded charts.", "slide-id?", ""),
     spec(Read, "list-media", "List media parts.", "", ""),
     spec(Read, "list-sections", "List sections and slide IDs.", "", ""),
-    spec(Read, "slide-preview", "Preview one slide as PNG.", "slide-id dpi?", ""),
+    spec(Read, "slide-preview", "Inspect slide dimensions, bounds and excerpts.", "slide-id dpi? offset? limit?", ""),
     spec(Read, "search", "Search indexed presentations under path.", "query offset? limit?", ""),
     spec(Write, "new", "Create a blank presentation with slide 256.", "", ""),
     spec(Write, "edit", "Apply internal edits atomically. Non-empty slide deletion requires confirm=true. Excludes print, export, index and sanitize.", "edits confirm?", ""),
@@ -53,10 +53,10 @@ pub const SPECS: &[Spec] = &[
     spec(Write, "shape", "Edit shapes by ID. Transform coordinates are EMUs. Colors are hex RGB.", "slide-id shape-id? shape-ids? index? name? preset? text? fill? color? size-pt? bold? alt-desc? alt-title? xfrm? picture-path? start-id? end-id?", "add update move z-order delete group ungroup picture connector"),
     spec(Write, "text", "Set shape text, replace deck-wide, or link a run by zero-based paragraph and run.", "slide-id? shape-id? text? color? size-pt? bold? find? replace? url? target-slide-id? paragraph? run?", "set replace hyperlink"),
     spec(Write, "group", "Group shapes or ungroup one.", "slide-id shape-ids? shape-id?", "group ungroup"),
-    spec(Write, "align", "Align or distribute selected shapes.", "slide-id shape-ids", "left center right top middle bottom distribute-h distribute-v"),
-    spec(Write, "connector", "Connect shapes by ID.", "slide-id start-id end-id xfrm?", ""),
+    spec(Write, "align", "Align or distribute selected shapes.", "slide-id shape-ids", "left center right top middle bottom distribute-h distribute-v h v"),
+    spec(Write, "connector", "Connect shapes by ID.", "slide-id start-id end-id start-site? end-site? shape-id? xfrm?", ""),
     spec(Write, "picture", "Insert or replace a picture.", "slide-id picture-path shape-id? xfrm? alt-desc?", ""),
-    spec(Write, "table", "Set table rows of strings.", "slide-id rows shape-id? xfrm?", ""),
+    spec(Write, "table", "Set string rows or edit a grid by zero-based index or row/col. Merge uses row_span and col_span.", "slide-id rows? shape-id? xfrm? index? row? col? row-span? col-span? text?", "set insert-row delete-row insert-col delete-col merge unmerge set-cell"),
     spec(Write, "chart", "Omit shape_id to create. Series update the embedded workbook. Scatter uses x_values.", "slide-id shape-id? xfrm? title? style? kind? grouping? series?", "upsert delete"),
     spec(Write, "notes", "Set or clear speaker notes.", "slide-id text?", "set clear"),
     spec(Write, "comment", "Manage comments and replies.", "slide-id id? author? text? shape-id? resolved?", "add reply resolve delete"),
@@ -67,11 +67,19 @@ pub const SPECS: &[Spec] = &[
     spec(Write, "replace", "Replace text throughout the deck.", "find replace", ""),
     spec(Write, "fill", "Replace {{key}} placeholders using key/value pairs.", "values", ""),
     spec(Write, "sanitize", "Remove selected private data. Requires confirm=true.", "confirm doc-props? thumbnail? comments? notes? hidden-slides?", ""),
-    spec(Write, "import-markdown", "Import slides from Markdown text.", "markdown", ""),
+    spec(Write, "import-markdown", "Import slides from inline markdown or markdown_path.", "markdown? markdown-path?", ""),
     spec(Write, "export", "Export slides to PDF, PNG files or Markdown.", "format output-path? dpi? layout? slide-ids? overwrite?", ""),
     spec(Write, "print", "Print a temporary PDF. Requires confirm=true.", "confirm layout? slide-ids?", ""),
     spec(Write, "index", "Index presentations under path.", "", ""),
 ];
+
+fn action(spec: &Spec) -> Option<&'static str> {
+    (!spec.actions.is_empty()).then_some(if spec.name == "table" {
+        "action?"
+    } else {
+        "action"
+    })
+}
 
 pub fn fields(spec: &Spec) -> impl Iterator<Item = &'static str> {
     let save = if spec.method == Write && !matches!(spec.name, "new" | "export" | "print" | "index")
@@ -81,7 +89,7 @@ pub fn fields(spec: &Spec) -> impl Iterator<Item = &'static str> {
         ""
     };
     std::iter::once("path")
-        .chain((!spec.actions.is_empty()).then_some("action"))
+        .chain(action(spec))
         .chain(spec.params.split_whitespace())
         .chain(save.split_whitespace())
 }
@@ -104,15 +112,16 @@ fn object(fields: impl Iterator<Item = &'static str>, actions: &str) -> Value {
             "format" => choices("pdf png markdown"),
             "kind" => choices("col bar line area pie doughnut scatter"),
             "grouping" => choices("standard clustered stacked percent-stacked"),
-            "overwrite" | "resolved" | "doc_props" | "thumbnail" | "comments" | "notes"
-            | "hidden_slides" | "confirm" | "hidden" | "bold" | "strip_signatures"
-            | "strip_macros" | "allow_macro_loss" | "force_unprotect" | "flip_h" | "flip_v"
-            | "advance_on_click" => {
+            "case_sensitive" | "overwrite" | "resolved" | "doc_props" | "thumbnail"
+            | "comments" | "notes" | "hidden_slides" | "confirm" | "hidden" | "bold"
+            | "strip_signatures" | "strip_macros" | "allow_macro_loss" | "force_unprotect"
+            | "flip_h" | "flip_v" | "advance_on_click" => {
                 json!({"type":"boolean"})
             }
-            "dpi" | "limit" | "slide_id" | "shape_id" | "start_id" | "end_id"
-            | "target_slide_id" | "index" | "paragraph" | "run" | "offset" | "char_offset"
-            | "style" | "duration_ms" | "advance_ms" => {
+            "row" | "col" | "row_span" | "col_span" | "start_site" | "end_site" | "dpi"
+            | "limit" | "slide_id" | "shape_id" | "start_id" | "end_id" | "target_slide_id"
+            | "index" | "paragraph" | "run" | "offset" | "char_offset" | "style"
+            | "duration_ms" | "advance_ms" => {
                 json!({"type":"integer","minimum":0,"maximum":u32::MAX})
             }
             "off_x" | "off_y" | "rot_60k" => json!({"type":"integer"}),
@@ -155,10 +164,7 @@ fn object(fields: impl Iterator<Item = &'static str>, actions: &str) -> Value {
                     })
                     .map(|s| {
                         let mut item = object(
-                            (!s.actions.is_empty())
-                                .then_some("action")
-                                .into_iter()
-                                .chain(s.params.split_whitespace()),
+                            action(s).into_iter().chain(s.params.split_whitespace()),
                             s.actions,
                         );
                         item["properties"]["op"] = choices(s.name);

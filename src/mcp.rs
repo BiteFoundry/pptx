@@ -57,11 +57,10 @@ impl McpHandler for PptxMcp {
             let max = self.max_output_chars;
             let name = name.to_owned();
             tokio::task::spawn_blocking(move || {
-                let i = api::TOOLS
-                    .iter()
-                    .position(|t| t.name == name)
+                let op = name
+                    .strip_prefix("pptx_")
                     .ok_or_else(|| McpError::unknown_tool(&name))?;
-                match api::execute(&scope, api::schemas::SPECS[i].name, &raw, max) {
+                match api::execute(&scope, op, &raw, max) {
                     Err(ops::OpsError::BadRequest(message)) => Ok(ToolCallOutput::error(message)),
                     other => other.map_err(Into::into),
                 }

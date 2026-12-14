@@ -8,6 +8,14 @@ use serde_json::Value;
 use std::sync::LazyLock;
 
 pub static TOOLS: LazyLock<Vec<McpToolDef>> = LazyLock::new(schemas::tools);
+pub(crate) fn parse_field(schema: &Value, key: &str, raw: &str) -> Result<Value> {
+    match schema["properties"][key]["type"].as_str() {
+        Some("string") => Ok(Value::String(raw.into())),
+        Some(_) => serde_json::from_str(raw).map_err(bad),
+        None => Err(bad(format!("unknown field {key}"))),
+    }
+}
+
 pub fn execute(scope: &PathScope, name: &str, a: &Value, max: usize) -> Result<ToolCallOutput> {
     let i = schemas::SPECS
         .iter()
