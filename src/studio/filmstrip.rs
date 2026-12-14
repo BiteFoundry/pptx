@@ -441,6 +441,7 @@ mod tests {
         assert_ne!(hidden[line], dragging[line]);
         app.ui.drag_reorder = None;
         app.ui.filmstrip_scroll = 1;
+        app.ui.compact_filmstrip_open = true;
         app.layout = StudioLayout::compute(Rect::new(2, 1, 80, 24), &app.ui);
         let overlay = app.layout.filmstrip_overlay.unwrap();
         let (hits, _) = paint(&app);

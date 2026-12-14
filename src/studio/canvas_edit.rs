@@ -1197,7 +1197,7 @@ fn text_input(app: &mut StudioApp, event: &Event) -> Result<()> {
             let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
             let shift = k.modifiers.contains(KeyModifiers::SHIFT);
             match k.code {
-                Esc => return finish_text(app, app.ui.table_cell.is_none()),
+                Esc => return finish_text(app, true),
                 Enter if ctrl || app.ui.table_cell.is_some() => return finish_text(app, true),
                 Enter => paste = Some("\n".into()),
                 Tab | BackTab if app.ui.table_cell.is_some() => {
@@ -1326,7 +1326,7 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> Result<bool> {
         if let Some(StudioHit::FilmstripSlide(id)) = hit {
             app.select_slide(id);
             app.ui.table_cell = None;
-            app.ui.active_popover = Some(super::RibbonPopover::ContextMenu {
+            app.toggle_menu(super::RibbonPopover::ContextMenu {
                 x: m.column,
                 y: m.row,
                 slide_index: Some(app.current_slide_index()),
@@ -1399,7 +1399,6 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> Result<bool> {
         }
     };
     let id = raw.and_then(|child| shapes.iter().find(|s| owns(s, child)).map(|s| s.id));
-    let previous = app.ui.table_cell;
     app.ui.table_cell = match (hit, raw) {
         (Some(StudioHit::TableCell(i, r, c)), _) => Some((i, r, c)),
         (_, Some(i)) if !app.text_ui && kind.is_none() && !shift => {
@@ -1413,7 +1412,7 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> Result<bool> {
                 select(app, [id]);
             }
             app.ui.selected_shape_id = Some(id);
-            app.ui.active_popover = Some(super::RibbonPopover::ContextMenu {
+            app.toggle_menu(super::RibbonPopover::ContextMenu {
                 x: m.column,
                 y: m.row,
                 slide_index: None,
@@ -1425,17 +1424,19 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> Result<bool> {
     }
     if kind.is_none() {
         if let Some(id) = id {
-            if double && !shift && ids.len() == 1 && active == Some(id) {
-                let target = raw.unwrap();
-                if (app.ui.table_cell.is_some() && app.ui.table_cell == previous)
-                    || matches!(
-                        super::selected_shape(shapes, target).map(|s| s.kind),
-                        Some(ShapeKind::Shape { .. })
-                    )
-                {
-                    begin_text(app, target, (!app.text_ui).then_some(pt))?;
-                    return Ok(true);
-                }
+            let target = raw.unwrap();
+            if !shift
+                && (app.ui.table_cell.is_some()
+                    || (double
+                        && ids.len() == 1
+                        && active == Some(id)
+                        && matches!(
+                            super::selected_shape(shapes, target).map(|s| s.kind),
+                            Some(ShapeKind::Shape { .. })
+                        )))
+            {
+                begin_text(app, target, (!app.text_ui).then_some(pt))?;
+                return Ok(true);
             }
             if shift && ids.remove(&id) {
                 active = ids.last().copied();
@@ -2179,7 +2180,7 @@ mod tests {
         press(&mut app, Tab, KeyModifiers::SHIFT)?;
         assert_eq!(app.ui.table_cell, Some((id, 2, 2)));
         route(&mut app, &Event::Paste("cancel".into()))?;
-        press(&mut app, Esc, KeyModifiers::NONE)?;
+        finish_text(&mut app, false)?;
         app.ui.table_cell = Some((id, 1, 1));
         press(&mut app, Enter, KeyModifiers::NONE)?;
         press(&mut app, Tab, KeyModifiers::NONE)?;

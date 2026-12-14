@@ -53,7 +53,10 @@ pub(super) fn pane_active(view: &StudioFrameView<'_>, id: ActionId) -> bool {
         ToggleReviewDrawer => DrawerKind::Review,
         ToggleAuditDrawer => DrawerKind::Audit,
         ToggleNotesPane => return view.ui.notes_open,
-        ToggleFilmstrip => return view.ui.filmstrip_open,
+        ToggleFilmstrip => {
+            return view.layout.left.width > view.layout.rail_cols
+                || view.layout.filmstrip_overlay.is_some()
+        }
         ToggleTextUi => return view.text_ui,
         _ => return false,
     };
@@ -346,12 +349,39 @@ impl<'a, 'b> Chrome<'a, 'b> {
         value: &str,
         caret: usize,
     ) -> Option<(u16, u16)> {
-        // input_strip needs a mutable cursor. Composition already lives in the draft.
+        if r.is_empty() {
+            return None;
+        }
+        // Keep the editor's cell boundaries while using the same upright face as labels.
         let mut cursor = Editor::new(view.editor.hangul);
         cursor.caret = caret;
-        let (x, y) = self
-            .ctx
-            .input_strip(&mut cursor, value, r, self.area, self.cell, true)?;
+        let start = cursor.scroll_start(value, r.width);
+        let prefix = &value[start..value.floor_char_boundary(caret)];
+        let (x, y) = (r.x + (prefix.width() as u16).min(r.width - 1), r.y);
+        let mut field = r;
+        let line = ratatui::text::Line::raw(&value[start..]);
+        for glyph in line.styled_graphemes(ratatui::style::Style::default()) {
+            let width = glyph.symbol.width() as u16;
+            if width > field.width {
+                break;
+            }
+            let [left, top, w, h] = self.px(columns(&mut field, width));
+            let px = self.size(Primary);
+            let advance = self.ctx.measure_text(glyph.symbol, px, Attrs::new());
+            let pad = ((w - advance) / 2.).floor().max(0.);
+            let size = if advance > w {
+                px * (w - 0.5) / advance
+            } else {
+                px
+            };
+            self.ctx.draw_text(
+                glyph.symbol,
+                [left + pad, top, w - pad, h],
+                size,
+                view.palette.ink,
+                Attrs::new(),
+            );
+        }
         if let Some(pre) = view
             .preedit
             .as_deref()
@@ -536,7 +566,7 @@ pub fn paint_status(
     let layout = if view.active_layout_name.is_empty() {
         ActionId::LayoutGallery.label(ko)
     } else {
-        &view.active_layout_name
+        super::text_ui::layout_label(&view.active_layout_name, ko)
     };
     let width = (bar.width(layout, Secondary) + 3).min(if view.toast.is_some() {
         area.width / 2
@@ -673,6 +703,21 @@ pub fn paint_canvas_stage(
     }
 }
 
+pub(super) fn font_sizes(view: &StudioFrameView<'_>) -> (Vec<u32>, usize) {
+    let mut sizes: Vec<_> = [10, 12, 14, 16, 18, 20, 24, 28, 32, 36, 44, 54, 66]
+        .into_iter()
+        .map(|pt| pt * 100)
+        .collect();
+    let current = selected_style(view)
+        .and_then(|s| s.size_100pt)
+        .unwrap_or(1800);
+    let index = sizes.binary_search(&current).unwrap_or_else(|i| {
+        sizes.insert(i, current);
+        i
+    });
+    (sizes, index)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Choice {
     Action(ActionId),
@@ -680,6 +725,7 @@ pub(super) enum Choice {
     Theme(usize),
     Color(Option<[u8; 3]>),
     Font(String),
+    FontSize(u32),
 }
 
 fn font_grid(area: Rect) -> (u16, u16) {
@@ -760,6 +806,13 @@ pub(super) fn popover_items(
             ToggleFormatDrawer,
         ],
         Menu::Overflow => return overflow_items(view, hits),
+        Menu::FontSizePicker => {
+            return font_sizes(view)
+                .0
+                .into_iter()
+                .map(Choice::FontSize)
+                .collect()
+        }
         Menu::ColorPicker(_) => {
             let colors = [
                 0x202124u32,
@@ -850,6 +903,7 @@ pub(super) fn paint_popover(
         Menu::ShapeGallery => below(ActionId::ShapeGallery),
         Menu::ArrangeMenu => below(ActionId::ArrangeMenu),
         Menu::FontPicker => below(ActionId::FontFamily),
+        Menu::FontSizePicker => below(ActionId::FontSize),
         Menu::ColorPicker(ColorTarget::Text) => below(ActionId::TextColor),
         Menu::ColorPicker(ColorTarget::Fill) => below(ActionId::ShapeFill),
         Menu::ColorPicker(ColorTarget::Outline) => below(ActionId::ShapeOutline),
@@ -859,6 +913,7 @@ pub(super) fn paint_popover(
     let (cell_w, preferred_cols, cell_h) = match menu {
         Menu::LayoutGallery => (26, 3, 3),
         Menu::ThemeGallery => (32, 1, 2),
+        Menu::FontSizePicker => (7, 1, 1),
         Menu::FontPicker => {
             let (width, cols) = font_grid(area);
             (width, cols, 1)
@@ -883,7 +938,13 @@ pub(super) fn paint_popover(
     );
     bar.card(card, false);
     let mut grid = card.inner(Margin::new(1, 1));
-    for (row_index, chunk) in items.chunks(cols as usize).enumerate() {
+    let offset = selection_offset(
+        view.ui.popover_selected / cols as usize,
+        row_count,
+        (grid.height / row_h) as usize,
+        0,
+    );
+    for (row_index, chunk) in items.chunks(cols as usize).enumerate().skip(offset) {
         if grid.is_empty() {
             break;
         }
@@ -897,7 +958,7 @@ pub(super) fn paint_popover(
                 StudioHit::PopoverItem(i)
             };
             bar.register(r, hit);
-            if bar.hover == Some(hit) {
+            if view.ui.popover_selected == i || bar.hover == Some(hit) {
                 bar.pill(r, p.accent_soft_hover);
             }
             match item {
@@ -907,6 +968,9 @@ pub(super) fn paint_popover(
                         paint_action_icon(bar.ctx.surf, bar.px(icon), *id, p.accent);
                     }
                     bar.label(r.inner(Margin::new(1, 0)), id.label(ko), p.ink, Secondary);
+                }
+                Choice::FontSize(sz) => {
+                    bar.center(r, &(*sz as f32 / 100.).to_string(), p.ink, Secondary)
                 }
                 Choice::Font(name) => bar.label(r.inner(Margin::new(1, 0)), name, p.ink, Secondary),
                 Choice::Color(Some([red, green, blue])) => {
@@ -1472,6 +1536,7 @@ pub(super) mod tests {
             Menu::ShapeGallery,
             Menu::ArrangeMenu,
             Menu::FontPicker,
+            Menu::FontSizePicker,
             Menu::ColorPicker(crate::studio::ColorTarget::Fill),
             Menu::Overflow,
             Menu::ContextMenu {
@@ -1501,6 +1566,7 @@ pub(super) mod tests {
                 Menu::ArrangeMenu => assert_eq!(choices.len(), 12),
                 Menu::ContextMenu { x: 5, y: 9, .. } => assert_eq!((card.x, card.y), (5, 9)),
                 Menu::FontPicker => assert!(choices.len() >= 7),
+                Menu::FontSizePicker => assert_eq!(choices.len(), 13),
                 _ => assert!(!choices.is_empty()),
             }
             let context = matches!(menu, Menu::ContextMenu { .. });

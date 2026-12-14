@@ -81,7 +81,7 @@ pub(super) fn findings(view: &StudioFrameView<'_>, width: usize) -> (String, Vec
     };
     let mut lines = vec![];
     for (i, f) in report.findings.iter().enumerate() {
-        let severity = if f.severity == "info" { "ⓘ" } else { "⚠" };
+        let severity = if f.severity == "info" { "[i]" } else { "[!]" };
         let label = if ko { "슬라이드" } else { "Slide" };
         let message = if ko {
             match f.check {

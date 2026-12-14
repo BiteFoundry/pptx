@@ -492,7 +492,8 @@ fn layout(view: &StudioFrameView<'_>, area: Rect, mut draw: impl FnMut(Rect, Stu
         .min(rows.len().saturating_sub(area.height as usize));
     let mut index = 0;
     let mut y = area.y;
-    let mut extra = area.height.saturating_sub(rows.len() as u16);
+    // Leave a bottom inset for the final row of arrange buttons.
+    let mut extra = area.height.saturating_sub(rows.len() as u16 + 1);
     for (i, row) in rows.iter().enumerate() {
         let taller = extra > 0
             && row
@@ -581,6 +582,28 @@ pub(super) fn render_text(
         };
         frame.render_widget(if heading { value } else { value.centered() }, rect);
     });
+}
+
+#[test]
+fn arrange_buttons_fit_docked_drawer() -> Result<()> {
+    let mut app = StudioApp::blank(false, false)?;
+    app.perform_action(ActionId::InsertRect);
+    app.toggle_drawer(super::DrawerKind::Format);
+    let count = fields(&app.frame_view()).into_iter().flatten().count();
+    for (w, h) in [(120, 40), (160, 48)] {
+        app.render_pixel_rgba(Rect::new(0, 0, w, h), (9, 18))
+            .unwrap();
+        let panel = app.layout.right_drawer;
+        assert_eq!(app.layout.canvas.right(), panel.x);
+        for i in [count - 2, count - 1] {
+            let hit = StudioHit::FormatField(i);
+            let r = app.hits.find_rect(|h| *h == hit).unwrap();
+            assert_eq!(r.intersection(panel), r);
+            assert!(r.bottom() < panel.bottom());
+            assert_eq!(app.hits.hit(r.right() - 1, r.bottom() - 1), Some(hit));
+        }
+    }
+    Ok(())
 }
 
 #[test]
