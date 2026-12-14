@@ -1,0 +1,20 @@
+{
+  "name": "@bitefoundry/pptx-win32-arm64",
+  "version": "0.1.0",
+  "description": "Prebuilt pptx binary for win32-arm64",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BiteFoundry/pptx.git",
+    "directory": "npm/pptx-win32-arm64"
+  },
+  "license": "MIT",
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "files": [
+    "bin"
+  ]
+}

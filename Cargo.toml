@@ -1,0 +1,57 @@
+[package]
+name = "pptx-cli"
+version = "0.1.0"
+edition = "2021"
+description = "ISO/IEC 29500 (.pptx/.pptm) terminal presentation workspace with CLI, HTTP API and MCP"
+license = "MIT"
+repository = "https://github.com/BiteFoundry/pptx"
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/pptx-{ version }-{ target }.{ archive-format }"
+pkg-fmt = "tgz"
+bin-dir = "pptx{ binary-ext }"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+
+[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
+pkg-fmt = "zip"
+
+[lib]
+name = "pptx_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pptx"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+bitefoundry-mcp = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.14.0" }
+bitefoundry-runtime = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.14.0", default-features = false, features = ["cli"] }
+bitefoundry-serve = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.14.0", features = ["mcp"] }
+bitefoundry-pptx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.16.0", features = ["serde"] }
+bitefoundry-xlsx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.16.0", default-features = false }
+clap = { version = "4", features = ["derive"] }
+same-file = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
+
+[profile.ci]
+inherits = "dev"
+opt-level = 0
+debug = 0
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

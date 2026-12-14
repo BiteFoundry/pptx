@@ -1,0 +1,9 @@
+/target/
+/node_modules/
+/dist/
+/npm/*/bin/
+/bin/*.exe
+/release-staging/
+/npm/*/LICENSE
+*.tgz
+npm-debug.log*

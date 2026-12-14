@@ -1,0 +1,23 @@
+{
+  "name": "@bitefoundry/pptx-linux-arm64",
+  "version": "0.1.0",
+  "description": "Prebuilt pptx binary for linux-arm64",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BiteFoundry/pptx.git",
+    "directory": "npm/pptx-linux-arm64"
+  },
+  "license": "MIT",
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "files": [
+    "bin"
+  ]
+}
