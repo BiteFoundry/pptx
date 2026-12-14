@@ -99,7 +99,6 @@ pub struct StudioApp {
     pub ui: StudioUiState,
     pub right_drawer: Option<RightDrawerState>,
     pub manip: DirectManipState,
-    pub print_temps: Vec<tempfile::TempPath>,
     pub text_ui: bool,
     pub quit: bool,
     pub toasts: ToastQueue,
@@ -165,7 +164,6 @@ impl StudioApp {
             dirty: false,
             right_drawer: None,
             manip: Default::default(),
-            print_temps: Vec::new(),
             ui: StudioUiState {
                 ko,
                 selected_slide_id,
@@ -1444,7 +1442,7 @@ mod tests {
             app.render_pixel_rgba(narrow, cell).unwrap();
             app.cancel_inline_edit();
         }
-        assert!(app.print_temps.is_empty());
+        assert!(matches!(app.ui.edit_mode, EditMode::Normal));
         Ok(())
     }
 

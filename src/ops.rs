@@ -138,14 +138,23 @@ fn chart_cells(series: &[ChartSeriesData], scatter: bool) -> BTreeMap<CellCoord,
     cells
 }
 
-fn reference_sheet(n: &xml_util::Element) -> Option<&str> {
+fn reference_sheet(n: &xml_util::Element) -> Option<String> {
     if n.name == "f" {
-        return n
-            .text
-            .rsplit_once('!')
-            .map(|(sheet, _)| sheet.trim_matches('\''));
+        return n.text.rsplit_once('!').map(|(sheet, _)| {
+            sheet
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+                .unwrap_or(sheet)
+                .replace("''", "'")
+        });
     }
     n.children.iter().find_map(reference_sheet)
+}
+
+#[test]
+fn chart_sheet_preserves_escaped_edge_quotes() {
+    let xml = xml_util::parse("<root><f>'''Q''1'''!$A$1</f></root>").unwrap();
+    assert_eq!(reference_sheet(&xml).as_deref(), Some("'Q'1'"));
 }
 
 pub fn chart_workbook(
@@ -173,7 +182,7 @@ pub fn chart_workbook(
                 .map_err(bad)?,
         )?;
         if let Some(name) = reference_sheet(&root) {
-            sheet = name.replace("''", "'")
+            sheet = name
         }
         // Only clear obsolete cells that still match the previous cache. Imported
         // workbooks can have unrelated data or formulas outside the new series.

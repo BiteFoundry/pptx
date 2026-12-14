@@ -71,12 +71,14 @@ impl CommandFactory for Cli {
             .arg(
                 Arg::new("root")
                     .long("root")
+                    .help("Restrict input and output paths to this directory")
                     .global(true)
                     .value_parser(clap::value_parser!(PathBuf)),
             )
             .arg(
                 Arg::new("max-output-chars")
                     .long("max-output-chars")
+                    .help("Limit each tool response to this many characters")
                     .global(true)
                     .value_parser(clap::value_parser!(usize)),
             )

@@ -212,8 +212,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-opc"
-version = "0.16.0"
-source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.16.0#3ca6e72173055ccf5872544d306b058bb18cebe6"
+version = "0.17.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.17.0#a9e1a2a4c3fe0a9a971e1dc01573846e262f3fbb"
 dependencies = [
  "quick-xml",
  "zip",
@@ -237,8 +237,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-pptx"
-version = "0.16.0"
-source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.16.0#3ca6e72173055ccf5872544d306b058bb18cebe6"
+version = "0.17.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.17.0#a9e1a2a4c3fe0a9a971e1dc01573846e262f3fbb"
 dependencies = [
  "bitefoundry-opc",
  "quick-xml",
@@ -325,8 +325,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-xlsx"
-version = "0.16.0"
-source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.16.0#3ca6e72173055ccf5872544d306b058bb18cebe6"
+version = "0.17.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.17.0#a9e1a2a4c3fe0a9a971e1dc01573846e262f3fbb"
 dependencies = [
  "bitefoundry-opc",
  "quick-xml",
@@ -1813,7 +1813,7 @@ checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
 
 [[package]]
 name = "pptx-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "arboard",

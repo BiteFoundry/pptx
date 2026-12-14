@@ -83,18 +83,17 @@ fn submit(app: &mut StudioApp, state: &ExportDialogState, save_pdf: bool) -> Res
     } else {
         FORMATS[state.format_idx]
     };
+    if app.read_only {
+        return Err(bad("Writes disabled by --read-only"));
+    }
     if action == ActionId::PrintDeck {
-        app.print_temps
-            .push(export::print_deck_pdf(deck, &options)?);
+        export::print_deck_pdf(deck, &options)?;
         return Ok(if app.ui.ko {
             "OS 인쇄 스풀러로 전송함"
         } else {
             "Sent to OS print spooler"
         }
         .into());
-    }
-    if app.read_only {
-        return Err(bad("Writes disabled by --read-only"));
     }
     let output = if state.output_path.is_empty() {
         default_path(state.format_idx)

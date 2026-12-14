@@ -482,7 +482,7 @@ fn chart_cache_and_embedded_sheet_change_together() {
         (bytes, c, cell("C2"), cell("B3"), cell("A2"))
     };
     chart(
-        json!({"kind":"line","series":[{"name":"A","categories":["봄","여름"],"values":[2.5,4]},{"name":"B","categories":["봄","여름"],"values":[6,7]}]}),
+        json!({"kind":"line","xfrm":{"ext_cx":4100000,"off_y":8500},"series":[{"name":"A","categories":["봄","여름"],"values":[2.5,4]},{"name":"B","categories":["봄","여름"],"values":[6,7]}]}),
     );
     let (initial, c, second, tail, _) = read();
     assert_eq!(second, CellValue::Number(6.));
@@ -515,7 +515,13 @@ fn chart_cache_and_embedded_sheet_change_together() {
     assert_eq!(c.series[0].values, [Some(42.)]);
     assert_eq!(second, CellValue::Empty);
     assert_eq!(tail, CellValue::Empty);
-    chart(json!({"shape_id":id,"title":"Renamed"}));
+    chart(json!({"shape_id":id,"title":"Renamed","xfrm":{"off_x":9000}}));
+    let deck = PptxDeck::open(root.join("a.pptx")).unwrap();
+    let bounds = deck.shapes(256).unwrap()[0].raw_xfrm.unwrap();
+    assert_eq!(
+        (bounds.off_x, bounds.off_y, bounds.ext_cx),
+        (9000, 8500, 4100000)
+    );
     let (title, c, ..) = read();
     assert_eq!(c.title.as_deref(), Some("Renamed"));
     assert_eq!(title, changed);
@@ -996,6 +1002,123 @@ async fn markdown_export_and_index_search_across_transports() -> anyhow::Result<
         assert_eq!(hits["total"], 1);
         assert_eq!(hits["hits"][0]["slide_id"], 257);
         assert_eq!(hits["hits"][0]["file_name"], "a.pptx");
+    }
+    Ok(())
+}
+
+#[test]
+fn update_styles_connector_and_table_preserves_existing_content() -> anyhow::Result<()> {
+    use bitefoundry_pptx::{ColorSpec, FillSpec, ShapeKind};
+    let dir = blank_dir();
+    call(
+        dir.path(),
+        "edit",
+        json!({"path":"a.pptx","edits":[
+            {"op":"shape","action":"add","slide_id":256,"text":"first\nsecond"},
+            {"op":"shape","action":"update","slide_id":256,"shape_id":2,"bold":true,"color":"112233","size_pt":27},
+            {"op":"shape","action":"add","slide_id":256,"text":"end"},
+            {"op":"shape","action":"connector","slide_id":256,"start_id":2,"end_id":3,"start_site":1,"end_site":2},
+            {"op":"shape","action":"update","slide_id":256,"shape_id":4,"color":"112233"},
+            {"op":"table","slide_id":256,"rows":[["x"]],"xfrm":{"off_x":123,"ext_cx":8000000,"ext_cy":2000000}},
+            {"op":"table","slide_id":256,"shape_id":5,"rows":[["a","b"],["c","d"]],"xfrm":{"off_y":987}}
+        ]}),
+    );
+    let deck = PptxDeck::open(dir.path().join("a.pptx"))?;
+    let shapes = deck.shapes(256)?;
+    let color = FillSpec::Solid(ColorSpec::Srgb([17, 34, 51], vec![]));
+    let ShapeKind::Shape {
+        text: Some(text), ..
+    } = &shapes[0].kind
+    else {
+        panic!()
+    };
+    assert_eq!(text.paragraphs.len(), 2);
+    for (p, expected) in text.paragraphs.iter().zip(["first", "second"]) {
+        let r = &p.runs[0];
+        assert_eq!(r.text, expected);
+        assert_eq!(r.style.fill.as_ref(), Some(&color));
+        assert_eq!((r.style.size_100pt, r.style.bold), (Some(2700), Some(true)));
+    }
+    let ShapeKind::Connector {
+        line: Some(line),
+        start_cxn,
+        end_cxn,
+        ..
+    } = &shapes[2].kind
+    else {
+        panic!()
+    };
+    assert_eq!(line.fill, color);
+    assert_eq!((*start_cxn, *end_cxn), (Some((2, 1)), Some((3, 2))));
+    let t = shapes[3].raw_xfrm.unwrap();
+    assert_eq!(
+        (t.off_x, t.off_y, t.ext_cx, t.ext_cy),
+        (123, 987, 8000000, 2000000)
+    );
+    let tables = deck.tables(256)?;
+    assert_eq!(tables[0].1.cols_emu, [4000000, 4000000]);
+    assert!(tables[0].1.rows.iter().all(|r| r.height_emu == 1000000));
+    Ok(())
+}
+
+#[test]
+fn compact_write_result_and_outline_pages() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let scope = PathScope::new(Some(dir.path()))?;
+    let args = json!({"path":"budget.pptx"});
+    let compact = json!({"ok":true,"truncated":true});
+    let min = compact.to_string().len();
+    assert!(api::execute(&scope, "new", &args, min - 1).is_err());
+    assert!(!dir.path().join("budget.pptx").exists());
+    let out = api::execute(&scope, "new", &args, min)?;
+    assert_eq!(out.structured_content, Some(compact));
+    assert_eq!(out.text.len(), min);
+    api::execute(
+        &scope,
+        "slide",
+        &json!({"path":"budget.pptx","action":"add"}),
+        100,
+    )?;
+    let slides = api::execute(&scope, "outline", &args, 10000)?
+        .structured_content
+        .unwrap()["slides"]
+        .clone();
+    let limit = json!({"slides":[slides[0]],"truncated":true})
+        .to_string()
+        .chars()
+        .count();
+    let page = api::execute(&scope, "outline", &args, limit)?
+        .structured_content
+        .unwrap();
+    assert_eq!(page, json!({"slides":[slides[0]],"truncated":true}));
+    let next = api::execute(
+        &scope,
+        "outline",
+        &json!({"path":"budget.pptx","offset":1}),
+        10000,
+    )?
+    .structured_content
+    .unwrap();
+    assert_eq!(next["slides"], json!([slides[1]]));
+    let error = api::execute(
+        &scope,
+        "export",
+        &json!({"path":"budget.pptx","format":"markdown"}),
+        min,
+    )
+    .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("raise --max-output-chars or pass output_path"));
+    for name in ["pptx_print", "pptx_edit", "pptx_sanitize", "pptx_slide"] {
+        assert!(
+            api::TOOLS
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap()
+                .annotations
+                .destructive_hint
+        );
     }
     Ok(())
 }

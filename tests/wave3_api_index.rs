@@ -47,6 +47,38 @@ fn legacy(path: &Path) -> anyhow::Result<()> {
 }
 
 #[test]
+fn legacy_index_is_read_only_until_rebuilt() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path();
+    let path = root.join("index.db");
+    fs::write(root.join("매출.pptx"), KR)?;
+    let mut db = index::open_index_rw(&path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+    }
+    assert_eq!(index::index_root(&mut db, root)?.added, 1);
+    db.execute_batch("ALTER TABLE sources DROP COLUMN slide_index")?;
+    drop(db);
+    let original = fs::read(&path)?;
+    let ro = index::open_index_ro(&path)?.unwrap();
+    let hit = &index::quick_open(&ro, root, "매출", 1)?[0];
+    assert_eq!((hit.slide_id, hit.slide_index), (Some(256), None));
+    drop(ro);
+    assert_eq!(fs::read(&path)?, original);
+    let mut db = index::open_index_rw(&path)?;
+    assert_eq!(index::index_root(&mut db, root)?.added, 1);
+    assert_eq!(index::index_root(&mut db, root)?.unchanged, 1);
+    let ro = index::open_index_ro(&path)?.unwrap();
+    assert_eq!(
+        index::quick_open(&ro, root, "매출", 1)?[0].slide_index,
+        Some(0)
+    );
+    Ok(())
+}
+
+#[test]
 fn live_fts_and_incremental_refresh() -> anyhow::Result<()> {
     let tmp = tempdir()?;
     let root = tmp.path();
@@ -174,7 +206,10 @@ fn only_writers_quarantine_and_wal_readers_see_commits() -> anyhow::Result<()> {
     let root = tmp.path();
     let path = root.join("index #%.db");
     fs::write(&path, b"corrupt index")?;
-    assert!(index::open_index_ro(&path).is_err());
+    assert!(index::open_index_ro(&path)
+        .unwrap_err()
+        .to_string()
+        .contains("run pptx index . to rebuild"));
     assert_eq!(fs::read(&path)?, b"corrupt index");
     let mut writer = index::open_index_rw(&path)?;
     assert!(root.read_dir()?.any(|f| f

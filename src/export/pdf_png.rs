@@ -37,7 +37,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
 };
-use tempfile::{NamedTempFile, TempPath};
+use tempfile::NamedTempFile;
 
 pub(super) fn selected<'a>(
     deck: &'a PptxDeck,
@@ -112,14 +112,21 @@ fn path(cmds: &[PathCmd]) -> Option<geom::Path> {
     p.finish()
 }
 
-fn rect([x, y, w, h]: [f32; 4]) -> geom::Path {
+fn rect([x, y, w, h]: [f32; 4]) -> Option<geom::Path> {
+    if w <= 0. || h <= 0. || ![x, y, w, h].into_iter().all(f32::is_finite) {
+        return None;
+    }
     let mut p = PathBuilder::new();
-    p.push_rect(Rect::from_xywh(x, y, w.max(0.), h.max(0.)).unwrap());
-    p.finish().unwrap()
+    p.push_rect(Rect::from_xywh(x, y, w, h)?);
+    p.finish()
+}
+
+fn normalized(v: f32) -> NormalizedF32 {
+    NormalizedF32::new(v.clamp(0., 1.)).unwrap_or(NormalizedF32::ONE)
 }
 
 fn alpha(a: u8) -> NormalizedF32 {
-    NormalizedF32::new(a as f32 / 255.).unwrap()
+    normalized(a as f32 / 255.)
 }
 
 fn solid([r, g, b, a]: Color) -> Fill {
@@ -141,7 +148,7 @@ fn fill(ink: &SceneFill) -> Option<Fill> {
     let stops = stops
         .iter()
         .map(|&(t, [r, g, b, a])| Stop {
-            offset: NormalizedF32::new(t).unwrap(),
+            offset: normalized(t),
             color: rgb::Color::new(r, g, b).into(),
             opacity: alpha(a),
         })
@@ -376,42 +383,53 @@ impl PdfFonts {
     }
 }
 
-fn image(deck: &PptxDeck, part: &str) -> Result<Image> {
-    let bytes = deck.package().read_part(part).map_err(bad)?;
+fn image(deck: &PptxDeck, part: &str) -> Option<Image> {
+    if part.is_empty() {
+        return None;
+    }
+    let bytes = deck.package().read_part(part).ok()?;
+    // Krilla defers decoding until document finish. Validate the full stream
+    // with the raster decoder's header and allocation limits first.
+    let pix = render::decode(&bytes)?;
     if bytes.starts_with(&[0xff, 0xd8]) {
-        Image::from_jpeg(bytes.into(), true).map_err(bad)
-    } else if bytes.starts_with(b"\x89PNG") {
-        Image::from_png(bytes.into(), true).map_err(bad)
+        Image::from_jpeg(bytes.into(), true).ok()
     } else {
-        let mut media = MediaCache::new();
-        let pix = media
-            .get(deck, 0, part)
-            .pixmap
-            .as_ref()
-            .ok_or_else(|| bad(format!("Unsupported image {part}")))?;
-        Image::from_png(pix.encode_png().map_err(bad)?.into(), true).map_err(bad)
+        Image::from_png(pix.encode_png().ok()?.into(), true).ok()
     }
 }
 
 fn draw_image(
     surface: &mut Surface<'_>,
-    image: Image,
+    image: Option<Image>,
     r: [f32; 4],
     crop: Option<CropRect>,
     opacity: f32,
 ) {
     let [x, y, w, h] = r;
+    let Some(frame) = rect(r) else {
+        return;
+    };
+    let Some(image) = image else {
+        surface.set_stroke(None);
+        surface.set_fill(Some(solid([233, 238, 244, 255])));
+        surface.draw_path(&frame);
+        if let Some(dash) = rect([x + w * 0.3, y + h * 0.47, w * 0.4, h * 0.06]) {
+            surface.set_fill(Some(solid([163, 176, 192, 255])));
+            surface.draw_path(&dash);
+        }
+        return;
+    };
     let c = crop.unwrap_or_default();
     let [l, t, right, bottom] = [c.left, c.top, c.right, c.bottom].map(|v| v as f32 / 100000.);
     let Some(size) = Size::from_wh(w / (1. - l - right), h / (1. - t - bottom)) else {
         return;
     };
-    surface.push_clip_path(&rect(r), &FillRule::NonZero);
+    surface.push_clip_path(&frame, &FillRule::NonZero);
     surface.push_transform(&Transform::from_translate(
         x - l * size.width(),
         y - t * size.height(),
     ));
-    surface.push_opacity(NormalizedF32::new(opacity).unwrap());
+    surface.push_opacity(normalized(opacity));
     surface.draw_image(image, size);
     surface.pop();
     surface.pop();
@@ -423,22 +441,31 @@ fn replay(
     scene: &SlideScene,
     deck: &PptxDeck,
     fonts: &mut PdfFonts,
+    images: &mut HashMap<String, Option<Image>>,
 ) -> Result<()> {
     // Surface requires balanced pushes, even when a resource fails to load.
-    let mut depth = 0;
+    let mut pushed = Vec::new();
     let result = scene.ops.iter().try_for_each(|op| {
         match op {
             SceneOp::PushTransform(m) => {
                 surface.push_transform(&transform(*m));
-                depth += 1;
+                pushed.push(true);
             }
-            SceneOp::PushClip(r) => {
-                surface.push_clip_path(&rect(*r), &FillRule::NonZero);
-                depth += 1;
+            SceneOp::PushClip(_) | SceneOp::PushClipPath(_) => {
+                let clip = match op {
+                    SceneOp::PushClip(r) => rect(*r),
+                    SceneOp::PushClipPath(cmds) => path(cmds),
+                    _ => unreachable!(),
+                };
+                pushed.push(clip.is_some());
+                if let Some(p) = clip {
+                    surface.push_clip_path(&p, &FillRule::NonZero);
+                }
             }
             SceneOp::PopClip | SceneOp::PopTransform => {
-                surface.pop();
-                depth -= 1;
+                if pushed.pop() == Some(true) {
+                    surface.pop();
+                }
             }
             SceneOp::FillPath {
                 path: cmds,
@@ -491,14 +518,17 @@ fn replay(
                 opacity,
             } => draw_image(
                 surface,
-                image(deck, media_part)?,
+                images
+                    .entry(media_part.clone())
+                    .or_insert_with(|| image(deck, media_part))
+                    .clone(),
                 *rect_pt,
                 *src_crop,
                 *opacity,
             ),
             SceneOp::DrawText { runs, .. } => {
                 surface.set_stroke(None);
-                for run in runs {
+                for run in runs.iter().filter(|r| !r.glyphs.is_empty()) {
                     surface.set_fill(Some(solid(run.color)));
                     fonts.glyphs(surface, run.baseline, &run.glyphs, &run.text)?;
                     let [x, y] = run.baseline;
@@ -506,12 +536,14 @@ fn replay(
                     let right = run.glyphs.iter().map(|g| g.x + g.w).fold(left, f32::max);
                     for (enabled, dy) in [(run.underline, 0.1), (run.strike, -0.3)] {
                         if enabled && right > left {
-                            surface.draw_path(&rect([
+                            if let Some(p) = rect([
                                 x + left,
                                 y + dy * run.size_pt,
                                 right - left,
                                 run.size_pt / 18.,
-                            ]));
+                            ]) {
+                                surface.draw_path(&p);
+                            }
                         }
                     }
                 }
@@ -519,7 +551,7 @@ fn replay(
         }
         Ok(())
     });
-    for _ in 0..depth {
+    for _ in pushed.into_iter().filter(|v| *v) {
         surface.pop();
     }
     result
@@ -570,6 +602,7 @@ pub fn export_pdf(
         (612., 792.)
     };
     let mut fonts = PdfFonts::new(FontSystem::new())?;
+    let mut images = HashMap::new();
     let mut doc = Document::new();
     let mut outline = Outline::new();
     let targets: HashMap<_, _> = slides
@@ -603,10 +636,10 @@ pub fn export_pdf(
             fonts.record_families(&inherit, &shapes);
             let scene = SlideScene::from_parts(deck, id, &mut fonts.system, &inherit, &shapes)?;
             let tx = tile(layout, slot, w, h);
-            let frame = rect([0., 0., w, h]);
+            let frame = rect([0., 0., w, h]).ok_or_else(|| bad("Invalid slide dimensions"))?;
             surface.push_transform(&tx);
             surface.push_clip_path(&frame, &FillRule::NonZero);
-            let result = replay(&mut surface, &scene, deck, &mut fonts);
+            let result = replay(&mut surface, &scene, deck, &mut fonts, &mut images);
             surface.pop();
             if layout != PdfLayout::Deck {
                 surface.set_fill(None);
@@ -796,9 +829,20 @@ pub fn export_pngs(
         return Err(bad("Select at least one slide"));
     }
     let dpi = options.dpi;
+    if !(1..=600).contains(&dpi) {
+        return Err(bad("PNG dpi must be 1..=600"));
+    }
     let size = &deck.summary().slide_size;
     let px = |emu: i64| (emu as f64 / 914400. * dpi as f64).round() as u32;
     let (width_px, height_px) = (px(size.cx_emu), px(size.cy_emu));
+    if width_px > 16_384
+        || height_px > 16_384
+        || u64::from(width_px) * u64::from(height_px) > 64_000_000
+    {
+        return Err(bad(
+            "PNG exceeds 16384 pixels per side or 64000000 pixels total; lower dpi",
+        ));
+    }
     let rows = band_rows(width_px, height_px)?;
     let single = slides.len() == 1
         && output_dir
@@ -856,11 +900,42 @@ pub fn export_pngs(
     })
 }
 
-/// Retain the returned path while the desktop print handler reads the PDF.
-pub fn print_deck_pdf(deck: &PptxDeck, options: &ExportOptions) -> Result<TempPath> {
+/// Keep the file available for asynchronous print handlers after the CLI exits.
+pub fn print_deck_pdf(deck: &PptxDeck, options: &ExportOptions) -> Result<PathBuf> {
+    let dir = std::env::temp_dir().join("pptx-cli-print");
+    let pdf = spool_pdf(deck, options, &dir)?;
+    desktop::print_pdf(&pdf).map_err(bad)?;
+    Ok(pdf)
+}
+
+fn spool_pdf(deck: &PptxDeck, options: &ExportOptions, dir: &Path) -> Result<PathBuf> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.recursive(true).create(dir)?;
+    if !fs::symlink_metadata(dir)?.is_dir() {
+        return Err(bad("Invalid print spool directory"));
+    }
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("pptx-print-")
+            && name.ends_with(".pdf")
+            && entry.metadata().is_ok_and(|m| {
+                m.is_file()
+                    && m.modified().is_ok_and(|t| {
+                        t.elapsed()
+                            .is_ok_and(|age| age > std::time::Duration::from_secs(3600))
+                    })
+            })
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
     let path = tempfile::Builder::new()
+        .prefix("pptx-print-")
         .suffix(".pdf")
-        .tempfile()?
+        .tempfile_in(dir)?
         .into_temp_path();
     export_pdf(
         deck,
@@ -870,8 +945,31 @@ pub fn print_deck_pdf(deck: &PptxDeck, options: &ExportOptions) -> Result<TempPa
             ..options.clone()
         },
     )?;
-    desktop::print_pdf(&path).map_err(bad)?;
-    Ok(path)
+    path.keep().map_err(|e| e.error.into())
+}
+
+#[test]
+fn spool_survives_return_and_expires_only_old_print_jobs() -> anyhow::Result<()> {
+    use std::time::{Duration, SystemTime};
+    let dir = tempfile::tempdir()?;
+    let deck = PptxDeck::blank()?;
+    let spool = || spool_pdf(&deck, &Default::default(), dir.path());
+    let first = spool()?;
+    assert!(first
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("pptx-print-"));
+    assert!(fs::read(&first)?.starts_with(b"%PDF-"));
+    let old = SystemTime::now() - Duration::from_secs(3700);
+    let unrelated = dir.path().join("other.pdf");
+    fs::File::create(&unrelated)?.set_modified(old)?;
+    let expired = dir.path().join("pptx-print-old.pdf");
+    fs::File::create(&expired)?.set_modified(old)?;
+    let second = spool()?;
+    assert_ne!(first, second);
+    assert!(first.exists() && second.exists() && unrelated.exists() && !expired.exists());
+    Ok(())
 }
 
 #[test]
