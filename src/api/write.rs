@@ -13,7 +13,18 @@ use bitefoundry_pptx::{
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
-use std::{fs, path::Path};
+use std::{fs, io::Read, path::Path};
+
+fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(bad(format!("input exceeds {limit} bytes")));
+    }
+    Ok(bytes)
+}
 
 fn get<T: DeserializeOwned>(a: &Value, key: &str) -> Result<T> {
     serde_json::from_value(a[key].clone()).map_err(|e| bad(format!("{key}: {e}")))
@@ -36,13 +47,17 @@ fn fill(s: &str) -> Result<FillSpec> {
     }
 }
 
-fn body(a: &Value) -> Result<TextBody> {
-    let style = TextStyle {
+fn style(a: &Value) -> Result<TextStyle> {
+    Ok(TextStyle {
         fill: a["color"].as_str().map(fill).transpose()?,
         size_100pt: a["size_pt"].as_f64().map(|v| (100. * v).round() as u32),
         bold: a["bold"].as_bool(),
         ..Default::default()
-    };
+    })
+}
+
+fn body(a: &Value) -> Result<TextBody> {
+    let style = style(a)?;
     let paragraphs = get::<String>(a, "text")?
         .split('\n')
         .map(|line| TextParagraph {
@@ -123,7 +138,7 @@ fn shape(scope: &PathScope, deck: &PptxDeck, action: &str, a: &Value) -> Result<
         },
         "picture" => {
             let path = scope.resolve(&get::<String>(a, "picture_path")?)?;
-            let bytes = fs::read(path)?;
+            let bytes = read_bounded(&path, 64 * 1024 * 1024)?;
             if let Some(shape_id) = get(a, "shape_id")? {
                 UpdatePicture {
                     slide_id,
@@ -207,6 +222,20 @@ fn shape(scope: &PathScope, deck: &PptxDeck, action: &str, a: &Value) -> Result<
                 }
                 if a.get("text").is_some() {
                     *text = Some(Box::new(body(a)?))
+                } else if let Some(body) = text {
+                    let patch = style(a)?;
+                    for run in body.paragraphs.iter_mut().flat_map(|p| &mut p.runs) {
+                        run.style.bold = patch.bold.or(run.style.bold);
+                        run.style.size_100pt = patch.size_100pt.or(run.style.size_100pt);
+                        if let Some(f) = &patch.fill {
+                            run.style.fill = Some(f.clone());
+                        }
+                    }
+                }
+            }
+            if let ShapeKind::Connector { line, .. } = &mut s.kind {
+                if let Some(c) = a["color"].as_str() {
+                    line.get_or_insert_with(Default::default).fill = fill(c)?;
                 }
             }
             if action == "connector" {
@@ -235,6 +264,21 @@ fn shape(scope: &PathScope, deck: &PptxDeck, action: &str, a: &Value) -> Result<
             }
         }
     })
+}
+
+fn frame_transform(
+    deck: &PptxDeck,
+    slide_id: u32,
+    shape_id: Option<u32>,
+    a: &Value,
+) -> Result<Transform2D> {
+    let base = if let Some(id) = shape_id {
+        let s = find(deck.shapes(slide_id)?, id).ok_or_else(|| bad("shape not found"))?;
+        s.raw_xfrm.or(s.effective_xfrm)
+    } else {
+        None
+    };
+    transform(a, base)
 }
 
 fn chart(deck: &PptxDeck, action: &str, a: &Value) -> Result<PptxEdit> {
@@ -302,7 +346,7 @@ fn chart(deck: &PptxDeck, action: &str, a: &Value) -> Result<PptxEdit> {
         payload.series = Some(series);
     }
     let xfrm = if shape_id.is_none() || a.get("xfrm").is_some() {
-        Some(transform(a, None)?)
+        Some(frame_transform(deck, slide_id, shape_id, a)?)
     } else {
         None
     };
@@ -372,19 +416,15 @@ fn align(deck: &PptxDeck, a: &Value) -> Result<Vec<PptxEdit>> {
 fn table(deck: &PptxDeck, action: &str, a: &Value) -> Result<PptxEdit> {
     let slide_id = get(a, "slide_id")?;
     let shape_id: Option<u32> = get(a, "shape_id")?;
-    let xfrm = if shape_id.is_none() {
-        Some(transform(a, None)?)
-    } else {
-        None
-    };
+    let xfrm = frame_transform(deck, slide_id, shape_id, a)?;
     let table = if matches!(action, "" | "set") {
         let rows: Vec<Vec<String>> = get(a, "rows")?;
         let cols = rows.first().map_or(0, Vec::len);
         if cols == 0 || rows.iter().any(|r| r.len() != cols) {
             return Err(bad("expected a non-empty rectangular table"));
         }
-        let width = xfrm.map_or(3_000_000, |t| t.ext_cx) / cols as i64;
-        let height = xfrm.map_or(1_000_000, |t| t.ext_cy) / rows.len() as i64;
+        let width = xfrm.ext_cx / cols as i64;
+        let height = xfrm.ext_cy / rows.len() as i64;
         let mut table = TableData {
             cols_emu: vec![width; cols],
             ..Default::default()
@@ -441,7 +481,7 @@ fn table(deck: &PptxDeck, action: &str, a: &Value) -> Result<PptxEdit> {
     Ok(PptxEdit::SetTable {
         slide_id,
         shape_id,
-        xfrm,
+        xfrm: Some(xfrm),
         table,
     })
 }
@@ -631,7 +671,7 @@ pub fn run(scope: &PathScope, path: &Path, name: &str, a: &Value) -> Result<Valu
         };
         let deck = session.deck();
         if name == "print" {
-            let _pdf = export::print_deck_pdf(deck, &options)?;
+            export::print_deck_pdf(deck, &options)?;
             return Ok(json!({"printed":true}));
         }
         let out = a["output_path"]
@@ -664,17 +704,17 @@ pub fn run(scope: &PathScope, path: &Path, name: &str, a: &Value) -> Result<Valu
             "import-markdown" => {
                 let markdown = match (item["markdown"].as_str(), item["markdown_path"].as_str()) {
                     (Some(text), None) => text.to_owned(),
-                    (None, Some(raw)) => fs::read_to_string(scope.resolve(raw)?)?,
+                    (None, Some(raw)) => {
+                        String::from_utf8(read_bounded(&scope.resolve(raw)?, 16 * 1024 * 1024)?)
+                            .map_err(bad)?
+                    }
                     _ => return Err(bad("choose markdown or markdown_path")),
                 };
                 export::import_markdown_edits(deck, &markdown)?
             }
             _ => vec![plan(scope, deck, op, item, a["confirm"] == true)?],
         };
-        if matches!(op, "picture" | "table")
-            && item.get("shape_id").is_some()
-            && item.get("xfrm").is_some()
-        {
+        if op == "picture" && item.get("shape_id").is_some() && item.get("xfrm").is_some() {
             edits.push(shape(scope, deck, "move", item)?);
         }
         session.apply_edits(&edits, &opts)?;

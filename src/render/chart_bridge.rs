@@ -31,6 +31,22 @@ impl Builder<'_> {
         if size <= 0. {
             return;
         }
+        if c.kind == Unsupported {
+            let r = [0., 0., w, h];
+            self.solid(rect(r), [237, 241, 246, 255]);
+            self.stroke(rect(r), INK, 1.);
+            self.label(
+                id,
+                c.raw_family
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Chart"),
+                r,
+                size,
+                INK,
+            );
+            return;
+        }
         self.solid(rect([0., 0., w, h]), [255; 4]);
         let top = if let Some(title) = &c.title {
             self.label(id, title, [0., 0., w, 2. * size], size * 1.25, INK);
@@ -85,7 +101,13 @@ impl Builder<'_> {
             let rings = if c.kind == Pie { 1 } else { c.series.len() };
             let (cx, cy, r) = (w / 2., (top + bottom) / 2., pw.min(ph) / 2.);
             for (i, series) in c.series.iter().take(rings).enumerate() {
-                let total = series.values.iter().flatten().map(|v| v.abs()).sum::<f64>();
+                let total = series
+                    .values
+                    .iter()
+                    .flatten()
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.abs())
+                    .sum::<f64>();
                 if total == 0. {
                     continue;
                 }
@@ -98,7 +120,7 @@ impl Builder<'_> {
                 let mut t = -FRAC_PI_2;
                 for (j, value) in series.values.iter().enumerate() {
                     let sweep = TAU * (value.unwrap_or_default().abs() / total) as f32;
-                    if sweep <= 0. {
+                    if !sweep.is_finite() || sweep <= 0. {
                         continue;
                     }
                     let mut path = vec![MoveTo(cx + outer * t.cos(), cy + outer * t.sin())];
@@ -122,7 +144,7 @@ impl Builder<'_> {
         if percent {
             for s in &c.series {
                 for (sum, v) in totals.iter_mut().zip(&s.values) {
-                    *sum += v.unwrap_or_default().abs();
+                    *sum += v.filter(|v| v.is_finite()).unwrap_or_default().abs();
                 }
             }
         }
@@ -134,15 +156,21 @@ impl Builder<'_> {
             let mut points = vec![];
             for (j, value) in s.values.iter().enumerate() {
                 let Some(mut v) = *value else { continue };
+                let x = s.x_values.get(j).copied().flatten().unwrap_or(j as f64);
+                if !v.is_finite() || !x.is_finite() {
+                    continue;
+                }
                 if percent && totals[j] > 0. {
                     v /= totals[j];
                 }
                 let sum = &mut sums[j][usize::from(v < 0.)];
                 let base = if stacked { *sum } else { 0. };
+                if !(base + v).is_finite() {
+                    continue;
+                }
                 *sum = base + v;
                 min = min.min(*sum);
                 max = max.max(*sum);
-                let x = s.x_values.get(j).copied().flatten().unwrap_or(j as f64);
                 xmin = xmin.min(x);
                 xmax = xmax.max(x);
                 points.push((j, x, base, *sum));
@@ -151,6 +179,9 @@ impl Builder<'_> {
         }
         if max == min {
             max += 1.;
+        }
+        if !(max - min).is_finite() || (scatter && !(xmax - xmin).is_finite()) {
+            return;
         }
         let val = |v| ((v - min) / (max - min)) as f32;
         let cat = |j| (j as f32 + 0.5) / n as f32;
@@ -183,7 +214,7 @@ impl Builder<'_> {
                     size * 0.85,
                     INK,
                 );
-                if scatter && xmin.is_finite() {
+                if scatter && xmin.is_finite() && xmax.is_finite() {
                     self.label(
                         id,
                         &format!("{:.1}", xmin + (xmax - xmin) * f as f64),

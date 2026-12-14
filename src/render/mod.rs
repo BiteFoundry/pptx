@@ -55,7 +55,7 @@ impl MediaCache {
     }
 }
 
-fn decode(bytes: &[u8]) -> Option<tiny_skia::Pixmap> {
+pub(crate) fn decode(bytes: &[u8]) -> Option<tiny_skia::Pixmap> {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(8192);
     limits.max_image_height = Some(8192);

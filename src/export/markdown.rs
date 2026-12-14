@@ -8,9 +8,9 @@ use crate::{
     ops::{bad, Result},
 };
 use bitefoundry_pptx::{
-    slide_ops, BulletSpec, FillSpec, GraphicFrameKind, PlaceholderRef, PptxDeck, PptxEdit,
-    ShapeKind, ShapeNode, SlideSize, TableCell, TableData, TableRow, TextBody, TextParagraph,
-    TextRun, TextStyle, Transform2D, WorkingParts,
+    slide_ops, BulletSpec, FillSpec, GraphicFrameKind, HyperlinkAction, PlaceholderRef, PptxDeck,
+    PptxEdit, ShapeKind, ShapeNode, SlideSize, TableCell, TableData, TableRow, TextBody,
+    TextParagraph, TextRun, TextStyle, Transform2D, WorkingParts,
 };
 use std::{fmt::Write, path::Path};
 
@@ -127,6 +127,116 @@ struct Slide {
     notes: Vec<TextParagraph>,
 }
 
+fn strip_comments(mut input: &str) -> String {
+    let mut out = String::new();
+    while let Some((before, rest)) = input.split_once("<!--") {
+        out.push_str(before);
+        if let Some((_, after)) = rest.split_once("-->") {
+            input = after;
+        } else {
+            // An unclosed comment hides only the remainder of its line.
+            for line in rest.split('\n').skip(1) {
+                out.push('\n');
+                out.push_str(line.split_once("<!--").map_or(line, |(body, _)| body));
+            }
+            return out;
+        }
+    }
+    out.push_str(input);
+    out
+}
+
+fn inline(mut text: &str) -> Vec<TextRun> {
+    let mut runs = Vec::new();
+    let mut style = TextStyle::default();
+    let mut plain = String::new();
+    let flush = |runs: &mut Vec<TextRun>, plain: &mut String, style: &TextStyle| {
+        if !plain.is_empty() {
+            runs.push(TextRun {
+                text: std::mem::take(plain),
+                style: style.clone(),
+                ..Default::default()
+            });
+        }
+    };
+    while let Some(i) = text.find(['*', '`', '[', '<']) {
+        plain.push_str(&text[..i]);
+        text = &text[i..];
+        let mark = if text.starts_with("**") {
+            "**"
+        } else {
+            &text[..1]
+        };
+        let rest = &text[mark.len()..];
+        let mut run = TextRun {
+            style: style.clone(),
+            ..Default::default()
+        };
+        let pair = match mark {
+            "<" => {
+                if let Some(end) = rest
+                    .find(['<', '>'])
+                    .filter(|&n| rest.as_bytes()[n] == b'>')
+                {
+                    let tag = rest[..end]
+                        .trim_end_matches('/')
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or_default();
+                    let on = (!tag.starts_with('/')).then_some(true);
+                    let name = tag.trim_start_matches('/');
+                    if matches!(
+                        name,
+                        "b" | "strong" | "i" | "em" | "div" | "span" | "p" | "br"
+                    ) {
+                        flush(&mut runs, &mut plain, &style);
+                        match name {
+                            "b" | "strong" => style.bold = on,
+                            "i" | "em" => style.italic = on,
+                            _ => {}
+                        }
+                        text = &rest[end + 1..];
+                        continue;
+                    }
+                }
+                None
+            }
+            "[" => rest.find(['[', ']']).and_then(|n| {
+                let target = rest[n..].strip_prefix("](")?;
+                let end = target.find(['[', ')'])?;
+                let tail = target[end..].strip_prefix(')')?;
+                run.hyperlink = Some(HyperlinkAction::External(target[..end].into()));
+                Some((&rest[..n], tail))
+            }),
+            _ => {
+                match mark {
+                    "**" => run.style.bold = Some(true),
+                    "*" => run.style.italic = Some(true),
+                    _ => run.style.latin = Some("Consolas".into()),
+                }
+                rest.split_once(mark)
+            }
+        };
+        if let Some((body, tail)) = pair {
+            if mark == "[" && body.is_empty() && plain.ends_with('!') {
+                plain.pop();
+                text = tail;
+                continue;
+            }
+            flush(&mut runs, &mut plain, &style);
+            run.text = body.into();
+            runs.push(run);
+            text = tail;
+        } else {
+            plain.push_str(mark);
+            text = rest;
+        }
+    }
+    plain.push_str(text);
+    flush(&mut runs, &mut plain, &style);
+    runs
+}
+
 fn paragraph(text: &str, level: u8, bullet: bool) -> TextParagraph {
     TextParagraph {
         level,
@@ -134,10 +244,7 @@ fn paragraph(text: &str, level: u8, bullet: bool) -> TextParagraph {
             bullet: bullet.then(|| BulletSpec::Char("•".into())),
             ..Default::default()
         },
-        runs: vec![TextRun {
-            text: text.into(),
-            ..Default::default()
-        }],
+        runs: inline(text),
         ..Default::default()
     }
 }
@@ -201,7 +308,6 @@ fn parse(markdown: &str) -> (Option<&str>, Vec<Slide>) {
             });
             continue;
         }
-        let slide = current.get_or_insert_with(Slide::default);
         if line.starts_with('|') {
             let mut table = vec![cells(line)];
             while let Some(row) = lines.next_if(|r| r.trim_start().starts_with('|')) {
@@ -216,14 +322,29 @@ fn parse(markdown: &str) -> (Option<&str>, Vec<Slide>) {
                 }
                 table.push(values);
             }
-            slide.tables.push(table);
+            current
+                .get_or_insert_with(Slide::default)
+                .tables
+                .push(table);
+        } else if let Some(subheading) = line
+            .strip_prefix("### ")
+            .or_else(|| line.strip_prefix("#### "))
+        {
+            let mut p = paragraph(subheading.trim(), 0, false);
+            for run in &mut p.runs {
+                run.style.bold = Some(true);
+            }
+            current.get_or_insert_with(Slide::default).body.push(p);
         } else if let Some(note) = line.strip_prefix('>') {
             let note = note.trim();
             let text = note
                 .strip_prefix("**Notes:**")
                 .or_else(|| note.strip_prefix("Notes:"))
                 .unwrap_or(note);
-            slide.notes.push(paragraph(text.trim(), 0, false));
+            current
+                .get_or_insert_with(Slide::default)
+                .notes
+                .push(paragraph(text.trim(), 0, false));
         } else {
             let indent = raw[..raw.len() - raw.trim_start().len()]
                 .replace('\t', "  ")
@@ -231,15 +352,45 @@ fn parse(markdown: &str) -> (Option<&str>, Vec<Slide>) {
             let item = ["- ", "* ", "+ "]
                 .iter()
                 .find_map(|prefix| line.strip_prefix(prefix));
-            slide.body.push(paragraph(
-                item.unwrap_or(line),
-                (indent / 2).min(8) as u8,
-                item.is_some(),
-            ));
+            let level = (indent / 2).min(8) as u8;
+            let checklist = item.and_then(|s| {
+                [("[x] ", "☑"), ("[X] ", "☑"), ("[ ] ", "☐")]
+                    .into_iter()
+                    .find_map(|(prefix, mark)| {
+                        s.strip_prefix(prefix).map(|body| format!("{mark} {body}"))
+                    })
+            });
+            let p = paragraph(
+                checklist.as_deref().or(item).unwrap_or(line),
+                level,
+                item.is_some() && checklist.is_none(),
+            );
+            if !p.runs.is_empty() {
+                current.get_or_insert_with(Slide::default).body.push(p);
+            }
         }
     }
     slides.extend(current);
     (title, slides)
+}
+
+#[test]
+fn empty_images_and_subheadings_in_body() {
+    let (_, slides) = parse(
+        "![](cover)\n## Slide\n![](url)\n- ![](url)\n### Summary\n#### A *detail*\nSee ![](url)[link](target)",
+    );
+    assert_eq!(slides.len(), 1);
+    let body = &slides[0].body;
+    assert_eq!(body.len(), 3);
+    assert_eq!(body[0].runs[0].text, "Summary");
+    assert_eq!(body[1].runs[0].text, "A ");
+    assert_eq!(body[1].runs[1].style.italic, Some(true));
+    for p in &body[..2] {
+        assert!(p.style.bullet.is_none());
+        assert!(p.runs.iter().all(|r| r.style.bold == Some(true)));
+    }
+    assert_eq!(body[2].runs[0].text, "See ");
+    assert!(body[2].runs[1].hyperlink.is_some());
 }
 
 fn table_data(rows: Table, bounds: Transform2D) -> TableData {
@@ -296,7 +447,9 @@ impl Slide {
         // before tables so SetText can address their consecutive shape IDs.
         let mut shape_id = 2;
         let mut heading = paragraph(&self.title, 0, false);
-        heading.runs[0].style.size_100pt = Some(3200);
+        for run in &mut heading.runs {
+            run.style.size_100pt = Some(3200);
+        }
         for (idx, kind, paragraphs) in [(0, "title", vec![heading]), (1, "body", self.body)] {
             if paragraphs.is_empty() || (idx == 0 && self.title.is_empty()) {
                 continue;
@@ -365,7 +518,8 @@ impl Slide {
 }
 
 pub fn import_markdown_edits(deck: &PptxDeck, markdown: &str) -> Result<Vec<PptxEdit>> {
-    let (title, slides) = parse(markdown);
+    let markdown = strip_comments(markdown);
+    let (title, slides) = parse(&markdown);
     if slides.is_empty() {
         return Err(bad("No slides in Markdown"));
     }
@@ -378,7 +532,7 @@ pub fn import_markdown_edits(deck: &PptxDeck, markdown: &str) -> Result<Vec<Pptx
     let mut edits = Vec::new();
     if let Some(title) = title {
         let mut props = deck.core_properties()?.unwrap_or_default();
-        props.title = Some(title.into());
+        props.title = Some(inline(title).into_iter().map(|r| r.text).collect());
         edits.push(PptxEdit::SetCoreProperties(props));
     }
     // Ask the engine to allocate IDs in a private overlay, including gaps after deletions.

@@ -140,6 +140,93 @@ fn shape(id: u32, geom: &str, props: &str) -> String {
 }
 
 #[test]
+fn layout_guides_and_decorative_blips_are_separate_from_slide_hits() {
+    let mut fonts = FontSystem::new();
+    let blank = PptxDeck::blank().unwrap();
+    let scene = SlideScene::build(&blank, 256, &mut fonts).unwrap();
+    assert_eq!(scene.placeholder_guides.len(), 2);
+    assert_eq!(scene.placeholder_guides[0].kind, "ctrTitle");
+    assert!(scene.placeholder_guides[0].rect_pt[2] > 0.);
+    let layout = blank
+        .slide_resolved(256)
+        .unwrap()
+        .slide
+        .layout_part
+        .unwrap();
+    let slide = shape(2, "rect", "").replace(
+        "<p:nvPr/>",
+        r#"<p:nvPr><p:ph type="ctrTitle" idx="0"/></p:nvPr>"#,
+    );
+    let deck = synthetic(&slide, |w| {
+        let mut png = tiny_skia::Pixmap::new(2, 2).unwrap();
+        png.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
+        w.stage("ppt/media/decoration.png", png.encode_png().unwrap());
+        let rid = w
+            .ensure_rel(&layout, REL_IMAGE, "../media/decoration.png", false)
+            .unwrap();
+        let decoration = shape(
+            3,
+            "ellipse",
+            &format!(r#"<a:blipFill><a:blip r:embed="{rid}"/></a:blipFill>"#),
+        );
+        let xml = w
+            .read_utf8(&layout)
+            .unwrap()
+            .replace("</p:spTree>", &format!("{decoration}</p:spTree>"));
+        w.stage(&layout, xml);
+    });
+    let scene = SlideScene::build(&deck, 256, &mut fonts).unwrap();
+    assert_eq!(scene.placeholder_guides.len(), 1);
+    assert_eq!(scene.placeholder_guides[0].idx, Some(1));
+    assert_eq!(scene.hit_bounds.len(), 1);
+    assert_eq!(scene.hit_bounds[0].shape_id, 2);
+    assert!(scene.links.is_empty());
+    assert!(scene
+        .ops
+        .iter()
+        .any(|op| matches!(op, SceneOp::PushClipPath(_))));
+    let pixels = render(&deck, &mut fonts);
+    assert_eq!(pixel(&pixels, 140, 40), [255, 0, 0, 255]);
+    assert_eq!(pixel(&pixels, 101, 11), [255; 4]);
+}
+
+#[test]
+fn crlf_offsets_point_into_original_utf8() {
+    let xml = shape(2, "rect", "").replace(
+        "</p:sp>",
+        "<p:txBody><a:bodyPr/><a:p><a:r><a:t>한&#13;&#10;글</a:t></a:r></a:p></p:txBody></p:sp>",
+    );
+    let deck = synthetic(&xml, |_| {});
+    let scene = SlideScene::build(&deck, 256, &mut FontSystem::new()).unwrap();
+    let last = runs(&scene).find(|r| r.text == "글").unwrap();
+    assert_eq!(last.source_byte_span, 5..8);
+}
+
+#[test]
+fn pdf_skips_empty_frame_and_draws_missing_media() {
+    let xml = shape(
+        2,
+        "ellipse",
+        r#"<a:blipFill><a:blip r:embed="missing"/></a:blipFill>"#,
+    ) + r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="3" name="empty"/></p:nvGraphicFramePr>
+        <p:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></p:xfrm><a:graphic><a:graphicData uri="other"/></a:graphic></p:graphicFrame>"#;
+    let deck = synthetic(&xml, |_| {});
+    let scene = SlideScene::build(&deck, 256, &mut FontSystem::new()).unwrap();
+    assert!(scene
+        .ops
+        .iter()
+        .any(|op| matches!(op, SceneOp::PushClip([_, _, 0., 0.]))));
+    assert!(scene
+        .ops
+        .iter()
+        .any(|op| matches!(op,SceneOp::DrawImage{media_part,..} if media_part.is_empty())));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fallback.pdf");
+    pptx_cli::export::export_pdf(&deck, &path, &Default::default()).unwrap();
+    assert!(std::fs::read(path).unwrap().starts_with(b"%PDF-"));
+}
+
+#[test]
 fn groups_gradients_connectors_and_merged_table() {
     let stops = r#"<a:gsLst><a:gs pos="0"><a:srgbClr val="FF0000"/></a:gs><a:gs pos="100000"><a:srgbClr val="0000FF"/></a:gs></a:gsLst>"#;
     let mut xml = shape(
@@ -188,7 +275,7 @@ fn groups_gradients_connectors_and_merged_table() {
         .unwrap();
         p.stage("ppt/tableStyles.xml",format!(r#"<a:tblStyleLst xmlns:a="{NS_DML}"><a:tblStyle styleId="test">
         <a:wholeTbl><a:tcStyle><a:fill><a:solidFill><a:srgbClr val="FFAABB"/></a:solidFill></a:fill></a:tcStyle></a:wholeTbl>
-        <a:firstRow><a:tcTxStyle b="1"/><a:tcStyle><a:fill><a:solidFill><a:srgbClr val="00CC99"/></a:solidFill></a:fill></a:tcStyle></a:firstRow>
+        <a:firstRow><a:tcTxStyle b="on"/><a:tcStyle><a:fill><a:solidFill><a:srgbClr val="00CC99"/></a:solidFill></a:fill></a:tcStyle></a:firstRow>
         </a:tblStyle></a:tblStyleLst>"#));
     });
     let mut fonts = FontSystem::new();
@@ -208,6 +295,11 @@ fn groups_gradients_connectors_and_merged_table() {
     {
         assert!((v - expected).abs() < 0.01, "{v} vs {expected}");
     }
+    assert_eq!(scene.table_cells.len(), 1);
+    let cell = &scene.table_cells[0];
+    assert_eq!((cell.shape_id, cell.row, cell.col), (8, 0, 0));
+    assert_eq!(cell.rect_pt, [0., 0., 200., 60.]);
+    assert_eq!(cell.transform, scene.hit_bounds.last().unwrap().transform);
     assert!(runs(&scene).any(|r| r.text == "Merged" && r.bold));
     assert!(scene.ops.iter().any(|op| matches!(
         op,
@@ -251,7 +343,7 @@ fn image_crop_decode_limits_and_cache_epochs() {
         xml += &format!(
             r#"<p:pic><p:nvPicPr><p:cNvPr id="{}" name="image"/></p:nvPicPr>
             <p:blipFill><a:blip r:embed="image{i}"/><a:srcRect l="50000"/></p:blipFill>
-            <p:spPr><a:xfrm><a:off x="{}" y="0"/><a:ext cx="1270000" cy="1270000"/></a:xfrm></p:spPr></p:pic>"#,
+            <p:spPr><a:xfrm><a:off x="{}" y="0"/><a:ext cx="1270000" cy="1270000"/></a:xfrm><a:prstGeom prst="ellipse"/></p:spPr></p:pic>"#,
             i + 2,
             i * 1270000
         );
@@ -304,6 +396,15 @@ fn image_crop_decode_limits_and_cache_epochs() {
     assert!(!Arc::ptr_eq(&current, &cache.get(&d, 2, key).raw_bytes));
     let pixels = render(&d, &mut FontSystem::new());
     assert_eq!(pixel(&pixels, 25, 30), [0, 0, 255, 255]);
+    assert_eq!(pixel(&pixels, 1, 1), [255; 4]);
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("images.pdf");
+    assert_eq!(
+        pptx_cli::export::export_pdf(&d, &output, &Default::default())
+            .unwrap()
+            .pages,
+        1
+    );
     for x in [120, 220, 320] {
         assert_eq!(pixel(&pixels, x, 30), [233, 238, 244, 255]);
     }
@@ -368,6 +469,22 @@ fn chart_families_are_vector_scenes() {
     let mut fonts = FontSystem::new();
     let scene = SlideScene::build(&d, 256, &mut fonts).unwrap();
     assert_eq!(scene.hit_bounds.len(), 7);
+    let part = d
+        .charts(256)
+        .unwrap()
+        .into_iter()
+        .find(|c| c.kind == Line)
+        .unwrap()
+        .part_path;
+    let mut parts = WorkingParts::new(d.package());
+    let xml = parts
+        .read_utf8(&part)
+        .unwrap()
+        .replace("lineChart", "radarChart");
+    parts.stage(&part, xml);
+    let unsupported = patch(&d, &parts.into_patch_and_replay(false).unwrap().0);
+    let fallback = SlideScene::build(&unsupported, 256, &mut fonts).unwrap();
+    assert!(runs(&fallback).any(|r| r.text == "radarChart"));
     assert!(!scene
         .ops
         .iter()

@@ -48,6 +48,13 @@ pub(super) fn arc(
     start: f32,
     sweep: f32,
 ) {
+    if sweep == 0.
+        || ![cx, cy, rx, ry, start, sweep]
+            .into_iter()
+            .all(f32::is_finite)
+    {
+        return;
+    }
     let n = (sweep.abs() / FRAC_PI_2).ceil() as usize;
     let step = sweep / n as f32;
     let k = 4. / 3. * (step / 4.).tan();
@@ -79,6 +86,7 @@ pub fn preset_geom_path(name: &str, av_lst: &[(String, String)], w: f32, h: f32)
             .iter()
             .find(|(k, _)| k == key)
             .and_then(|(_, v)| v.split_whitespace().last()?.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
             .map_or(default, |v| v / 100_000.)
     };
     let (x, y) = (w / 2., h / 2.);
@@ -285,7 +293,7 @@ pub fn custom_geom_paths(paths: &[String], w: f32, h: f32) -> Vec<PathCmd> {
         };
         let scale = |key, size| {
             path.num::<f32>(key)
-                .filter(|v| *v > 0.)
+                .filter(|v| v.is_finite() && *v > 0.)
                 .map_or(1. / 12700., |v| size / v)
         };
         let (sx, sy) = (scale("w", w), scale("h", h));
@@ -295,6 +303,7 @@ pub fn custom_geom_paths(paths: &[String], w: f32, h: f32) -> Vec<PathCmd> {
                 .children
                 .iter()
                 .filter_map(|p| Some((p.num::<f32>("x")? * sx, p.num::<f32>("y")? * sy)))
+                .filter(|(x, y)| x.is_finite() && y.is_finite())
                 .collect();
             match (cmd.name.as_str(), pts.as_slice()) {
                 ("moveTo", &[(x, y)]) => out.push(MoveTo(x, y)),
@@ -302,7 +311,11 @@ pub fn custom_geom_paths(paths: &[String], w: f32, h: f32) -> Vec<PathCmd> {
                 ("quadBezTo", &[(a, b), (x, y)]) => out.push(QuadTo(a, b, x, y)),
                 ("cubicBezTo", &[(a, b), (c, d), (x, y)]) => out.push(CubicTo(a, b, c, d, x, y)),
                 ("arcTo", _) => {
-                    let val = |key| cmd.num::<f32>(key).unwrap_or_default();
+                    let val = |key| {
+                        cmd.num::<f32>(key)
+                            .filter(|v| v.is_finite())
+                            .unwrap_or_default()
+                    };
                     let (rx, ry) = (val("wR") * sx, val("hR") * sy);
                     let t = (val("stAng") / 60000.).to_radians();
                     let sweep = (val("swAng") / 60000.).to_radians().clamp(-TAU, TAU);

@@ -12,7 +12,6 @@ use bitefoundry_sqlite::{
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 use std::{
-    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
@@ -20,6 +19,12 @@ use std::{
 
 impl From<rusqlite::Error> for OpsError {
     fn from(e: rusqlite::Error) -> Self {
+        if matches!(
+            e.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt)
+        ) {
+            return bad(format!("{e}; run pptx index . to rebuild"));
+        }
         bad(e)
     }
 }
@@ -68,13 +73,21 @@ pub fn default_db_path() -> PathBuf {
         .join("index.db")
 }
 
+fn has_slide_index(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sources') WHERE name='slide_index')",
+        [],
+        |row| row.get(0),
+    )
+}
+
 fn init(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS files(
         id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL, file_name TEXT NOT NULL,
         modified_ms INTEGER NOT NULL, len INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS sources(
-        id INTEGER PRIMARY KEY,file_id INTEGER NOT NULL,slide_id INTEGER,kind TEXT NOT NULL);
+        id INTEGER PRIMARY KEY,file_id INTEGER NOT NULL,slide_id INTEGER,slide_index INTEGER,kind TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS by_file ON sources(file_id);",
     )?;
     ensure_fts5_table(db, "deck_fts", &["content"], None, None)?;
@@ -91,6 +104,20 @@ pub fn open_index_rw(path: &Path) -> Result<Connection> {
         fs::create_dir_all(parent)?;
     }
     let open = || -> anyhow::Result<_> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            if let Err(e) = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+            {
+                if e.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(e.into());
+                }
+            }
+        }
         let db = Connection::open(path)?;
         init(&db)?;
         Ok(db)
@@ -248,17 +275,27 @@ fn refresh(
     )?;
     let file = tx.last_insert_rowid();
     {
-        let mut row = tx.prepare("INSERT INTO sources(file_id,slide_id,kind) VALUES(?,?,?)")?;
+        let mut row =
+            tx.prepare("INSERT INTO sources(file_id,slide_id,slide_index,kind) VALUES(?,?,?,?)")?;
         let mut fts = tx.prepare("INSERT INTO deck_fts(rowid,content) VALUES(?,?)")?;
-        let mut add = |slide: Option<u32>, kind: SearchMatchKind, text: &str| -> Result<()> {
-            row.execute(params![file, slide, kind.label()])?;
+        let mut add = |slide: Option<u32>,
+                       index: Option<usize>,
+                       kind: SearchMatchKind,
+                       text: &str|
+         -> Result<()> {
+            row.execute(params![file, slide, index.map(|v| v as i64), kind.label()])?;
             fts.execute(params![tx.last_insert_rowid(), text])?;
             Ok(())
         };
-        add(None, SearchMatchKind::FileName, &name)?;
+        add(None, None, SearchMatchKind::FileName, &name)?;
         for slide in deck.slides() {
             for source in sources(&deck, slide.slide_id)? {
-                add(Some(slide.slide_id), source.kind, &source.text)?;
+                add(
+                    Some(slide.slide_id),
+                    Some(slide.index),
+                    source.kind,
+                    &source.text,
+                )?;
             }
         }
     }
@@ -290,7 +327,12 @@ impl SearchMatchKind {
 pub fn index_root(db: &mut Connection, root: &Path) -> Result<IndexStats> {
     let root = root.canonicalize()?;
     let scope = PathScope::new(Some(&root))?;
-    init(db)?;
+    let tx = db.transaction()?;
+    if !has_slide_index(&tx)? {
+        tx.execute_batch("DROP TABLE IF EXISTS sources; DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS deck_fts;")?;
+    }
+    init(&tx)?;
+    tx.commit()?;
     let mut stats = IndexStats::default();
     let mut walk = ignore::WalkBuilder::new(&root);
     walk.follow_links(false);
@@ -345,6 +387,17 @@ pub fn search(
     offset: usize,
     limit: usize,
 ) -> Result<SearchPage> {
+    search_page(db, root, query, offset, limit, false)
+}
+
+fn search_page(
+    db: &Connection,
+    root: &Path,
+    query: &str,
+    offset: usize,
+    limit: usize,
+    slides_only: bool,
+) -> Result<SearchPage> {
     let mut page = SearchPage::default();
     let raw = query.replace('\0', "");
     let query = raw.trim();
@@ -367,13 +420,22 @@ pub fn search(
     } else {
         ("deck_fts MATCH ?", fts)
     };
+    let index = if has_slide_index(db)? {
+        "s.slide_index"
+    } else {
+        "NULL"
+    };
+    let filter = if slides_only {
+        "AND s.slide_id IS NOT NULL"
+    } else {
+        ""
+    };
     let mut stmt = db.prepare(&format!(
-        "SELECT f.path,f.modified_ms,f.len,f.file_name,s.slide_id,s.kind,content
+        "SELECT f.path,f.modified_ms,f.len,f.file_name,s.slide_id,s.kind,content,{index}
         FROM deck_fts JOIN sources s ON s.id=deck_fts.rowid JOIN files f ON f.id=s.file_id
-        WHERE {predicate} ORDER BY f.path,s.id"
+        WHERE {predicate} {filter} ORDER BY f.path,s.id"
     ))?;
     let mut rows = stmt.query([arg])?;
-    let mut live = None;
     while let Some(row) = rows.next()? {
         let Some(path) = authorized(&scope, &row.get::<_, String>(0)?) else {
             continue;
@@ -387,26 +449,6 @@ pub fn search(
             continue;
         }
         let slide_id: Option<u32> = row.get(4)?;
-        let slide_index = if let Some(id) = slide_id {
-            if live.as_ref().map(|(p, _)| p) != Some(&path) {
-                let Ok(deck) = PptxDeck::open(&path) else {
-                    continue;
-                };
-                live = Some((
-                    path.clone(),
-                    deck.slides()
-                        .iter()
-                        .map(|s| (s.slide_id, s.index))
-                        .collect::<HashMap<_, _>>(),
-                ));
-            }
-            let Some(&index) = live.as_ref().unwrap().1.get(&id) else {
-                continue;
-            };
-            Some(index)
-        } else {
-            None
-        };
         if page.total >= offset && page.hits.len() < limit {
             let kind: String = row.get(5)?;
             let match_kind =
@@ -415,12 +457,15 @@ pub fn search(
                 path,
                 file_name: row.get(3)?,
                 slide_id,
-                slide_index,
+                slide_index: row.get::<_, Option<u32>>(7)?.map(|v| v as usize),
                 match_kind,
                 snippet: build_contextual_snippet(&text, query, 160),
             });
         }
         page.total += 1;
+        if slides_only && page.hits.len() == limit {
+            break;
+        }
     }
     let next = offset.saturating_add(page.hits.len());
     page.next_offset = (limit > 0 && next < page.total).then_some(next);
@@ -463,15 +508,19 @@ pub fn quick_open(
     }
     files.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
     let mut hits: Vec<_> = files.into_iter().take(limit).map(|(_, hit)| hit).collect();
-    if hits.len() < limit {
-        let content = search(db, root, query, 0, limit)?;
-        hits.extend(
-            content
-                .hits
-                .into_iter()
-                .filter(|h| h.slide_id.is_some())
-                .take(limit - hits.len()),
-        );
+    if limit > 0 {
+        let content = search_page(
+            db,
+            root,
+            query,
+            0,
+            limit.saturating_sub(hits.len()).max(1),
+            true,
+        )?;
+        if !content.hits.is_empty() && hits.len() == limit {
+            hits.pop();
+        }
+        hits.extend(content.hits);
     }
     Ok(hits)
 }
