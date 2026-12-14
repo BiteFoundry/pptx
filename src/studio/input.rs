@@ -39,6 +39,13 @@ pub fn handle_event(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome 
         if !is_actionable_key(k) {
             return Ignored;
         }
+        if k.code == KeyCode::F(5)
+            && app.ui.slideshow.is_none()
+            && matches!(app.ui.edit_mode, EditMode::InlineText { .. })
+        {
+            app.start_slideshow(k.modifiers.contains(KeyModifiers::SHIFT));
+            return Base;
+        }
         if k.code == KeyCode::F(6) {
             app.exit_slideshow();
             app.perform_action(ActionId::ToggleTextUi);
@@ -58,7 +65,8 @@ pub fn handle_event(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome 
             _ => Ignored,
         };
     }
-    if let Some(outcome) = super::review_drawer::handle_event(app, &ev)
+    if let Some(outcome) = super::export_dialog::handle_event(app, &ev)
+        .or_else(|| super::review_drawer::handle_event(app, &ev))
         .or_else(|| super::canvas_edit::handle_event(app, &ev))
     {
         return outcome;

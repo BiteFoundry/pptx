@@ -54,7 +54,13 @@ pub fn jump_to_slide_number(app: &mut StudioApp, one_based: usize) -> bool {
     }
     show.jump_digits.clear();
     show.laser_trail.clear();
-    app.select_slide_by_index(one_based - 1);
+    if matches!(app.ui.edit_mode, super::EditMode::InlineText { .. }) {
+        // A live draft belongs to the editor's original slide.
+        show.slide_index = one_based - 1;
+        show.overlay_dirty = true;
+    } else {
+        app.select_slide_by_index(one_based - 1);
+    }
     true
 }
 

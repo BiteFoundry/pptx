@@ -102,11 +102,7 @@ fn submit(app: &mut StudioApp, state: &ExportDialogState, save_pdf: bool) -> Res
         &state.output_path
     };
     let path = app.scope.resolve(output)?;
-    if let Some(source) = app.session.path() {
-        if path.try_exists()? && same_file::is_same_file(source, &path)? {
-            return Err(bad("Choose a different output path from the open deck"));
-        }
-    }
+    app.session.check_export_path(&path)?;
     match action {
         ActionId::ExportPdf => {
             export::export_pdf(deck, &path, &options)?;

@@ -1,14 +1,14 @@
 //! Render the same Studio and slideshow pixels used by the interactive terminal.
 use anyhow::{Context, Result};
 use bitefoundry_pptx::{
-    ChartEditPayload, ChartGrouping, ChartKind, ChartSeriesData, ColorSpec, FillSpec, PptxEdit,
-    ShapeGeom, ShapeKind, ShapeNode, TableCell, TableData, TableRow, TextAnchor, TextBody,
-    TextBodyProps, TextParagraph, TextRun, TextStyle, Transform2D,
+    ChartEditPayload, ChartGrouping, ChartKind, ChartSeriesData, ColorSpec, CommentAnchor,
+    FillSpec, PptxEdit, ShapeGeom, ShapeKind, ShapeNode, TableCell, TableData, TableRow,
+    TextAnchor, TextBody, TextBodyProps, TextParagraph, TextRun, TextStyle, Transform2D,
 };
 use pptx_cli::{
     ops::chart_workbook,
     session::DeckSession,
-    studio::{input::handle_event, StudioApp},
+    studio::{input::handle_event, ActionId, RibbonTabId, StudioApp},
 };
 use ratatui::{
     crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind},
@@ -227,9 +227,31 @@ fn demo() -> Result<StudioApp> {
             label(growth, [652, y + 61, 240, 36], caption, 17, accent),
         ]);
     }
+    for (author, text) in [
+        ("Mina Lee", "Which onboarding steps saved the most time?"),
+        (
+            "Sam Park",
+            "We now verify accounts and collect billing details in parallel.",
+        ),
+    ] {
+        edits.push(PptxEdit::AddComment {
+            slide_id: table,
+            author: author.into(),
+            text: text.into(),
+            anchor: CommentAnchor::Slide,
+        });
+    }
     session.apply_edits(&edits, &Default::default())?;
+    let card = session
+        .deck()
+        .shapes(growth)?
+        .into_iter()
+        .find(|s| s.raw_xfrm == Some(rect([639, 138, 271, 108])))
+        .context("Missing active accounts card")?;
     let mut app = StudioApp::new(session, false, false);
     app.select_slide(growth);
+    app.ui.active_tab = RibbonTabId::Insert;
+    app.ui.selected_shape_id = Some(card.id);
     Ok(app)
 }
 
@@ -246,13 +268,17 @@ fn main() -> Result<()> {
     let mode = env::var("DEMO_THEME_MODE").unwrap_or_else(|_| "dark".into());
     let dir = env::var_os("DEMO_PIXEL_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("target/studio-capture").join(&mode));
+        .unwrap_or_else(|| env::temp_dir().join("studio-capture").join(&mode));
     fs::create_dir_all(&dir)?;
     let mut app = demo()?;
     app.ui.dark = !mode.eq_ignore_ascii_case("light");
     capture(&mut app, &dir.join("studio.png"))?;
     app.select_slide_by_index(2);
+    app.ui.active_tab = RibbonTabId::Review;
     capture(&mut app, &dir.join("studio_table.png"))?;
+    app.perform_action(ActionId::ToggleReviewDrawer);
+    capture(&mut app, &dir.join("studio_review.png"))?;
+    app.perform_action(ActionId::ToggleReviewDrawer);
     for code in [KeyCode::F(5), KeyCode::Char('l')] {
         handle_event(
             &mut app,

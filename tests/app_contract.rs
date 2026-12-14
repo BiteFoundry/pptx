@@ -1,3 +1,4 @@
+mod common;
 use axum::{body::Body, http::Request, Router};
 use bitefoundry_mcp::{
     tool_catalog, validate_schema_additional_properties, DEFAULT_MAX_OUTPUT_CHARS,
@@ -848,7 +849,12 @@ async fn read_only_http_streamable_and_stdio() {
     assert_eq!(tools.len(), 13);
     for t in api::TOOLS.iter() {
         let route = format!("/api/{}", t.name.strip_prefix("pptx_").unwrap());
-        let mut args = json!({"path":"a.pptx"});
+        let path = if t.name == "pptx_search" {
+            "."
+        } else {
+            "a.pptx"
+        };
+        let mut args = json!({"path":path});
         let extra = match t.name.as_str() {
             "pptx_find" | "pptx_search" => {
                 args["query"] = json!("example");
@@ -863,23 +869,9 @@ async fn read_only_http_streamable_and_stdio() {
         let reply = mcp_both(root, &app, true, rpc(&t.name, args.clone())).await;
         if t.is_read_only() {
             assert!(tools.iter().any(|v| v["name"] == t.name));
-            let (status, result) = http(&app, &format!("{route}?path=a.pptx{extra}"), None).await;
-            if matches!(
-                t.name.as_str(),
-                "pptx_info" | "pptx_outline" | "pptx_get" | "pptx_audit"
-            ) {
-                assert_eq!(status, 200);
-                assert_eq!(reply["result"]["structuredContent"], result);
-            } else {
-                assert_eq!(status, 400);
-                assert_eq!(reply["result"]["isError"], true);
-                for error in [result, reply] {
-                    assert!(
-                        error.to_string().contains("pending Wave 3 implementation"),
-                        "{error}"
-                    );
-                }
-            }
+            let (status, result) = http(&app, &format!("{route}?path={path}{extra}"), None).await;
+            assert_eq!(status, 200, "{}: {result}", t.name);
+            assert_eq!(reply["result"]["structuredContent"], result, "{}", t.name);
         } else {
             assert_eq!(http(&app, &route, Some(args)).await.0, 403);
             assert_eq!(reply["result"]["isError"], true);
@@ -893,6 +885,14 @@ async fn scoped_paths_nested_keys_and_confirmation_across_transports() {
     let d = blank_dir();
     let root = d.path();
     let app = serve::router(PathScope::new(Some(root)).unwrap(), false);
+    let list = mcp_both(
+        root,
+        &app,
+        false,
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+    )
+    .await;
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 37);
     let outside = tempdir().unwrap();
     let raw = outside.path().join("new/f.pptx");
     let invalid = [
@@ -957,66 +957,47 @@ async fn scoped_paths_nested_keys_and_confirmation_across_transports() {
 }
 
 #[tokio::test]
-async fn wave_three_writes_are_pending_before_opening_a_deck() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    let app = serve::router(PathScope::new(Some(root)).unwrap(), false);
-    let message = "pending Wave 3 implementation";
-    for (name, mut args) in [
-        (
-            "group",
-            json!({"slide_id":256,"action":"group","shape_ids":[1,2]}),
-        ),
-        (
-            "align",
-            json!({"slide_id":256,"action":"left","shape_ids":[1,2]}),
-        ),
-        ("connector", json!({"slide_id":256,"start_id":1,"end_id":2})),
-        ("picture", json!({"slide_id":256,"picture_path":"a.png"})),
-        ("table", json!({"slide_id":256,"rows":[["cell"]]})),
-        (
-            "comment",
-            json!({"slide_id":256,"action":"add","author":"A","text":"abc"}),
-        ),
-        ("hyperlink", json!({"slide_id":256,"shape_id":1})),
-        ("section", json!({"action":"delete","id":"s"})),
-        ("transition", json!({"slide_id":256})),
-        (
-            "theme",
-            json!({"master_part":"master.xml","theme_xml":"<theme/>"}),
-        ),
-        ("replace", json!({"find":"a","replace":"b"})),
-        ("sanitize", json!({"confirm":true,"notes":true})),
-        ("import-markdown", json!({"markdown":"# Title"})),
-        ("export", json!({"format":"pdf","output_path":"out.pdf"})),
-        ("print", json!({"confirm":true})),
-        ("index", json!({})),
-        (
-            "edit",
-            json!({"edits":[{"op":"replace","find":"a","replace":"b"}]}),
-        ),
-    ] {
-        args["path"] = json!("missing.pptx");
-        let (status, error) = http(&app, &format!("/api/{name}"), Some(args.clone())).await;
-        assert_eq!(status, 400, "{name}: {error}");
-        assert!(error.to_string().contains(message), "{name}: {error}");
-        let out = Command::new(BIN)
-            .arg(name)
-            .arg("--root")
-            .arg(root)
-            .args(["--args", &args.to_string()])
-            .output()
-            .unwrap();
-        assert!(!out.status.success());
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains(message),
-            "{name}: {out:?}"
-        );
-        let reply = mcp_both(root, &app, false, rpc(&format!("pptx_{name}"), args)).await;
-        assert_eq!(reply["result"]["isError"], true, "{name}: {reply}");
-        assert!(reply.to_string().contains(message), "{name}: {reply}");
+async fn markdown_export_and_index_search_across_transports() -> anyhow::Result<()> {
+    use common::{Client, Transport::*};
+    if !common::isolated_index("markdown_export_and_index_search_across_transports")? {
+        return Ok(());
     }
-    assert!(root.read_dir().unwrap().next().is_none());
+    for transport in [Cli, Http, Stream, StdioMcp] {
+        let dir = blank_dir();
+        let api = Client::new(dir.path(), transport, false);
+        let imported = api
+            .run(
+                "import-markdown",
+                json!({"markdown":"## Outlook\nRevenue forecast\n> Check totals"}),
+            )
+            .await;
+        assert_eq!(imported["slide_count"], 2);
+        let result = api
+            .run(
+                "export",
+                json!({"format":"markdown","output_path":"out.md"}),
+            )
+            .await;
+        let script = fs::read_to_string(dir.path().join("out.md"))?;
+        assert_eq!(result["markdown"], script);
+        assert!(script.contains("Revenue forecast") && script.contains("Check totals"));
+        api.reject(
+            "export",
+            json!({"format":"markdown","output_path":"out.md"}),
+            "exist",
+        )
+        .await;
+        let stats = api.run("index", json!({"path":"."})).await;
+        assert_eq!(stats["added"], 1);
+        assert_eq!(stats["errors"], 0);
+        let hits = Client::new(dir.path(), transport, true)
+            .run("search", json!({"path":".","query":"forecast"}))
+            .await;
+        assert_eq!(hits["total"], 1);
+        assert_eq!(hits["hits"][0]["slide_id"], 257);
+        assert_eq!(hits["hits"][0]["file_name"], "a.pptx");
+    }
+    Ok(())
 }
 
 #[test]

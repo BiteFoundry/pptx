@@ -59,6 +59,7 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
 unicode-width = "0.2"
 
 [dev-dependencies]
+zip = { version = "9.9", default-features = false }
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
 
