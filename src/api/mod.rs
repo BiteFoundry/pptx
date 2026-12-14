@@ -16,6 +16,8 @@ pub(crate) fn parse_field(schema: &Value, key: &str, raw: &str) -> Result<Value>
     }
 }
 
+const MIN_WRITE_RESPONSE_CHARS: usize = r#"{"ok":true,"truncated":true}"#.len();
+
 pub fn execute(scope: &PathScope, name: &str, a: &Value, max: usize) -> Result<ToolCallOutput> {
     let i = schemas::SPECS
         .iter()
@@ -24,8 +26,16 @@ pub fn execute(scope: &PathScope, name: &str, a: &Value, max: usize) -> Result<T
     schemas::validate(name, a, &TOOLS[i].input_schema)?;
     let path = scope.resolve(a["path"].as_str().unwrap())?;
     let write = schemas::SPECS[i].method == schemas::Method::Write;
-    if write && max < 4 {
-        return Err(bad("need at least 4 output characters for a write result"));
+    let inline_markdown =
+        name == "export" && a["format"] == "markdown" && a.get("output_path").is_none();
+    const MARKDOWN_LIMIT: &str = "raise --max-output-chars or pass output_path";
+    if write && max < MIN_WRITE_RESPONSE_CHARS {
+        if inline_markdown {
+            return Err(bad(MARKDOWN_LIMIT));
+        }
+        return Err(bad(format!(
+            "need at least {MIN_WRITE_RESPONSE_CHARS} output characters for a write result"
+        )));
     }
     let value = if write {
         write::run(scope, &path, name, a)?
@@ -37,7 +47,11 @@ pub fn execute(scope: &PathScope, name: &str, a: &Value, max: usize) -> Result<T
         if !write {
             return Err(bad("raise --max-output-chars for this response"));
         }
-        return ToolCallOutput::json_structured(&true).map_err(bad);
+        if inline_markdown {
+            return Err(bad(MARKDOWN_LIMIT));
+        }
+        return ToolCallOutput::json_structured(&serde_json::json!({"ok":true,"truncated":true}))
+            .map_err(bad);
     }
     Ok(output)
 }

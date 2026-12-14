@@ -128,6 +128,14 @@ impl DeckSession {
         Ok(true)
     }
 
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
     pub fn undo(&mut self) -> Result<bool> {
         self.replay(false)
     }
@@ -222,7 +230,7 @@ impl DeckSession {
         };
         // Serialize the compare-and-replace step across concurrent HTTP and MCP requests.
         static COMMIT: Mutex<()> = Mutex::new(());
-        let _guard = COMMIT.lock().unwrap();
+        let _guard = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
         if in_place {
             if self.has_external_change()? {
                 return Err(OpsError::Conflict(

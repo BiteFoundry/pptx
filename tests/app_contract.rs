@@ -30,7 +30,7 @@ use tower::ServiceExt;
 mod studio {
     use pptx_cli::studio::{
         input::{handle_event, InputOutcome},
-        ActionId, EditMode, StudioApp, StudioHit,
+        ActionId, DrawerKind, EditMode, RibbonPopover, StudioApp, StudioHit,
     };
     use ratatui::{
         crossterm::event::{
@@ -146,7 +146,10 @@ mod studio {
         );
         let area = Rect::new(3, 2, 110, 32);
         app.render_pixel_rgba(area, CELL).unwrap();
-        let [x, y] = app.viewport.norm_to_px([0.5, 0.13]);
+        let shape = &app.session.deck().shapes(256)?[0];
+        assert_eq!(shape.placeholder.as_ref().unwrap().kind, "ctrTitle");
+        assert!(shape.raw_xfrm.is_none());
+        let [x, y] = app.viewport.norm_to_px([0.5, 0.39]);
         let (x, y) = ((x / 9.) as u16, (y / 18.) as u16);
         mouse(&mut app, Press(Button), x, y);
         assert!(app.ui.selected_shape_id.is_some());
@@ -214,6 +217,548 @@ mod studio {
         key(&mut app, Enter, Mods::NONE);
         assert!(!app.dirty);
         assert_eq!(app.session.deck().slides().len(), 2);
+        Ok(())
+    }
+
+    fn frame(app: &mut StudioApp, area: Rect) -> String {
+        if !app.text_ui {
+            app.render_pixel_rgba(area, CELL).unwrap();
+            return String::new();
+        }
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height))
+                .unwrap();
+        terminal.draw(|f| app.draw_text(f).unwrap()).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    fn press(app: &mut StudioApp, hit: StudioHit) {
+        let r = target(app, hit);
+        assert_eq!(app.hits.hit(r.x, r.y), Some(hit));
+        mouse(app, Press(Button), r.x, r.y);
+        mouse(app, Release(Button), r.x, r.y);
+    }
+
+    #[test]
+    fn placeholder_to_multiline_body_and_first_click_notes_save() -> anyhow::Result<()> {
+        use StudioHit::*;
+        for text in [false, true] {
+            let mut app = StudioApp::blank(true, text)?;
+            frame(&mut app, AREA);
+            if text {
+                press(&mut app, Placeholder(0));
+            } else {
+                let [x, y] = app.viewport.norm_to_px([0.5, 0.39]);
+                mouse(&mut app, Press(Button), (x / 9.) as u16, (y / 18.) as u16);
+            }
+            assert!(app.manip.text_draft.is_some() && !app.dirty);
+            for c in "gks".chars() {
+                key(&mut app, Char(c), Mods::NONE);
+            }
+            assert_eq!(app.draft, "한");
+            frame(&mut app, AREA);
+            press(&mut app, Action(ActionId::NewSlide));
+            assert_eq!(app.session.deck().slides().len(), 2);
+            assert_eq!(app.session.deck().slides()[0].title.as_deref(), Some("한"));
+            assert_eq!(app.frame_view().active_layout_name, "TitleAndContent");
+            app.perform_action(ActionId::EditBody);
+            handle_event(&mut app, Event::Paste("A".into()), AREA);
+            key(&mut app, Enter, Mods::SHIFT);
+            handle_event(&mut app, Event::Paste("B".into()), AREA);
+            assert_eq!(app.draft, "A\nB");
+            frame(&mut app, AREA);
+            press(&mut app, NotesArea);
+            assert!(matches!(
+                app.ui.edit_mode,
+                EditMode::InlineText { is_notes: true, .. }
+            ));
+            let id = app.ui.selected_slide_id;
+            assert_eq!(app.session.deck().shapes(id)?.len(), 1);
+            handle_event(&mut app, Event::Paste("talk".into()), AREA);
+            frame(&mut app, AREA);
+            press(&mut app, Action(ActionId::Save));
+            assert_eq!(app.active_notes_text(), "talk");
+            assert!(matches!(app.ui.edit_mode, EditMode::SaveAs));
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("notes.pptx");
+            handle_event(&mut app, Event::Paste(path.display().to_string()), AREA);
+            key(&mut app, Enter, Mods::NONE);
+            app.perform_action(ActionId::ToggleNotes);
+            handle_event(&mut app, Event::Paste("!".into()), AREA);
+            key(&mut app, Char('s'), Mods::CONTROL);
+            assert!(!app.dirty);
+            let deck = super::PptxDeck::open(path)?;
+            assert_eq!(
+                deck.notes(id)?.unwrap().body.paragraphs[0].runs[0].text,
+                "talk!"
+            );
+            app.perform_action(ActionId::EditNotes);
+            handle_event(&mut app, Event::Paste("cancel".into()), AREA);
+            key(&mut app, Esc, Mods::NONE);
+            assert_eq!(app.active_notes_text(), "talk!");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn galleries_context_menu_and_one_step_last_slide_reset() -> anyhow::Result<()> {
+        use StudioHit::*;
+        for text in [true, false] {
+            let mut app = StudioApp::blank(false, text)?;
+            frame(&mut app, AREA);
+            press(&mut app, StatusLayout);
+            frame(&mut app, AREA);
+            press(&mut app, ModalCard);
+            assert_eq!(app.ui.active_popover, Some(RibbonPopover::LayoutGallery));
+            press(&mut app, PopoverItem(4));
+            assert_eq!(app.frame_view().active_layout_name, "Blank");
+            app.perform_action(ActionId::ThemeGallery);
+            frame(&mut app, AREA);
+            let epoch = app.deck_epoch;
+            press(&mut app, PopoverItem(1));
+            assert_eq!(app.deck_epoch, epoch + 1, "{:?}", app.toasts.current());
+            let old = app.current_slide_id();
+            key(&mut app, Delete, Mods::NONE);
+            assert_eq!(app.frame_view().active_layout_name, "Title");
+            assert_ne!(app.current_slide_id(), old);
+            key(&mut app, Char('z'), Mods::CONTROL);
+            assert_eq!(app.current_slide_id(), old);
+            assert_eq!(app.session.deck().slides().len(), 1);
+            frame(&mut app, AREA);
+            let r = target(&app, FilmstripSlide(old.unwrap()));
+            mouse(
+                &mut app,
+                Press(ratatui::crossterm::event::MouseButton::Right),
+                r.x,
+                r.y,
+            );
+            frame(&mut app, AREA);
+            press(&mut app, ContextMenuItem(1));
+            assert_eq!(app.session.deck().slides().len(), 2);
+            assert_eq!(app.current_slide_index(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shape_gallery_inspector_and_text_shortcuts_preserve_selection() -> anyhow::Result<()> {
+        use bitefoundry_pptx::{ShapeKind, TextAlign};
+        use StudioHit::*;
+        for text in [true, false] {
+            let mut app = StudioApp::blank(false, text)?;
+            app.perform_action(ActionId::ShapeGallery);
+            frame(&mut app, AREA);
+            press(&mut app, PopoverItem(1));
+            let id = app.ui.selected_shape_id.unwrap();
+            key(&mut app, Enter, Mods::NONE);
+            handle_event(&mut app, Event::Paste("Callout".into()), AREA);
+            for c in ['b', 'i', 'u'] {
+                key(&mut app, Char(c), Mods::CONTROL);
+            }
+            key(&mut app, Char('>'), Mods::CONTROL | Mods::SHIFT);
+            key(&mut app, Esc, Mods::NONE);
+            key(&mut app, Char('1'), Mods::CONTROL);
+            assert_eq!(app.right_drawer.as_ref().unwrap().kind, DrawerKind::Format);
+            frame(&mut app, AREA);
+            press(&mut app, FormatField(5));
+            app.perform_action(ActionId::FontFamily);
+            frame(&mut app, AREA);
+            press(&mut app, PopoverItem(1));
+            app.perform_action(ActionId::ShapeFill);
+            frame(&mut app, AREA);
+            press(&mut app, PopoverItem(2));
+            assert_eq!(app.ui.selected_shape_id, Some(id));
+            let shape = &app.session.deck().shapes(256)?[0];
+            let ShapeKind::Shape {
+                text: Some(body),
+                fill,
+                ..
+            } = &shape.kind
+            else {
+                panic!()
+            };
+            assert_eq!(body.paragraphs[0].style.align, Some(TextAlign::Center));
+            let run = &body.paragraphs[0].runs[0];
+            assert_eq!(run.text, "Callout");
+            assert_eq!(run.style.bold, Some(true));
+            assert_eq!(run.style.italic, Some(true));
+            assert_eq!(run.style.underline.as_deref(), Some("s"));
+            assert_eq!(run.style.size_100pt, Some(2200));
+            assert_eq!(run.style.latin.as_deref(), Some("Arial"));
+            assert!(matches!(
+                fill,
+                bitefoundry_pptx::FillSpec::Solid(bitefoundry_pptx::ColorSpec::Srgb(
+                    [210, 71, 38],
+                    _
+                ))
+            ));
+            app.perform_action(ActionId::DeleteSlide);
+            assert!(app.session.deck().shapes(256)?.is_empty());
+            assert_eq!(app.current_slide_id(), Some(256));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn text_inline_bar_leaves_subtitle_clickable() -> anyhow::Result<()> {
+        let mut app = StudioApp::blank(false, true)?;
+        frame(&mut app, AREA);
+        press(&mut app, StudioHit::Placeholder(0));
+        key(&mut app, Char('T'), Mods::NONE);
+        let rendered = frame(&mut app, AREA);
+        let bar = target(&app, StudioHit::ModalCard);
+        assert_eq!((bar.y, bar.height), (app.layout.canvas.y, 3));
+        assert!(rendered.contains("Enter newline · Ctrl+Enter/Esc done"));
+        let subtitle = app
+            .hits
+            .entries()
+            .iter()
+            .find_map(|(r, h)| {
+                (matches!(h, StudioHit::Placeholder(_)) && r.y > bar.bottom()).then_some(*h)
+            })
+            .unwrap();
+        press(&mut app, subtitle);
+        assert_eq!(app.session.deck().slides()[0].title.as_deref(), Some("T"));
+        assert!(app.manip.text_draft.is_some());
+        key(&mut app, Char('S'), Mods::NONE);
+        key(&mut app, Esc, Mods::NONE);
+        let shapes = app.session.deck().shapes(256)?;
+        assert_eq!(shapes[1].placeholder.as_ref().unwrap().kind, "subTitle");
+        Ok(())
+    }
+
+    #[test]
+    fn keyboard_shapes_and_size_picker_in_both_views() -> anyhow::Result<()> {
+        use pptx_cli::studio::RibbonTabId;
+        use StudioHit::*;
+        for text in [true, false] {
+            let mut app = StudioApp::blank(false, text)?;
+            frame(&mut app, AREA);
+            press(&mut app, RibbonTab(RibbonTabId::Insert));
+            frame(&mut app, AREA);
+            press(&mut app, Action(ActionId::ShapeGallery));
+            key(&mut app, Down, Mods::NONE);
+            assert_eq!(app.ui.popover_selected, 1);
+            frame(&mut app, AREA);
+            key(&mut app, Enter, Mods::NONE);
+            assert!(app.ui.active_popover.is_none());
+            assert!(app.ui.selected_shape_id.is_some());
+            key(&mut app, Enter, Mods::NONE);
+            key(&mut app, Char('A'), Mods::NONE);
+            key(&mut app, Esc, Mods::NONE);
+            frame(&mut app, AREA);
+            press(&mut app, RibbonTab(RibbonTabId::Home));
+            frame(&mut app, AREA);
+            press(&mut app, Action(ActionId::FontSize));
+            assert_eq!(app.ui.active_popover, Some(RibbonPopover::FontSizePicker));
+            frame(&mut app, AREA);
+            press(&mut app, PopoverItem(5));
+            let size = |app: &StudioApp| {
+                let shape = &app.session.deck().shapes(256).unwrap()[0];
+                let bitefoundry_pptx::ShapeKind::Shape { text: Some(t), .. } = &shape.kind else {
+                    panic!()
+                };
+                t.paragraphs[0].runs[0].style.size_100pt
+            };
+            assert_eq!(size(&app), Some(2000));
+            frame(&mut app, AREA);
+            press(&mut app, Action(ActionId::FontSize));
+            assert_eq!(app.ui.popover_selected, 5);
+            for code in [Down, Down, Up, Enter] {
+                key(&mut app, code, Mods::NONE);
+            }
+            assert_eq!(size(&app), Some(2400));
+            app.perform_action(ActionId::FontSize);
+            key(&mut app, Esc, Mods::NONE);
+            assert!(app.ui.active_popover.is_none());
+            assert_eq!(size(&app), Some(2400));
+            app.perform_action(ActionId::FontSizeUp);
+            app.perform_action(ActionId::FontSize);
+            let labels = pptx_cli::studio::text_ui::popover_items(&app.frame_view(), &app.hits);
+            assert_eq!(labels[app.ui.popover_selected], "25");
+            key(&mut app, Enter, Mods::NONE);
+            assert_eq!(size(&app), Some(2500));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn table_cell_single_click_and_bidirectional_typing() -> anyhow::Result<()> {
+        for text in [true, false] {
+            let mut app = StudioApp::blank(false, text)?;
+            app.perform_action(ActionId::InsertTable);
+            let id = app.ui.selected_shape_id.unwrap();
+            app.select_slide(256);
+            frame(&mut app, AREA);
+            if text {
+                press(&mut app, StudioHit::TableCell(id, 1, 1));
+            } else {
+                let [x, y] = app.viewport.norm_to_px([0.5, 0.5]);
+                for kind in [Press(Button), Release(Button)] {
+                    mouse(&mut app, kind, (x / 9.) as u16, (y / 18.) as u16);
+                }
+            }
+            for (col, value, code, mods) in [
+                (1, "CellA", Tab, Mods::NONE),
+                (2, "CellB", BackTab, Mods::SHIFT),
+                (1, "!", Esc, Mods::NONE),
+            ] {
+                frame(&mut app, AREA);
+                assert_eq!(app.ui.table_cell, Some((id, 1, col)));
+                assert!(app.manip.text_draft.is_some());
+                for c in value.chars() {
+                    key(&mut app, Char(c), Mods::NONE);
+                }
+                key(&mut app, code, mods);
+            }
+            assert!(matches!(app.ui.edit_mode, EditMode::Normal));
+            let row = &app.session.deck().tables(256)?[0].1.rows[1];
+            assert_eq!(row.cells[1].text.paragraphs[0].runs[0].text, "CellA!");
+            assert_eq!(row.cells[2].text.paragraphs[0].runs[0].text, "CellB");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn table_cell_click_tab_and_outside_commit() -> anyhow::Result<()> {
+        for text in [true, false] {
+            let mut app = StudioApp::blank(false, text)?;
+            app.perform_action(ActionId::InsertTable);
+            let id = app.ui.selected_shape_id.unwrap();
+            frame(&mut app, AREA);
+            if text {
+                press(&mut app, StudioHit::TableCell(id, 1, 1));
+            } else {
+                let [x, y] = app.viewport.norm_to_px([0.5, 0.5]);
+                for kind in [Press(Button), Release(Button)] {
+                    mouse(&mut app, kind, (x / 9.) as u16, (y / 18.) as u16);
+                }
+            }
+            assert_eq!(app.ui.table_cell, Some((id, 1, 1)));
+            assert!(app.manip.text_draft.is_some());
+            handle_event(&mut app, Event::Paste("A".into()), AREA);
+            key(&mut app, Tab, Mods::NONE);
+            assert_eq!(app.ui.table_cell, Some((id, 1, 2)));
+            handle_event(&mut app, Event::Paste("B".into()), AREA);
+            frame(&mut app, AREA);
+            press(&mut app, StudioHit::Action(ActionId::NewSlide));
+            let table = &app.session.deck().tables(256)?[0].1;
+            assert_eq!(table.rows[1].cells[1].text.paragraphs[0].runs[0].text, "A");
+            assert_eq!(table.rows[1].cells[2].text.paragraphs[0].runs[0].text, "B");
+            assert_eq!(app.current_slide_index(), 1);
+            assert!(app.ui.table_cell.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn insert_link_picture_connector_chart_and_reopen() -> anyhow::Result<()> {
+        use bitefoundry_pptx::{HyperlinkAction, ShapeKind};
+        use ActionId::*;
+        let tmp = tempfile::tempdir()?;
+        let picture = tmp.path().join("image.png");
+        image::RgbaImage::from_pixel(4, 3, image::Rgba([21, 78, 220, 255])).save(&picture)?;
+        let mut app = StudioApp::blank(false, false)?;
+        app.perform_action(NewSlide);
+        app.select_slide(256);
+        app.perform_action(InsertTextBox);
+        assert!(app.manip.text_draft.is_some() && app.draft.is_empty());
+        handle_event(&mut app, Event::Paste("Next".into()), AREA);
+        key(&mut app, Enter, Mods::CONTROL);
+        let id = app.ui.selected_shape_id;
+        for url in ["https://example.org/", "2", "#slide:257"] {
+            assert_eq!(app.ui.selected_shape_id, id);
+            app.perform_action(InsertHyperlink);
+            handle_event(&mut app, Event::Paste(url.into()), AREA);
+            key(&mut app, Enter, Mods::NONE);
+            assert!(
+                matches!(app.ui.edit_mode, EditMode::Normal),
+                "{:?}",
+                app.toasts.current()
+            );
+            let ShapeKind::Shape {
+                text: Some(body), ..
+            } = &app.session.deck().shapes(256)?[0].kind
+            else {
+                panic!()
+            };
+            let run = &body.paragraphs[0].runs[0];
+            assert_eq!(run.text, "Next");
+            match run.hyperlink.as_ref().unwrap() {
+                HyperlinkAction::External(link) => assert_eq!(link, url),
+                HyperlinkAction::SlideJump {
+                    target_slide_id, ..
+                } => assert_eq!(*target_slide_id, 257),
+                _ => panic!(),
+            }
+        }
+        app.perform_action(InsertEllipse);
+        key(&mut app, Char('a'), Mods::CONTROL);
+        app.perform_action(InsertConnector);
+        app.perform_action(InsertConnector);
+        app.perform_action(InsertPicture);
+        handle_event(&mut app, Event::Paste(picture.display().to_string()), AREA);
+        key(&mut app, Enter, Mods::NONE);
+        app.select_slide(257);
+        app.perform_action(InsertChart);
+        assert!(app.toasts.is_empty(), "{:?}", app.toasts.current());
+        let file = tmp.path().join("shapes.pptx");
+        app.session.save_as(&file, Default::default())?;
+        let deck = super::PptxDeck::open(file)?;
+        let shapes = deck.shapes(256)?;
+        assert!(
+            matches!(shapes[2].kind,ShapeKind::Connector{start_cxn:Some((a,_)),end_cxn:Some((b,_)),..} if a==shapes[0].id && b==shapes[1].id)
+        );
+        assert!(matches!(
+            shapes[3].kind,
+            ShapeKind::Connector {
+                start_cxn: None,
+                end_cxn: None,
+                ..
+            }
+        ));
+        assert!(matches!(shapes[4].kind, ShapeKind::Picture { .. }));
+        let chart = deck.charts(257)?.remove(0);
+        let bytes = deck.package().read_part(&chart.workbook_part.unwrap())?;
+        let wb = super::XlsxWorkbook::from_bytes(bytes, Default::default())?;
+        assert_eq!(
+            wb.get_cell("Sheet1", super::CellCoord::from_a1("B5").unwrap())?
+                .value,
+            super::CellValue::Number(7.)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compact_overflow_modal_focus_help_and_text_playback() -> anyhow::Result<()> {
+        use StudioHit::*;
+        let area = Rect::new(0, 0, 80, 24);
+        for text in [true, false] {
+            let mut app = StudioApp::blank(false, text)?;
+            frame(&mut app, area);
+            press(&mut app, RibbonOverflow);
+            frame(&mut app, area);
+            let labels = pptx_cli::studio::text_ui::popover_items(&app.frame_view(), &app.hits);
+            let index = labels
+                .iter()
+                .position(|s| s == ActionId::ShapeGallery.label(false))
+                .unwrap();
+            press(&mut app, PopoverItem(index));
+            assert_eq!(app.ui.active_popover, Some(RibbonPopover::ShapeGallery));
+            frame(&mut app, area);
+            press(&mut app, PopoverItem(3));
+            assert!(app.ui.selected_shape_id.is_some());
+            app.perform_action(ActionId::InsertPicture);
+            handle_event(&mut app, Event::Paste("sample".into()), area);
+            frame(&mut app, area);
+            press(&mut app, ModalCard);
+            press(&mut app, ModalInput);
+            assert!(matches!(app.ui.edit_mode, EditMode::InsertPicturePath));
+            assert_eq!(app.editor.caret, 0);
+            key(&mut app, Esc, Mods::NONE);
+            key(&mut app, Char('k'), Mods::CONTROL);
+            handle_event(&mut app, Event::Paste("6".into()), area);
+            frame(&mut app, area);
+            press(&mut app, ModalInput);
+            key(&mut app, Char('F'), Mods::SHIFT);
+            assert!(matches!(&app.ui.edit_mode, EditMode::Palette(state) if state.query == "F6"));
+            key(&mut app, Esc, Mods::NONE);
+            key(&mut app, F(1), Mods::NONE);
+            frame(&mut app, Rect::new(0, 0, 50, 14));
+            key(&mut app, PageDown, Mods::NONE);
+            assert!(app.ui.help_scroll > 0);
+            key(&mut app, PageUp, Mods::NONE);
+            assert_eq!(app.ui.help_scroll, 0);
+            key(&mut app, Esc, Mods::NONE);
+            key(&mut app, Char('h'), Mods::NONE);
+            assert!(app.ui.slideshow.is_none());
+            key(&mut app, Char('m'), Mods::ALT);
+            app.perform_action(ActionId::EditTitle);
+            handle_event(&mut app, Event::Paste("Live report".into()), area);
+            key(&mut app, Enter, Mods::NONE);
+            key(&mut app, F(5), Mods::SHIFT);
+            assert_eq!(app.current_slide_index(), 1);
+            let shown = frame(&mut app, area);
+            if text {
+                assert!(shown.contains("Live report"));
+            }
+            assert!(app.hits.is_empty());
+            key(&mut app, Char('P'), Mods::NONE);
+            assert!(app.ui.slideshow.as_ref().unwrap().presenter_hud);
+            key(&mut app, Char('Q'), Mods::NONE);
+            assert!(app.ui.slideshow.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn real_master_navigation_scroll_and_focus_loss() -> anyhow::Result<()> {
+        use MouseEventKind::{ScrollDown, ScrollUp};
+        let mut app = StudioApp::new(
+            super::DeckSession::open("tests/fixtures/deck_kr.pptx")?,
+            true,
+            false,
+        );
+        frame(&mut app, AREA);
+        for _ in 0..8 {
+            app.perform_action(ActionId::NewSlide);
+        }
+        let id = app.ui.selected_slide_id;
+        assert!(app.session.deck().slides()[8]
+            .layout_part
+            .as_deref()
+            .unwrap()
+            .ends_with("slideLayout3.xml"));
+        frame(&mut app, AREA);
+        target(&app, StudioHit::FilmstripSlide(id));
+        let scroll = app.ui.filmstrip_scroll;
+        assert!(scroll > 0);
+        let l = app.layout;
+        mouse(&mut app, ScrollUp, l.left.x, l.left.y);
+        assert_eq!(app.ui.filmstrip_scroll, scroll - 1);
+        mouse(&mut app, ScrollDown, l.canvas.x, l.canvas.y);
+        assert_eq!(app.current_slide_index(), 9);
+        app.perform_action(ActionId::ZoomIn);
+        frame(&mut app, AREA);
+        let y = app.viewport.slide_rect_px[1];
+        mouse(&mut app, ScrollDown, l.canvas.x, l.canvas.y);
+        frame(&mut app, AREA);
+        assert!(app.viewport.slide_rect_px[1] < y);
+        assert_eq!(app.current_slide_index(), 9);
+        app.perform_action(ActionId::EditNotes);
+        handle_event(&mut app, Event::Paste("1\n2\n3\n4\n5\n6".into()), AREA);
+        frame(&mut app, AREA);
+        press(&mut app, StudioHit::NotesSave);
+        mouse(&mut app, ScrollDown, l.notes.x, l.notes.y);
+        assert_eq!(app.ui.notes_scroll, 1);
+        app.perform_action(ActionId::ToggleReviewDrawer);
+        for n in 0..8 {
+            handle_event(&mut app, Event::Paste(format!("Comment {n}")), AREA);
+            key(&mut app, Enter, Mods::NONE);
+        }
+        frame(&mut app, Rect::new(0, 0, 80, 20));
+        let before = app.ui.filmstrip_scroll;
+        let panel = app.layout.right_drawer_overlay.unwrap();
+        mouse(&mut app, ScrollUp, panel.x, panel.y);
+        mouse(&mut app, ScrollDown, panel.x, panel.y);
+        assert!(app.right_drawer.as_ref().unwrap().scroll > 0);
+        assert_eq!(app.ui.notes_scroll, 1);
+        assert_eq!(app.ui.filmstrip_scroll, before);
+        app.manip.drag = Some(pptx_cli::studio::DragKind::Move);
+        app.manip.previews.insert(1, Default::default());
+        app.manip.live_angle_deg = Some(30.);
+        handle_event(&mut app, Event::FocusLost, AREA);
+        assert!(
+            app.manip.drag.is_none()
+                && app.manip.live_angle_deg.is_none()
+                && app.manip.previews.is_empty()
+        );
         Ok(())
     }
 
@@ -482,7 +1027,7 @@ fn chart_cache_and_embedded_sheet_change_together() {
         (bytes, c, cell("C2"), cell("B3"), cell("A2"))
     };
     chart(
-        json!({"kind":"line","series":[{"name":"A","categories":["봄","여름"],"values":[2.5,4]},{"name":"B","categories":["봄","여름"],"values":[6,7]}]}),
+        json!({"kind":"line","xfrm":{"ext_cx":4100000,"off_y":8500},"series":[{"name":"A","categories":["봄","여름"],"values":[2.5,4]},{"name":"B","categories":["봄","여름"],"values":[6,7]}]}),
     );
     let (initial, c, second, tail, _) = read();
     assert_eq!(second, CellValue::Number(6.));
@@ -515,7 +1060,13 @@ fn chart_cache_and_embedded_sheet_change_together() {
     assert_eq!(c.series[0].values, [Some(42.)]);
     assert_eq!(second, CellValue::Empty);
     assert_eq!(tail, CellValue::Empty);
-    chart(json!({"shape_id":id,"title":"Renamed"}));
+    chart(json!({"shape_id":id,"title":"Renamed","xfrm":{"off_x":9000}}));
+    let deck = PptxDeck::open(root.join("a.pptx")).unwrap();
+    let bounds = deck.shapes(256).unwrap()[0].raw_xfrm.unwrap();
+    assert_eq!(
+        (bounds.off_x, bounds.off_y, bounds.ext_cx),
+        (9000, 8500, 4100000)
+    );
     let (title, c, ..) = read();
     assert_eq!(c.title.as_deref(), Some("Renamed"));
     assert_eq!(title, changed);
@@ -996,6 +1547,123 @@ async fn markdown_export_and_index_search_across_transports() -> anyhow::Result<
         assert_eq!(hits["total"], 1);
         assert_eq!(hits["hits"][0]["slide_id"], 257);
         assert_eq!(hits["hits"][0]["file_name"], "a.pptx");
+    }
+    Ok(())
+}
+
+#[test]
+fn update_styles_connector_and_table_preserves_existing_content() -> anyhow::Result<()> {
+    use bitefoundry_pptx::{ColorSpec, FillSpec, ShapeKind};
+    let dir = blank_dir();
+    call(
+        dir.path(),
+        "edit",
+        json!({"path":"a.pptx","edits":[
+            {"op":"shape","action":"add","slide_id":256,"text":"first\nsecond"},
+            {"op":"shape","action":"update","slide_id":256,"shape_id":2,"bold":true,"color":"112233","size_pt":27},
+            {"op":"shape","action":"add","slide_id":256,"text":"end"},
+            {"op":"shape","action":"connector","slide_id":256,"start_id":2,"end_id":3,"start_site":1,"end_site":2},
+            {"op":"shape","action":"update","slide_id":256,"shape_id":4,"color":"112233"},
+            {"op":"table","slide_id":256,"rows":[["x"]],"xfrm":{"off_x":123,"ext_cx":8000000,"ext_cy":2000000}},
+            {"op":"table","slide_id":256,"shape_id":5,"rows":[["a","b"],["c","d"]],"xfrm":{"off_y":987}}
+        ]}),
+    );
+    let deck = PptxDeck::open(dir.path().join("a.pptx"))?;
+    let shapes = deck.shapes(256)?;
+    let color = FillSpec::Solid(ColorSpec::Srgb([17, 34, 51], vec![]));
+    let ShapeKind::Shape {
+        text: Some(text), ..
+    } = &shapes[0].kind
+    else {
+        panic!()
+    };
+    assert_eq!(text.paragraphs.len(), 2);
+    for (p, expected) in text.paragraphs.iter().zip(["first", "second"]) {
+        let r = &p.runs[0];
+        assert_eq!(r.text, expected);
+        assert_eq!(r.style.fill.as_ref(), Some(&color));
+        assert_eq!((r.style.size_100pt, r.style.bold), (Some(2700), Some(true)));
+    }
+    let ShapeKind::Connector {
+        line: Some(line),
+        start_cxn,
+        end_cxn,
+        ..
+    } = &shapes[2].kind
+    else {
+        panic!()
+    };
+    assert_eq!(line.fill, color);
+    assert_eq!((*start_cxn, *end_cxn), (Some((2, 1)), Some((3, 2))));
+    let t = shapes[3].raw_xfrm.unwrap();
+    assert_eq!(
+        (t.off_x, t.off_y, t.ext_cx, t.ext_cy),
+        (123, 987, 8000000, 2000000)
+    );
+    let tables = deck.tables(256)?;
+    assert_eq!(tables[0].1.cols_emu, [4000000, 4000000]);
+    assert!(tables[0].1.rows.iter().all(|r| r.height_emu == 1000000));
+    Ok(())
+}
+
+#[test]
+fn compact_write_result_and_outline_pages() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let scope = PathScope::new(Some(dir.path()))?;
+    let args = json!({"path":"budget.pptx"});
+    let compact = json!({"ok":true,"truncated":true});
+    let min = compact.to_string().len();
+    assert!(api::execute(&scope, "new", &args, min - 1).is_err());
+    assert!(!dir.path().join("budget.pptx").exists());
+    let out = api::execute(&scope, "new", &args, min)?;
+    assert_eq!(out.structured_content, Some(compact));
+    assert_eq!(out.text.len(), min);
+    api::execute(
+        &scope,
+        "slide",
+        &json!({"path":"budget.pptx","action":"add"}),
+        100,
+    )?;
+    let slides = api::execute(&scope, "outline", &args, 10000)?
+        .structured_content
+        .unwrap()["slides"]
+        .clone();
+    let limit = json!({"slides":[slides[0]],"truncated":true})
+        .to_string()
+        .chars()
+        .count();
+    let page = api::execute(&scope, "outline", &args, limit)?
+        .structured_content
+        .unwrap();
+    assert_eq!(page, json!({"slides":[slides[0]],"truncated":true}));
+    let next = api::execute(
+        &scope,
+        "outline",
+        &json!({"path":"budget.pptx","offset":1}),
+        10000,
+    )?
+    .structured_content
+    .unwrap();
+    assert_eq!(next["slides"], json!([slides[1]]));
+    let error = api::execute(
+        &scope,
+        "export",
+        &json!({"path":"budget.pptx","format":"markdown"}),
+        min,
+    )
+    .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("raise --max-output-chars or pass output_path"));
+    for name in ["pptx_print", "pptx_edit", "pptx_sanitize", "pptx_slide"] {
+        assert!(
+            api::TOOLS
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap()
+                .annotations
+                .destructive_hint
+        );
     }
     Ok(())
 }

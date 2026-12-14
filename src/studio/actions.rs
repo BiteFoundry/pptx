@@ -134,7 +134,7 @@ actions! {
     SlideShow {
         PlayFromStart, "From start", "처음부터", "F5";
         PlayFromCurrent, "From current", "현재부터", "Shift+F5";
-        TogglePresenterHud, "Presenter HUD", "발표자 정보", "H";
+        TogglePresenterHud, "Presenter HUD", "발표자 정보", "P";
     }
     Review {
         ToggleReviewDrawer, "Comments", "댓글", "";
@@ -151,13 +151,162 @@ actions! {
         ZoomOut, "Zoom out", "축소", "Ctrl+-";
         ZoomFit, "Fit", "화면에 맞춤", "Ctrl+0";
         ToggleLang, "Language", "언어", "F8";
-        OpenPalette, "Command palette", "명령 팔레트", "Ctrl+Shift+P";
+        OpenPalette, "Command palette", "명령 팔레트", "Ctrl+K";
         OpenHelp, "Help", "도움말", "F1";
+    }
+    Home {
+        FontFamily, "Font", "글꼴", "";
+        FontSize, "Font size", "글꼴 크기", "";
+        FontSizeUp, "Increase font size", "글꼴 크게", "Ctrl+Shift+>";
+        FontSizeDown, "Decrease font size", "글꼴 작게", "Ctrl+Shift+<";
+        ToggleBold, "Bold", "굵게", "Ctrl+B";
+        ToggleItalic, "Italic", "기울임꼴", "Ctrl+I";
+        ToggleUnderline, "Underline", "밑줄", "Ctrl+U";
+        TextColor, "Font color", "글꼴 색", "";
+        ToggleBullets, "Bullets", "글머리 기호", "";
+        CycleAlign, "Text alignment", "텍스트 맞춤", "";
+        ShapeFill, "Shape fill", "도형 채우기", "";
+        ShapeOutline, "Shape outline", "도형 윤곽선", "";
+        LayoutGallery, "Layout", "레이아웃", "";
+        ShapeGallery, "Shapes", "도형", "";
+        ArrangeMenu, "Arrange", "정렬", "";
+    }
+    Design {
+        ThemeGallery, "Themes", "테마", "";
+    }
+    Insert {
+        InsertArrow, "Arrow", "화살표", "";
+        InsertPicture, "Picture", "그림", "";
+        InsertChart, "Chart", "차트", "";
+        InsertConnector, "Connector", "연결선", "";
+        InsertHyperlink, "Hyperlink", "하이퍼링크", "";
+    }
+    View {
+        ToggleFormatDrawer, "Format", "서식", "Ctrl+1";
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RibbonGroup {
+    pub label_en: &'static str,
+    pub label_ko: &'static str,
+    pub actions: &'static [ActionId],
+}
+
+macro_rules! group {
+    ($en:literal, $ko:literal, $($id:ident),+) => {
+        RibbonGroup {
+            label_en: $en,
+            label_ko: $ko,
+            actions: &[$(ActionId::$id),+],
+        }
+    };
+}
+
+// Indexed by RibbonTabId. An action can appear on multiple tabs or only in the palette.
+pub const RIBBON_GROUPS: [&[RibbonGroup]; RibbonTabId::ALL.len()] = [
+    &[
+        group!("File", "파일", NewDeck, OpenDeck, Save, SaveAs),
+        group!(
+            "Export",
+            "내보내기",
+            ExportPdf,
+            ExportPng,
+            ExportMarkdown,
+            PrintDeck
+        ),
+        group!("Exit", "종료", Quit),
+    ],
+    &[
+        group!("Slides", "슬라이드", NewSlide, LayoutGallery),
+        group!(
+            "Font",
+            "글꼴",
+            FontFamily,
+            FontSize,
+            ToggleBold,
+            ToggleItalic,
+            ToggleUnderline,
+            TextColor
+        ),
+        group!("Paragraph", "단락", ToggleBullets, CycleAlign),
+        group!(
+            "Drawing",
+            "그리기",
+            InsertTextBox,
+            ShapeGallery,
+            ShapeFill,
+            ArrangeMenu
+        ),
+    ],
+    &[
+        group!("Drawing", "그리기", InsertTextBox, ShapeGallery),
+        group!(
+            "Objects",
+            "개체",
+            InsertPicture,
+            InsertTable,
+            InsertChart,
+            InsertConnector
+        ),
+        group!(
+            "Links and comments",
+            "링크 및 댓글",
+            InsertHyperlink,
+            ToggleReviewDrawer
+        ),
+    ],
+    &[
+        group!("Design", "디자인", ThemeGallery, LayoutGallery),
+        group!("Background", "배경", BgLight, BgDark, BgAccent),
+    ],
+    &[group!(
+        "Slide show",
+        "슬라이드 쇼",
+        PlayFromStart,
+        PlayFromCurrent,
+        TogglePresenterHud
+    )],
+    &[group!(
+        "Review",
+        "검토",
+        ToggleReviewDrawer,
+        ToggleAuditDrawer,
+        QuickAuditToast,
+        EditNotes
+    )],
+    &[
+        group!(
+            "Panes",
+            "창",
+            ToggleFilesDrawer,
+            ToggleFilmstrip,
+            ToggleNotesPane,
+            ToggleFormatDrawer,
+            ToggleTextUi
+        ),
+        group!("Zoom", "확대/축소", ZoomOut, ZoomIn, ZoomFit),
+        group!(
+            "Studio",
+            "스튜디오",
+            ToggleTheme,
+            ToggleLang,
+            OpenPalette,
+            OpenHelp
+        ),
+    ],
+];
+
+pub fn ribbon_groups(tab: RibbonTabId) -> &'static [RibbonGroup] {
+    RIBBON_GROUPS[tab as usize]
+}
+
 pub fn tab_actions(tab: RibbonTabId) -> impl Iterator<Item = &'static ActionMeta> {
-    ACTIONS.iter().filter(move |a| a.tab == tab)
+    ribbon_groups(tab)
+        .iter()
+        .flat_map(|group| group.actions)
+        .copied()
+        .map(meta)
 }
 
 pub fn meta(id: ActionId) -> &'static ActionMeta {
@@ -181,4 +330,45 @@ pub fn palette_entries(ko: bool) -> Vec<PaletteEntry> {
             ))
         })
         .collect()
+}
+
+#[test]
+fn ribbon_reuses_palette_entries_across_tabs() {
+    use ActionId::*;
+    use RibbonTabId::*;
+    assert_eq!(meta(TogglePresenterHud).shortcut, "P");
+    assert_eq!(meta(OpenPalette).shortcut, "Ctrl+K");
+    for (tab, sizes) in [
+        (File, &[4, 4, 1][..]),
+        (Home, &[2, 6, 2, 4]),
+        (Insert, &[2, 4, 2]),
+        (Design, &[2, 3]),
+        (SlideShow, &[3]),
+        (Review, &[4]),
+        (View, &[5, 3, 4]),
+    ] {
+        assert!(ribbon_groups(tab)
+            .iter()
+            .map(|g| g.actions.len())
+            .eq(sizes.iter().copied()));
+        assert_eq!(tab_actions(tab).count(), sizes.iter().sum::<usize>());
+    }
+    assert!(tab_actions(Home).map(|a| a.id).eq([
+        NewSlide,
+        LayoutGallery,
+        FontFamily,
+        FontSize,
+        ToggleBold,
+        ToggleItalic,
+        ToggleUnderline,
+        TextColor,
+        ToggleBullets,
+        CycleAlign,
+        InsertTextBox,
+        ShapeGallery,
+        ShapeFill,
+        ArrangeMenu,
+    ]));
+    assert!(tab_actions(Design).any(|a| a.id == LayoutGallery));
+    assert!(tab_actions(Insert).any(|a| a.id == InsertTextBox));
 }

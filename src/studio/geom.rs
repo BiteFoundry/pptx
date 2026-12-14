@@ -2,15 +2,40 @@ use super::{
     actions::{ActionId, RibbonTabId},
     layout::StudioLayout,
 };
-use crate::export::{ExportOptions, PdfLayout};
+use crate::{
+    export::{ExportOptions, PdfLayout},
+    render::SlideScene,
+};
+use bitefoundry_media::TerminalImageProtocol;
 use bitefoundry_pixel_ui::StudioPalette;
 use bitefoundry_pptx::{PptxDeck, TextStyle, Transform2D};
-use bitefoundry_theme::SemanticStyles;
-use bitefoundry_tui_chrome::{ConfirmSpec, Editor, PaletteState};
+use bitefoundry_theme::{BrandAccent, SemanticStyles};
+use bitefoundry_tui_chrome::{ConfirmSpec, Editor, PaletteState, ToastLevel};
 use bitefoundry_tui_mouse::{DragDropState, PaneDividerDrag};
-use ratatui::layout::Rect;
+use ratatui::{layout::Rect, style::Color::Rgb};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
+
+pub const PPTX_BRAND: BrandAccent = BrandAccent {
+    primary_light: Rgb(210, 71, 38),
+    primary_dark: Rgb(249, 115, 22),
+    secondary_light: Rgb(180, 83, 9),
+    secondary_dark: Rgb(251, 191, 36),
+    tertiary_light: Rgb(71, 85, 105),
+    tertiary_dark: Rgb(148, 163, 184),
+    pill_fg_light: Rgb(154, 52, 18),
+    pill_bg_light: Rgb(255, 237, 213),
+    pill_fg_dark: Rgb(254, 215, 170),
+    pill_bg_dark: Rgb(83, 39, 22),
+    pill_hover_fg_light: Rgb(124, 45, 18),
+    pill_hover_bg_light: Rgb(254, 215, 170),
+    pill_hover_fg_dark: Rgb(255, 247, 237),
+    pill_hover_bg_dark: Rgb(124, 45, 18),
+    selected_fg_light: Rgb(112, 38, 16),
+    selected_bg_light: Rgb(255, 228, 214),
+    selected_fg_dark: Rgb(255, 237, 213),
+    selected_bg_dark: Rgb(94, 49, 31),
+};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DrawerKind {
@@ -18,6 +43,31 @@ pub enum DrawerKind {
     Files,
     Review,
     Audit,
+    Format,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorTarget {
+    Text,
+    Fill,
+    Outline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RibbonPopover {
+    LayoutGallery,
+    ThemeGallery,
+    ShapeGallery,
+    ArrangeMenu,
+    ColorPicker(ColorTarget),
+    FontPicker,
+    FontSizePicker,
+    Overflow,
+    ContextMenu {
+        x: u16,
+        y: u16,
+        slide_index: Option<usize>,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -26,6 +76,7 @@ pub struct RightDrawerState {
     pub width: Option<u16>,
     pub scroll: usize,
     pub query: String,
+    pub file_hits: Vec<String>,
     pub selected: usize,
 }
 
@@ -114,6 +165,8 @@ pub enum EditMode {
     },
     Export(ExportDialogState),
     OpenPath,
+    InsertPicturePath,
+    InsertLinkUrl,
     SaveAs,
     Confirm(ConfirmSpec),
     Palette(PaletteState),
@@ -158,11 +211,17 @@ pub struct StudioUiState {
     pub ribbon_collapsed: bool,
     pub ribbon_full: Option<bool>,
     pub filmstrip_open: bool,
+    pub compact_filmstrip_open: bool,
     pub filmstrip_width: Option<u16>,
     pub filmstrip_scroll: usize,
     pub notes_open: bool,
+    pub notes_scroll: usize,
+    pub help_scroll: usize,
     pub notes_rows: u16,
-    pub notes_focused: bool,
+    pub active_popover: Option<RibbonPopover>,
+    pub popover_selected: usize,
+    pub pan_pt: [f32; 2],
+    pub table_cell: Option<(u32, usize, usize)>,
     pub zoom: f32,
     pub zoom_fit: bool,
     pub selected_slide_id: u32,
@@ -184,11 +243,17 @@ impl Default for StudioUiState {
             ribbon_collapsed: false,
             ribbon_full: None,
             filmstrip_open: true,
+            compact_filmstrip_open: false,
             filmstrip_width: None,
             filmstrip_scroll: 0,
             notes_open: true,
+            notes_scroll: 0,
+            help_scroll: 0,
             notes_rows: 5,
-            notes_focused: false,
+            active_popover: None,
+            popover_selected: 0,
+            pan_pt: [0.; 2],
+            table_cell: None,
             zoom: 1.,
             zoom_fit: true,
             selected_slide_id: 0,
@@ -316,6 +381,16 @@ pub enum StudioHit {
     ModalItem(usize),
     ModalConfirm(bool),
     ModalBackdrop,
+    ModalCard,
+    ModalInput,
+    RibbonOverflow,
+    PopoverItem(usize),
+    Placeholder(usize),
+    TableCell(u32, usize, usize),
+    ContextMenuItem(usize),
+    NotesSave,
+    StatusLayout,
+    FormatField(usize),
 }
 
 pub struct StudioFrameView<'a> {
@@ -337,6 +412,12 @@ pub struct StudioFrameView<'a> {
     pub active_notes: String,
     pub active_slide_index: usize,
     pub active_layout_name: String,
+    pub toast: Option<(String, ToastLevel)>,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub protocol: TerminalImageProtocol,
+    pub preedit: Option<String>,
+    pub scene: Option<&'a SlideScene>,
 }
 
 #[test]

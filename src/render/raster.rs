@@ -213,13 +213,18 @@ pub fn render_scene_to_surface(
     surf: &mut PixelSurface<'_>,
     dst_rect_px: [f32; 4],
 ) {
+    if !(scene.width_pt > 0. && scene.height_pt > 0.) {
+        return;
+    }
     let [x, y, w, h] = dst_rect_px;
     let Some(dst) = Rect::from_xywh(x, y, w, h) else {
         return;
     };
     let mut tx = Transform::from_row(w / scene.width_pt, 0., 0., h / scene.height_pt, x, y);
     let mut transforms = vec![];
-    let mut mask = Mask::new(surf.width(), surf.height()).unwrap();
+    let Some(mut mask) = Mask::new(surf.width(), surf.height()) else {
+        return;
+    };
     mask.fill_path(
         &PathBuilder::from_rect(dst),
         FillRule::Winding,
@@ -242,6 +247,14 @@ pub fn render_scene_to_surface(
                 let next = intersect(&mask, *r, tx);
                 clips.push(mask);
                 mask = next;
+            }
+            SceneOp::PushClipPath(path) => {
+                clips.push(mask.clone());
+                if let Some(p) = to_tiny_skia_path(path) {
+                    mask.intersect_path(&p, FillRule::Winding, true, tx);
+                } else {
+                    mask.clear();
+                }
             }
             SceneOp::PopClip => {
                 if let Some(prev) = clips.pop() {

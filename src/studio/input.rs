@@ -1,5 +1,7 @@
 //! Translate terminal events into Studio actions and the smallest necessary repaint.
-use super::{actions, slideshow, ActionId, EditMode, StudioApp, StudioHit};
+use super::{
+    actions, slideshow, ActionId, DrawerKind, EditMode, RibbonPopover, StudioApp, StudioHit,
+};
 use bitefoundry_pptx::PptxEdit;
 use bitefoundry_tui_chrome::{is_actionable_key, PaletteOutcome};
 use bitefoundry_tui_mouse::{
@@ -11,7 +13,6 @@ use ratatui::{
     },
     layout::{Margin, Position, Rect},
 };
-use tiny_skia::{Point, Transform};
 
 /// Coalescing a burst keeps the strongest outstanding repaint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -26,11 +27,16 @@ use InputOutcome::*;
 
 pub fn handle_event(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome {
     if matches!(ev, Event::Resize(..) | Event::FocusLost) {
+        app.manip.drag = None;
+        app.manip.previews.clear();
+        app.manip.snap_guides.clear();
+        app.manip.live_angle_deg = None;
         app.ui.notes_drag = None;
         app.ui.drag_reorder = None;
         app.ui.hover = None;
         app.clicks.reset();
         if matches!(ev, Event::Resize(..)) {
+            app.ui.compact_filmstrip_open = false;
             app.hits.clear();
         }
         return Base;
@@ -38,6 +44,25 @@ pub fn handle_event(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome 
     if let Event::Key(k) = ev {
         if !is_actionable_key(k) {
             return Ignored;
+        }
+        if app.ui.active_popover.is_some() {
+            match k.code {
+                KeyCode::Up | KeyCode::Down => {
+                    app.ui.hover = None;
+                    let last = app.menu_items().len().saturating_sub(1);
+                    let delta = if k.code == KeyCode::Up { -1 } else { 1 };
+                    app.ui.popover_selected = app
+                        .ui
+                        .popover_selected
+                        .saturating_add_signed(delta)
+                        .min(last);
+                }
+                KeyCode::Enter => activate_item(app, app.ui.popover_selected),
+                _ => app.ui.active_popover = None,
+            }
+            if !matches!(k.code, KeyCode::F(5 | 6)) {
+                return Base;
+            }
         }
         if k.code == KeyCode::F(5)
             && app.ui.slideshow.is_none()
@@ -65,10 +90,53 @@ pub fn handle_event(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome 
             _ => Ignored,
         };
     }
-    if let Some(outcome) = super::export_dialog::handle_event(app, &ev)
-        .or_else(|| super::review_drawer::handle_event(app, &ev))
-        .or_else(|| super::canvas_edit::handle_event(app, &ev))
-    {
+    if let Some(outcome) = super::export_dialog::handle_event(app, &ev) {
+        return outcome;
+    }
+    if app.ui.active_popover.is_some() {
+        return match ev {
+            Event::Mouse(m) => mouse(app, m),
+            _ => Ignored,
+        };
+    }
+    let inline = matches!(app.ui.edit_mode, EditMode::InlineText { .. });
+    if let Event::Mouse(m) = ev {
+        if inline || matches!(app.ui.edit_mode, EditMode::Normal) {
+            if let Some(result) = pointer(app, m) {
+                return result;
+            }
+        }
+    }
+    if let Event::Key(k) = ev {
+        if inline && k.modifiers.contains(KeyModifiers::CONTROL) && app.inline_target.is_some() {
+            if matches!(k.code, KeyCode::Char('s' | 'S')) {
+                if app.commit_active_edit()
+                    && (app.session.path().is_some() || k.modifiers.contains(KeyModifiers::SHIFT))
+                {
+                    shortcut(app, k);
+                }
+                return Base;
+            }
+            if app.manip.text_draft.is_some()
+                && matches!(
+                    k.code,
+                    KeyCode::Char('b' | 'B' | 'i' | 'I' | 'u' | 'U' | '1' | '>' | '<' | '.' | ',')
+                )
+            {
+                return shortcut(app, k);
+            }
+        }
+    }
+    let drawer = app.right_drawer.as_ref().map(|d| d.kind);
+    let editing_canvas = !app.drawer_focus
+        && matches!(app.ui.edit_mode, EditMode::Normal)
+        && (matches!(ev,Event::Key(k) if k.code != KeyCode::Esc) || matches!(ev, Event::Paste(_)));
+    let result = match drawer {
+        Some(DrawerKind::Format) => super::format_drawer::handle_event(app, &ev),
+        Some(_) if editing_canvas => None,
+        _ => super::review_drawer::handle_event(app, &ev),
+    };
+    if let Some(outcome) = result.or_else(|| super::canvas_edit::handle_event(app, &ev)) {
         return outcome;
     }
     match ev {
@@ -76,10 +144,15 @@ pub fn handle_event(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome 
         Event::Key(k) => key(app, k),
         Event::Paste(s) => match &mut app.ui.edit_mode {
             EditMode::Palette(state) => {
-                state.handle_paste(&s);
+                app.editor.paste(&mut state.query, &s, false);
+                state.selected = 0;
                 Base
             }
-            EditMode::InlineText { .. } | EditMode::OpenPath | EditMode::SaveAs => {
+            EditMode::InlineText { .. }
+            | EditMode::OpenPath
+            | EditMode::SaveAs
+            | EditMode::InsertPicturePath
+            | EditMode::InsertLinkUrl => {
                 let multiline = matches!(app.ui.edit_mode, EditMode::InlineText { .. });
                 app.editor.paste(&mut app.draft, &s, multiline);
                 draft_damage(app)
@@ -105,6 +178,17 @@ fn key(app: &mut StudioApp, k: KeyEvent) -> InputOutcome {
     use KeyCode::*;
     match &mut app.ui.edit_mode {
         EditMode::Normal => return shortcut(app, k),
+        EditMode::Palette(state)
+            if matches!(
+                k.code,
+                Left | Right | Home | End | Delete | Backspace | Char(_)
+            ) && !k
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            app.editor.edit(&mut state.query, k, true);
+            state.selected = 0;
+        }
         EditMode::Palette(state) => match state.handle_key(k) {
             PaletteOutcome::Selected(i) => app.perform_action(actions::ACTIONS[i].id),
             PaletteOutcome::Closed => app.cancel_inline_edit(),
@@ -118,14 +202,51 @@ fn key(app: &mut StudioApp, k: KeyEvent) -> InputOutcome {
         EditMode::Export(_) => return super::export_dialog::key(app, k),
         EditMode::Help => match k.code {
             Esc | F(1) | Char('q' | 'Q') => app.cancel_inline_edit(),
+            Up | Down | PageUp | PageDown => {
+                let rows = app
+                    .hits
+                    .entries()
+                    .iter()
+                    .rev()
+                    .take_while(|(_, h)| matches!(h, StudioHit::ModalItem(_)))
+                    .count()
+                    .max(1);
+                let max = actions::ACTIONS
+                    .iter()
+                    .filter(|a| !a.shortcut.is_empty())
+                    .count()
+                    .saturating_sub(rows);
+                let n = if matches!(k.code, PageUp | PageDown) {
+                    rows
+                } else {
+                    1
+                };
+                app.ui.help_scroll = if matches!(k.code, Up | PageUp) {
+                    app.ui.help_scroll.saturating_sub(n)
+                } else {
+                    (app.ui.help_scroll + n).min(max)
+                };
+            }
             _ => return Ignored,
         },
-        EditMode::InlineText { .. } | EditMode::OpenPath | EditMode::SaveAs => {
+        EditMode::InlineText { .. }
+        | EditMode::OpenPath
+        | EditMode::SaveAs
+        | EditMode::InsertPicturePath
+        | EditMode::InsertLinkUrl => {
             let inline = matches!(app.ui.edit_mode, EditMode::InlineText { .. });
             let damage = draft_damage(app);
             match k.code {
                 Esc => app.cancel_inline_edit(),
-                Enter if damage == NotesOnly && !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                Enter
+                    if (damage == NotesOnly
+                        || k.modifiers.contains(KeyModifiers::SHIFT)
+                            && app
+                                .inline_target
+                                .as_ref()
+                                .is_some_and(|t| t.action == ActionId::EditBody))
+                        && !k.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
                     app.editor.paste(&mut app.draft, "\n", true);
                     return damage;
                 }
@@ -136,7 +257,7 @@ fn key(app: &mut StudioApp, k: KeyEvent) -> InputOutcome {
                 }
                 F(8) => app.perform_action(ActionId::ToggleLang),
                 _ => {
-                    app.editor.edit(&mut app.draft, k, inline);
+                    app.editor.edit(&mut app.draft, k, true);
                     return damage;
                 }
             }
@@ -158,6 +279,12 @@ fn shortcut(app: &mut StudioApp, k: KeyEvent) -> InputOutcome {
             Char('z' | 'Z') => Undo,
             Char('y' | 'Y') => Redo,
             Char('m' | 'M') => NewSlide,
+            Char('1') => ToggleFormatDrawer,
+            Char('b' | 'B') => ToggleBold,
+            Char('i' | 'I') => ToggleItalic,
+            Char('u' | 'U') => ToggleUnderline,
+            Char('>' | '.') if shift => FontSizeUp,
+            Char('<' | ',') if shift => FontSizeDown,
             Char('d' | 'D') => DuplicateSlide,
             Char('n' | 'N') if shift => EditNotes,
             Char('n' | 'N') => NewDeck,
@@ -179,16 +306,13 @@ fn shortcut(app: &mut StudioApp, k: KeyEvent) -> InputOutcome {
         match k.code {
             F(1) => OpenHelp,
             F(2) if shift => EditNotes,
-            Enter | F(2) => {
-                edit_selected(app);
-                return Base;
-            }
+            Enter | F(2) => EditTitle,
             F(5) if shift => PlayFromCurrent,
             F(5) => PlayFromStart,
             F(8) => ToggleLang,
             F(12) => SaveAs,
             Delete => DeleteSlide,
-            Char('h' | 'H') => TogglePresenterHud,
+            Char('m' | 'M') if k.modifiers.contains(KeyModifiers::ALT) => NewSlide,
             Up if k.modifiers.contains(KeyModifiers::ALT) => MoveSlideUp,
             Down if k.modifiers.contains(KeyModifiers::ALT) => MoveSlideDown,
             Up | PageUp | Down | PageDown => {
@@ -202,6 +326,7 @@ fn shortcut(app: &mut StudioApp, k: KeyEvent) -> InputOutcome {
                 return Base;
             }
             Esc => {
+                app.ui.table_cell = None;
                 app.ui.selected_shape_id = None;
                 app.manip = Default::default();
                 app.ui.drag_reorder = None;
@@ -215,35 +340,98 @@ fn shortcut(app: &mut StudioApp, k: KeyEvent) -> InputOutcome {
     Base
 }
 
-fn edit_selected(app: &mut StudioApp) {
-    if app.ui.selected_shape_id.is_some() {
-        if let Err(e) = app.begin_inline(app.ui.selected_slide_id, ActionId::InsertTextBox) {
-            app.toasts.error(e.to_string());
+// Settle the current editor before dispatching an outside press to its actual target.
+fn pointer(app: &mut StudioApp, m: MouseEvent) -> Option<InputOutcome> {
+    use MouseButton::{Left, Right};
+    use MouseEventKind::*;
+    use StudioHit::*;
+    let pos = Position::new(m.column, m.row);
+    let hit = app.hits.hit(pos.x, pos.y);
+    let layout = app.layout;
+    let drawer = layout
+        .right_drawer_overlay
+        .unwrap_or(layout.right_drawer)
+        .contains(pos);
+    if matches!(m.kind, ScrollUp | ScrollDown) {
+        if drawer {
+            return None;
         }
-    } else {
-        app.perform_action(ActionId::EditTitle);
+        let delta = if m.kind == ScrollDown { 1 } else { -1 };
+        let count = app.session.deck().slides().len();
+        if layout.left.contains(pos) || layout.filmstrip_overlay.is_some_and(|r| r.contains(pos)) {
+            app.ui.filmstrip_scroll = app
+                .ui
+                .filmstrip_scroll
+                .saturating_add_signed(delta)
+                .min(count.saturating_sub(1));
+        } else if layout.notes.contains(pos) {
+            if draft_damage(app) == NotesOnly {
+                app.editor.vertical(&app.draft, delta > 0);
+            } else {
+                let max = bitefoundry_tui_mouse::visual_row_count(
+                    &app.active_notes_text(),
+                    layout.notes.width.saturating_sub(2).max(1),
+                )
+                .saturating_sub(layout.notes.height.saturating_sub(1) as usize);
+                app.ui.notes_scroll = app.ui.notes_scroll.saturating_add_signed(delta).min(max);
+            }
+        } else if layout.canvas.contains(pos) {
+            if !app.ui.zoom_fit && app.ui.zoom > 1. {
+                let limit = app.viewport.slide_h_pt * (1. - 1. / app.ui.zoom) / 2.;
+                app.ui.pan_pt[1] = (app.ui.pan_pt[1] + delta as f32 * 24.).clamp(-limit, limit);
+            } else if matches!(app.ui.edit_mode, EditMode::Normal) {
+                let next = app.current_slide_index().saturating_add_signed(delta);
+                if next != app.current_slide_index() {
+                    app.select_slide_by_index(next);
+                }
+            }
+        } else {
+            return Some(Ignored);
+        }
+        return Some(Base);
     }
+    if !matches!(m.kind, Down(Left | Right)) {
+        return None;
+    }
+    if matches!(app.ui.edit_mode, EditMode::InlineText { .. }) && app.inline_target.is_some() {
+        match hit {
+            Some(NotesSave) => {
+                app.commit_active_edit();
+                return Some(Base);
+            }
+            Some(NotesArea) if draft_damage(app) == NotesOnly => return Some(mouse(app, m)),
+            Some(ModalCard) if app.text_ui => return Some(Ignored),
+            Some(ModalInput)
+                if !drawer
+                    || app.text_ui
+                        && app
+                            .hits
+                            .find_rect(|h| *h == ModalCard)
+                            .is_some_and(|r| r.contains(pos)) =>
+            {
+                return Some(mouse(app, m))
+            }
+            Some(FormatField(_)) if app.manip.text_draft.is_some() => return None,
+            Some(CanvasStage | CanvasShape(_) | Placeholder(_) | TableCell(..))
+                if app.manip.text_draft.is_some() =>
+            {
+                return None
+            }
+            _ => {
+                if !app.commit_active_edit() {
+                    return Some(Base);
+                }
+            }
+        }
+    }
+    app.drawer_focus = drawer;
+    None
 }
 
-fn shape_at(app: &mut StudioApp, pos: Position) -> Option<u32> {
-    let (w, h) = app.ui.last_cell_px;
-    let pixel = [
-        (pos.x as f32 + 0.5) * w as f32,
-        (pos.y as f32 + 0.5) * h as f32,
-    ];
-    app.viewport.px_to_norm(pixel)?;
-    let [x, y] = app.viewport.px_to_pt(pixel);
-    let scene = app.ensure_scene(app.ui.selected_slide_id).ok()?;
-    scene.hit_bounds.iter().rev().find_map(|b| {
-        let [a, bx, c, d, tx, ty] = b.transform;
-        let mut point = Point::from_xy(x, y);
-        Transform::from_row(a, bx, c, d, tx, ty)
-            .invert()?
-            .map_point(&mut point);
-        let [left, top, w, h] = b.local_rect_pt;
-        ((left..=left + w).contains(&point.x) && (top..=top + h).contains(&point.y))
-            .then_some(b.shape_id)
-    })
+fn activate_item(app: &mut StudioApp, index: usize) {
+    if let Err(e) = app.choose(index) {
+        app.toasts.error(e.to_string());
+    }
 }
 
 fn mouse(app: &mut StudioApp, m: MouseEvent) -> InputOutcome {
@@ -262,26 +450,51 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> InputOutcome {
     if matches!(m.kind, Drag(Left) | Up(Left)) {
         return drag(app, pos, hit, m.kind == Up(Left));
     }
-    if matches!(m.kind, ScrollUp | ScrollDown) && matches!(app.ui.edit_mode, EditMode::Normal) {
-        let scroll = &mut app.ui.filmstrip_scroll;
-        *scroll = if m.kind == ScrollUp {
-            scroll.saturating_sub(1)
-        } else {
-            (*scroll + 1).min(app.session.deck().slides().len().saturating_sub(1))
-        };
-        return Base;
-    }
     let (Down(Left), Some(hit)) = (m.kind, hit) else {
         return Ignored;
     };
-    let double = app.clicks.record(pos).is_double();
+    if app.ui.active_popover.is_some() {
+        match hit {
+            PopoverItem(i) | ContextMenuItem(i) => activate_item(app, i),
+            ModalCard => return Ignored,
+            _ => app.ui.active_popover = None,
+        }
+        return Base;
+    }
     if !matches!(app.ui.edit_mode, EditMode::Normal) {
         match hit {
             ModalItem(i) if matches!(app.ui.edit_mode, EditMode::Palette(_) | EditMode::Help) => {
                 app.cancel_inline_edit();
-                app.perform_action(actions::ACTIONS[i].id);
+                if let Some(action) = actions::ACTIONS.get(i) {
+                    app.perform_action(action.id);
+                }
             }
             ModalConfirm(yes) => app.confirm_action(yes),
+            ModalCard => return Ignored,
+            ModalInput => {
+                let mut field = app.hits.find_rect(|h| *h == ModalInput).unwrap();
+                let value = match &app.ui.edit_mode {
+                    EditMode::Palette(state) => {
+                        if app.text_ui {
+                            let pad = field.width.min(3);
+                            field.x += pad;
+                            field.width -= pad;
+                        }
+                        &state.query
+                    }
+                    _ => &app.draft,
+                };
+                app.editor.click(
+                    value,
+                    field,
+                    pos.x,
+                    pos.y,
+                    matches!(app.ui.edit_mode, EditMode::InlineText { .. }),
+                );
+                if let Some(d) = &mut app.manip.text_draft {
+                    d.selection = None;
+                }
+            }
             ModalBackdrop => app.cancel_inline_edit(),
             NotesArea if draft_damage(app) == NotesOnly => {
                 let mut field = app.hits.find_rect(|h| *h == NotesArea).unwrap();
@@ -295,7 +508,6 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> InputOutcome {
         }
         return Base;
     }
-    app.ui.notes_focused = false;
     match hit {
         RibbonTab(tab) => app.ui.active_tab = tab,
         Action(id) => app.perform_action(id),
@@ -312,26 +524,16 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> InputOutcome {
             app.ui.notes_drag = Some(divider);
         }
         NotesArea => app.perform_action(ActionId::EditNotes),
-        CanvasShape(_) | CanvasStage => {
-            let id = match hit {
-                CanvasShape(id) => Some(id),
-                _ if app.text_ui => None,
-                _ => shape_at(app, pos),
-            };
-            let edit = double && id.is_some() && id == app.ui.selected_shape_id;
-            app.ui.selected_shape_id = id;
-            app.manip.selected_ids = id.into_iter().collect();
-            if edit {
-                edit_selected(app);
-            }
-        }
+        RibbonOverflow => app.toggle_menu(RibbonPopover::Overflow),
+        StatusLayout => app.perform_action(ActionId::LayoutGallery),
         StatusPlay => app.perform_action(ActionId::PlayFromStart),
         StatusZoomOut => app.perform_action(ActionId::ZoomOut),
         StatusZoomIn => app.perform_action(ActionId::ZoomIn),
         StatusZoomFit => app.perform_action(ActionId::ZoomFit),
         StatusLang => app.perform_action(ActionId::ToggleLang),
         StatusTheme => app.perform_action(ActionId::ToggleTheme),
-        ModalItem(_) | ModalConfirm(_) | ModalBackdrop => return Ignored,
+        // Canvas and drawer handlers consume their own hits before this pass.
+        _ => return Ignored,
     }
     Base
 }

@@ -9,7 +9,6 @@ use bitefoundry_pixel_ui::{
 };
 use bitefoundry_tui_mouse::{visual_row_count, wrapped_click_to_byte_offset, HitMap};
 use ratatui::layout::{Margin, Rect};
-use unicode_width::UnicodeWidthStr;
 
 pub fn paint_notes(
     view: &StudioFrameView<'_>,
@@ -36,47 +35,61 @@ pub fn paint_notes(
     bar.ctx
         .surf
         .fill_rect([x, y, w, 1.], if highlight { p.accent } else { p.border });
-    let grip = (h * 2.).min(w / 4.);
-    bar.ctx.surf.fill_rounded_rect(
-        [x + (w - grip) / 2., y + h / 2. - 1.5, grip, 3.],
-        1.5,
-        if highlight { p.accent } else { p.subtle },
-    );
     let mut labels = header.inner(Margin::new(1, 0));
-    let left = columns(&mut labels, header.width.saturating_sub(8) / 2);
-    bar.label(
-        left,
-        if ko {
-            "발표자 메모"
-        } else {
-            "Speaker Notes"
-        },
-        if view.ui.notes_focused {
-            p.accent
-        } else {
-            p.ink_soft
-        },
-        Secondary,
-    );
-    if header.width >= 56 {
-        let hint = if ko {
-            "클릭 또는 Ctrl+Shift+N"
-        } else {
-            "Click or Ctrl+Shift+N"
-        };
+    if editing {
+        let save = columns(&mut labels, 8);
+        bar.register(save, StudioHit::NotesSave);
+        bar.pill(save, p.accent);
         bar.center(
-            Rect::new(header.right() - 26, header.y, 26, 1),
-            hint,
-            p.muted,
+            save,
+            if ko { "저장" } else { "Save" },
+            p.chrome_bg,
             Secondary,
         );
+        let hint = if ko {
+            "Ctrl+S / 바깥 클릭 저장 · Esc 취소"
+        } else {
+            "Ctrl+S / Click outside · Esc Cancel"
+        };
+        bar.center(labels, hint, p.ink_soft, Secondary);
+    } else {
+        let grip = (h * 2.).min(w / 4.);
+        bar.ctx.surf.fill_rounded_rect(
+            [x + (w - grip) / 2., y + h / 2. - 1.5, grip, 3.],
+            1.5,
+            if highlight { p.accent } else { p.subtle },
+        );
+        let left = columns(&mut labels, header.width.saturating_sub(8) / 2);
+        bar.label(
+            left,
+            if ko {
+                "발표자 메모"
+            } else {
+                "Speaker Notes"
+            },
+            p.ink_soft,
+            Secondary,
+        );
+        if header.width >= 56 {
+            let hint = if ko {
+                "클릭 또는 Ctrl+Shift+N"
+            } else {
+                "Click or Ctrl+Shift+N"
+            };
+            bar.center(
+                Rect::new(header.right() - 26, header.y, 26, 1),
+                hint,
+                p.muted,
+                Secondary,
+            );
+        }
     }
     if area.is_empty() {
         return None;
     }
     bar.register(area, StudioHit::NotesArea);
     let [x, y, w, h] = bar.px(area);
-    if editing || view.ui.notes_focused {
+    if editing {
         bar.ctx
             .surf
             .stroke_rounded_rect([x + 1., y + 1., w - 2., h - 2.], 3., 2., p.accent);
@@ -110,24 +123,20 @@ pub fn paint_notes(
     };
     let n = visual_row_count(&text[..at], field.width).saturating_sub(1);
     let current = n + usize::from(at < text.len() && edge(n + 1, 0) == at);
-    let first = (current + 1).saturating_sub(field.height.into());
+    let first = if editing {
+        (current + 1).saturating_sub(field.height.into())
+    } else {
+        view.ui.notes_scroll
+    };
     let mut cursor = None;
     for dy in 0..field.height {
         let row = first + usize::from(dy);
         let (start, end) = (edge(row, 0), edge(row, field.width));
         let line = Rect::new(field.x, field.y + dy, field.width, 1);
-        bar.label(line, &text[start..end], p.ink, Primary);
         if editing && row == current {
-            let prefix = &text[start..at.max(start)];
-            let col = (prefix.width() as u16).min(line.width - 1);
-            cursor = Some((line.x + col, line.y));
-            if view.editor.composing() {
-                let pre = prefix[..prefix.floor_char_boundary(prefix.len().saturating_sub(1))]
-                    .width() as u16;
-                let [x, y, w, h] =
-                    bar.px(Rect::new(line.x + pre, line.y, col.saturating_sub(pre), 1));
-                bar.ctx.surf.fill_rect([x, y + h - 2., w, 2.], p.accent);
-            }
+            cursor = bar.input(view, line, &text[start..end], at.saturating_sub(start));
+        } else {
+            bar.label(line, &text[start..end], p.ink, Primary);
         }
         if end == text.len() {
             break;
