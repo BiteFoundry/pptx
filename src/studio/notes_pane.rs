@@ -51,11 +51,7 @@ pub fn paint_notes(
         } else {
             "Speaker Notes"
         },
-        if view.ui.notes_focused {
-            p.accent
-        } else {
-            p.ink_soft
-        },
+        if editing { p.accent } else { p.ink_soft },
         Secondary,
     );
     if header.width >= 56 {
@@ -76,7 +72,7 @@ pub fn paint_notes(
     }
     bar.register(area, StudioHit::NotesArea);
     let [x, y, w, h] = bar.px(area);
-    if editing || view.ui.notes_focused {
+    if editing {
         bar.ctx
             .surf
             .stroke_rounded_rect([x + 1., y + 1., w - 2., h - 2.], 3., 2., p.accent);

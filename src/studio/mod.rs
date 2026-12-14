@@ -8,7 +8,9 @@ pub mod actions;
 pub mod audit_drawer;
 pub mod canvas_edit;
 pub mod export_dialog;
+pub mod format_drawer;
 pub mod geom;
+pub mod icons;
 pub mod input;
 pub mod layout;
 pub mod popovers;
@@ -18,9 +20,9 @@ pub mod text_ui;
 
 pub use actions::{ActionId, RibbonTabId};
 pub use geom::{
-    DirectManipState, DragKind, DrawerKind, EditMode, ExportDialogState, InPlaceTextDraft,
-    ResizeHandle, RightDrawerState, SlideViewport, SlideshowState, SnapGuide, StudioFrameView,
-    StudioHit, StudioUiState,
+    ColorTarget, DirectManipState, DragKind, DrawerKind, EditMode, ExportDialogState,
+    InPlaceTextDraft, ResizeHandle, RibbonPopover, RightDrawerState, SlideViewport, SlideshowState,
+    SnapGuide, StudioFrameView, StudioHit, StudioUiState,
 };
 pub use layout::StudioLayout;
 
@@ -127,10 +129,26 @@ macro_rules! frame_view {
     ($app:ident) => {{
         let deck = $app.session.deck();
         let active_slide_index = $app.current_slide_index();
+        let slide = deck.slides().get(active_slide_index);
         let styles = $app.styles();
         StudioFrameView {
             deck,
             deck_epoch: $app.deck_epoch,
+            can_undo: $app.session.can_undo(),
+            can_redo: $app.session.can_redo(),
+            protocol: $app.protocol,
+            toast: $app
+                .toasts
+                .current()
+                .map(|t| (sanitize_terminal_inline(&t.message).into_owned(), t.level)),
+            preedit: $app.preedit(),
+            scene: $app
+                .scene
+                .as_ref()
+                .filter(|(epoch, id, _)| {
+                    *epoch == $app.deck_epoch && slide.is_some_and(|s| s.slide_id == *id)
+                })
+                .map(|(_, _, scene)| scene),
             deck_title: $app.deck_title(),
             dirty: $app.dirty,
             ui: &$app.ui,
@@ -146,9 +164,7 @@ macro_rules! frame_view {
             cell_px: $app.ui.last_cell_px,
             active_notes: $app.active_notes_text(),
             active_slide_index,
-            active_layout_name: deck
-                .slides()
-                .get(active_slide_index)
+            active_layout_name: slide
                 .and_then(|s| s.layout_name.clone())
                 .unwrap_or_default(),
         }
@@ -196,11 +212,25 @@ impl StudioApp {
     }
 
     pub fn styles(&self) -> SemanticStyles {
-        SemanticStyles::new(if self.ui.dark {
+        let base = if self.ui.dark {
             editorial_dark()
         } else {
             builtin_theme("editorial-light").expect("built-in light theme")
-        })
+        };
+        SemanticStyles::with_brand_accent(base, geom::PPTX_BRAND)
+    }
+
+    fn preedit(&self) -> Option<String> {
+        if !self.editor.composing() {
+            return None;
+        }
+        // The editor keeps the composing syllable immediately before the byte caret.
+        let text = match (&self.ui.edit_mode, &self.right_drawer) {
+            (EditMode::Normal, Some(drawer)) => &drawer.query,
+            _ => &self.draft,
+        };
+        let prefix = text.get(..self.editor.caret)?;
+        Some(prefix.chars().next_back()?.to_string())
     }
 
     pub fn palette(&self) -> StudioPalette {
@@ -553,14 +583,8 @@ impl StudioApp {
                 });
             }
             ToggleFilmstrip => self.ui.filmstrip_open = !self.ui.filmstrip_open,
-            ToggleNotes => {
-                self.ui.notes_open = true;
-                self.ui.notes_focused = !self.ui.notes_focused;
-            }
-            ToggleNotesPane => {
-                self.ui.notes_open = !self.ui.notes_open;
-                self.ui.notes_focused = false;
-            }
+            ToggleNotes => self.begin_inline(current()?.slide_id, EditNotes)?,
+            ToggleNotesPane => self.ui.notes_open = !self.ui.notes_open,
             ToggleTextUi => self.text_ui = !self.text_ui,
             ZoomIn | ZoomOut | ZoomFit => {
                 self.ui.zoom_fit = action == ZoomFit;
@@ -582,6 +606,11 @@ impl StudioApp {
                 ))
             }
             OpenHelp => self.ui.edit_mode = EditMode::Help,
+            FontFamily | FontSize | FontSizeUp | FontSizeDown | ToggleBold | ToggleItalic
+            | ToggleUnderline | TextColor | ToggleBullets | CycleAlign | ShapeFill
+            | ShapeOutline | ToggleFormatDrawer | LayoutGallery | ThemeGallery | ShapeGallery
+            | ArrangeMenu | InsertArrow | InsertPicture | InsertChart | InsertConnector
+            | InsertHyperlink => {}
             ToggleFilesDrawer => self.toggle_drawer(DrawerKind::Files),
             ToggleReviewDrawer => self.toggle_drawer(DrawerKind::Review),
             ToggleAuditDrawer => self.toggle_drawer(DrawerKind::Audit),
@@ -633,7 +662,6 @@ impl StudioApp {
         let (shape_id, original) = if is_notes {
             let notes = deck.notes(slide_id)?.map(|n| n.body).unwrap_or_default();
             self.ui.notes_open = true;
-            self.ui.notes_focused = true;
             (None, notes)
         } else {
             let shapes = deck.shapes(slide_id)?;
@@ -681,12 +709,21 @@ impl StudioApp {
 
     /// Submit an inline field or a file path. Keep the draft on a failed edit.
     pub fn commit_inline_edit(&mut self) {
+        self.commit_active_edit();
+    }
+
+    pub(super) fn commit_active_edit(&mut self) -> bool {
         self.editor.flush();
-        if let Err(err) = self.submit_input() {
-            self.toasts.error(err.to_string());
+        let result = if self.manip.text_draft.is_some() {
+            canvas_edit::finish_text(self, true)
         } else {
-            self.cancel_inline_edit();
+            self.submit_input().map(|()| self.cancel_inline_edit())
+        };
+        if let Err(err) = result {
+            self.toasts.error(err.to_string());
+            return false;
         }
+        true
     }
 
     fn submit_input(&mut self) -> Result<()> {
@@ -755,11 +792,17 @@ impl StudioApp {
     }
 
     pub fn cancel_inline_edit(&mut self) {
+        self.clear_inline_state();
         self.editor = Editor::new(self.ui.ko);
         self.draft.clear();
         self.inline_target = None;
         self.pending_confirm = None;
         self.ui.edit_mode = EditMode::Normal;
+    }
+
+    pub(super) fn clear_inline_state(&mut self) {
+        self.manip.text_draft = None;
+        self.scene = None;
     }
 }
 
@@ -841,13 +884,13 @@ impl StudioApp {
                 }
             }
         }
-        let mut view = frame_view!(self);
+        let view = frame_view!(self);
         let StudioFonts { fonts, swash } = &mut self.fonts;
         compositor.reset_overlays();
         if show {
             let canvas = compositor.region_mut(SLOT_CANVAS);
             if full {
-                let scene = &self.scene.as_ref()?.2;
+                let scene = view.scene?;
                 slideshow::paint_slideshow_base(
                     &view,
                     scene,
@@ -862,7 +905,6 @@ impl StudioApp {
             return Some(None);
         }
 
-        show_status(&mut view, &self.toasts);
         let mut cursor = None;
         // A draft does not change hit geometry. Keep the live map, including
         // the z-order of a compact filmstrip over the notes pane.
@@ -873,7 +915,16 @@ impl StudioApp {
             if region.rect.is_empty() || (!full && slot != SLOT_NOTES) {
                 continue;
             }
+            let safe_height = region.safe_height(proto);
             let mut surf = region.surface();
+            if safe_height < surf.height() {
+                surf.set_tail_bands(vec![(
+                    0,
+                    surf.width() as i32,
+                    safe_height as i32,
+                    surf.height() as i32,
+                )]);
+            }
             match slot {
                 SLOT_LEFT => filmstrip::paint_left(
                     &view,
@@ -885,7 +936,7 @@ impl StudioApp {
                     hits,
                 ),
                 SLOT_CANVAS => {
-                    if let Some((_, _, scene)) = &self.scene {
+                    if let Some(scene) = view.scene {
                         cursor = canvas_edit::paint_canvas_stage(
                             &view,
                             scene,
@@ -908,7 +959,7 @@ impl StudioApp {
                     };
                     match slot {
                         SLOT_RIGHT_DRAWER => {
-                            review_drawer::paint(&view, &mut ctx, hits, layout.right_drawer)
+                            paint_drawer(&view, &mut ctx, hits, layout.right_drawer)
                         }
                         SLOT_TOP => chrome::paint_top(&view, &mut ctx, hits),
                         SLOT_NOTES => {
@@ -946,7 +997,7 @@ impl StudioApp {
                         hits,
                     };
                     slot.tile(&view, rect, |bar| {
-                        review_drawer::paint(&view, bar.ctx, bar.hits, rect)
+                        paint_drawer(&view, bar.ctx, bar.hits, rect)
                     });
                 })
                 .then_some(())?;
@@ -1010,31 +1061,39 @@ impl StudioApp {
         self.hits.clear();
         let show = self.ui.slideshow.is_some();
         self.prepare_layout(frame.area(), (1, 2));
-        if show {
-            let id = self.current_slide_id().context("No slide selected")?;
+        if let Some(id) = self.current_slide_id() {
             self.ensure_scene(id)?;
-            let view = frame_view!(self);
+        }
+        let view = frame_view!(self);
+        if show {
             slideshow::render_slideshow_halfblock(
                 frame,
                 &view,
-                &self.scene.as_ref().unwrap().2,
+                view.scene.context("No slide selected")?,
                 &mut self.media,
                 &mut self.fonts.fonts,
                 &mut self.fonts.swash,
             );
         } else {
-            let mut view = frame_view!(self);
-            show_status(&mut view, &self.toasts);
             text_ui::draw_text_ui(frame, &view, &mut self.hits);
         }
         Ok(())
     }
 }
 
-// Temporarily use the layout badge for save results, errors and audit messages.
-fn show_status(view: &mut StudioFrameView<'_>, toasts: &ToastQueue) {
-    if let Some(toast) = toasts.current() {
-        view.active_layout_name = sanitize_terminal_inline(&toast.message).into_owned();
+fn paint_drawer(
+    view: &StudioFrameView<'_>,
+    ctx: &mut DrawCtx<'_>,
+    hits: &mut HitMap<StudioHit>,
+    area: Rect,
+) {
+    if view
+        .right_drawer
+        .is_some_and(|d| d.kind == DrawerKind::Format)
+    {
+        format_drawer::paint_pixel(view, ctx, hits);
+    } else {
+        review_drawer::paint(view, ctx, hits, area);
     }
 }
 
@@ -1447,6 +1506,23 @@ mod tests {
     }
 
     #[test]
+    fn sixel_status_text_uses_only_complete_bands() -> Result<()> {
+        use TerminalImageProtocol::{Kitty, Sixel};
+        let mut app = StudioApp::blank(false, false)?;
+        let mut compositor = StudioCompositor::default();
+        let area = Rect::new(0, 0, 100, 24);
+        let mut status = |protocol, height| {
+            app.paint_pixel_regions(&mut compositor, protocol, (8, height), area)
+                .unwrap();
+            assert_eq!(app.frame_view().protocol, protocol);
+            compositor.region(SLOT_STATUS).base_rgba.clone()
+        };
+        assert!(status(Sixel, 18) == status(Kitty, 18));
+        assert!(status(Sixel, 17) != status(Kitty, 17));
+        Ok(())
+    }
+
+    #[test]
     fn tmux_kitty_damage_and_cleanup() -> Result<()> {
         let mut app = StudioApp::blank(false, false)?;
         let mut display = Display::default();
@@ -1649,7 +1725,7 @@ mod tests {
         let existing = dir.path().join("existing.pptx");
         std::fs::write(&existing, b"original")?;
         app.draft = existing.display().to_string();
-        app.commit_inline_edit();
+        assert!(!app.commit_active_edit());
         assert_eq!(std::fs::read(&existing)?, b"original");
         assert_eq!(app.draft, existing.display().to_string());
         assert!(matches!(app.ui.edit_mode, EditMode::SaveAs));
@@ -1658,6 +1734,81 @@ mod tests {
         assert!(!app.quit);
         app.confirm_action(true);
         assert!(app.quit);
+        Ok(())
+    }
+
+    #[test]
+    fn frame_tracks_composition_history_toast_and_slide() -> Result<()> {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = StudioApp::blank(true, true)?;
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24))?;
+        terminal.draw(|frame| app.draw_text(frame).unwrap())?;
+        let view = app.frame_view();
+        assert_eq!(view.scene.unwrap().slide_id, app.ui.selected_slide_id);
+        assert!(!view.can_undo && !view.can_redo);
+        assert_eq!(view.styles.brand_accent(), Some(&geom::PPTX_BRAND));
+        let layout = view.active_layout_name;
+        app.toasts.error("Failed");
+        app.perform_action(EditNotes);
+        app.draft = "Z".into();
+        for ch in "gks".chars() {
+            app.editor.edit(
+                &mut app.draft,
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                true,
+            );
+        }
+        let view = app.frame_view();
+        assert_eq!(view.preedit.as_deref(), Some("한"));
+        assert_eq!(view.active_layout_name, layout);
+        assert_eq!(
+            view.toast,
+            Some(("Failed".into(), bitefoundry_tui_chrome::ToastLevel::Error))
+        );
+        assert!(app.commit_active_edit());
+        assert_eq!(app.active_notes_text(), "한Z");
+        let view = app.frame_view();
+        assert!(view.preedit.is_none() && view.can_undo && !view.can_redo);
+        app.perform_action(Undo);
+        assert!(!app.frame_view().can_undo && app.frame_view().can_redo);
+        Ok(())
+    }
+
+    #[test]
+    fn canvas_commit_and_cancel_clear_live_scene() -> Result<()> {
+        let mut app = StudioApp::blank(false, false)?;
+        app.perform_action(InsertTextBox);
+        let id = app.ui.selected_shape_id.unwrap();
+        app.cancel_inline_edit();
+        canvas_edit::begin_text(&mut app, id, None)?;
+        app.editor.paste(&mut app.draft, " edited", true);
+        let expected = app.draft.clone();
+        assert!(app.commit_active_edit());
+        assert!(app.manip.text_draft.is_none() && app.scene.is_none());
+        canvas_edit::begin_text(&mut app, id, None)?;
+        assert_eq!(app.draft, expected);
+        app.ensure_scene(app.ui.selected_slide_id)?;
+        app.cancel_inline_edit();
+        assert!(app.manip.text_draft.is_none() && app.scene.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn format_drawer_is_not_a_review_target() -> Result<()> {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = StudioApp::blank(false, false)?;
+        app.toggle_drawer(DrawerKind::Format);
+        for ev in [
+            Event::Paste("test".into()),
+            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL)),
+        ] {
+            assert_eq!(review_drawer::handle_event(&mut app, &ev), None);
+        }
+        let drawer = app.right_drawer.unwrap();
+        assert_eq!(drawer.kind, DrawerKind::Format);
+        assert!(drawer.query.is_empty());
         Ok(())
     }
 
@@ -1671,10 +1822,11 @@ mod tests {
         let EditMode::Palette(palette) = &app.ui.edit_mode else {
             panic!("palette expected")
         };
-        assert_eq!(palette.entries.len(), 64);
-        let tabs = RibbonTabId::ALL.into_iter().flat_map(actions::tab_actions);
-        for (index, a) in tabs.enumerate() {
-            assert_eq!(actions::meta(a.id), &actions::ACTIONS[index]);
+        assert_eq!(palette.entries.len(), 86);
+        assert_eq!(palette.entries.len(), actions::ACTIONS.len());
+        for (index, a) in actions::ACTIONS.iter().enumerate() {
+            assert_eq!(a.id as usize, index);
+            assert_eq!(actions::meta(a.id), a);
             assert_eq!(palette.entries[index].label, a.label(true));
         }
         app.perform_action(ToggleFilmstrip);
@@ -1682,7 +1834,14 @@ mod tests {
         app.perform_action(ToggleNotesPane);
         assert!(!app.ui.notes_open);
         app.perform_action(ToggleNotes);
-        assert!(app.ui.notes_open && app.ui.notes_focused);
+        assert!(
+            app.ui.notes_open
+                && matches!(
+                    app.ui.edit_mode,
+                    EditMode::InlineText { is_notes: true, .. }
+                )
+        );
+        app.cancel_inline_edit();
         app.perform_action(ZoomIn);
         assert!(!app.ui.zoom_fit && app.ui.zoom > 1.);
         app.perform_action(ZoomOut);

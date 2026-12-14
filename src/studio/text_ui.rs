@@ -361,7 +361,7 @@ fn status(buf: &mut Buffer, view: &StudioFrameView<'_>, hits: &mut Hits) {
     let label = format!(" {} ", slide_label(view));
     let (x, _) = buf.set_stringn(row.x, row.y, label, width as usize, normal);
     let end = row.x + width;
-    let badge = truncate_width(&inline(&view.active_layout_name), (end - x) as usize);
+    let badge = truncate_width(&inline(view.status_label()), (end - x) as usize);
     buf.set_string(x, row.y, badge, s.tag_pill_style());
     row.x = end;
     row.width -= width;
@@ -396,19 +396,15 @@ fn notes(frame: &mut Frame<'_>, view: &StudioFrameView<'_>, hits: &mut Hits, are
     } else {
         " ▾ Speaker notes"
     };
-    paint_row(
-        frame.buffer_mut(),
-        divider,
-        label,
-        s.title(view.ui.notes_focused),
+    let editing = matches!(
+        view.ui.edit_mode,
+        EditMode::InlineText { is_notes: true, .. }
     );
+    paint_row(frame.buffer_mut(), divider, label, s.title(editing));
     hits.push(divider, NotesDivider);
     let field = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
     hits.push(field, NotesArea);
-    if matches!(
-        view.ui.edit_mode,
-        EditMode::InlineText { is_notes: true, .. }
-    ) {
+    if editing {
         input(frame, view, field, true);
     } else {
         let text = sanitize_terminal_text(&view.active_notes);
@@ -459,6 +455,8 @@ fn modal(frame: &mut Frame<'_>, view: &StudioFrameView<'_>, hits: &mut Hits) {
         EditMode::InlineText { label, .. } => (label.as_str(), 12),
         EditMode::OpenPath => (ActionId::OpenDeck.label(ko), 3),
         EditMode::SaveAs => (ActionId::SaveAs.label(ko), 3),
+        EditMode::InsertPicturePath => (ActionId::InsertPicture.label(ko), 3),
+        EditMode::InsertLinkUrl => (ActionId::InsertHyperlink.label(ko), 3),
         EditMode::Export(state) => (super::export_dialog::title(state, ko), 3),
         EditMode::Help => (ActionId::OpenHelp.label(ko), 24),
         EditMode::Normal => unreachable!(),
@@ -480,6 +478,10 @@ fn modal(frame: &mut Frame<'_>, view: &StudioFrameView<'_>, hits: &mut Hits) {
             hits.push(row, ModalItem(action.id as usize));
         }
     } else {
+        if matches!(mode, EditMode::Export(_)) {
+            use super::export_dialog::{export_hit_id, ExportHit};
+            hits.push(inner, ModalItem(export_hit_id(ExportHit::Path)));
+        }
         input(
             frame,
             view,
@@ -522,7 +524,9 @@ pub fn draw_text_ui(
     if let Some(drawer) = view.right_drawer {
         let rect = layout.right_drawer_overlay.unwrap_or(layout.right_drawer);
         fill_surface(frame.buffer_mut(), rect, view.styles.canvas_style());
-        if !rect.is_empty() {
+        if drawer.kind == super::DrawerKind::Format {
+            super::format_drawer::render_text(frame, rect, view, hits);
+        } else if !rect.is_empty() {
             let action = super::review_drawer::action(drawer.kind);
             paint_row(
                 frame.buffer_mut(),
@@ -723,7 +727,10 @@ mod tests {
         assert_eq!(app.draft, "발표자 메모 초안");
         assert_eq!(app.active_notes_text(), "발표자 메모");
         assert_eq!(app.editor.caret, app.draft.len());
-        assert!(app.ui.notes_focused);
+        assert!(matches!(
+            app.ui.edit_mode,
+            EditMode::InlineText { is_notes: true, .. }
+        ));
         Ok(())
     }
 }
