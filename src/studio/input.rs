@@ -66,7 +66,10 @@ pub fn handle_event(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome 
         };
     }
     if let Some(outcome) = super::export_dialog::handle_event(app, &ev)
-        .or_else(|| super::review_drawer::handle_event(app, &ev))
+        .or_else(|| match app.right_drawer.as_ref().map(|d| d.kind) {
+            Some(super::DrawerKind::Format) => super::format_drawer::handle_event(app, &ev),
+            _ => super::review_drawer::handle_event(app, &ev),
+        })
         .or_else(|| super::canvas_edit::handle_event(app, &ev))
     {
         return outcome;
@@ -79,7 +82,11 @@ pub fn handle_event(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome 
                 state.handle_paste(&s);
                 Base
             }
-            EditMode::InlineText { .. } | EditMode::OpenPath | EditMode::SaveAs => {
+            EditMode::InlineText { .. }
+            | EditMode::OpenPath
+            | EditMode::SaveAs
+            | EditMode::InsertPicturePath
+            | EditMode::InsertLinkUrl => {
                 let multiline = matches!(app.ui.edit_mode, EditMode::InlineText { .. });
                 app.editor.paste(&mut app.draft, &s, multiline);
                 draft_damage(app)
@@ -120,7 +127,11 @@ fn key(app: &mut StudioApp, k: KeyEvent) -> InputOutcome {
             Esc | F(1) | Char('q' | 'Q') => app.cancel_inline_edit(),
             _ => return Ignored,
         },
-        EditMode::InlineText { .. } | EditMode::OpenPath | EditMode::SaveAs => {
+        EditMode::InlineText { .. }
+        | EditMode::OpenPath
+        | EditMode::SaveAs
+        | EditMode::InsertPicturePath
+        | EditMode::InsertLinkUrl => {
             let inline = matches!(app.ui.edit_mode, EditMode::InlineText { .. });
             let damage = draft_damage(app);
             match k.code {
@@ -295,7 +306,6 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> InputOutcome {
         }
         return Base;
     }
-    app.ui.notes_focused = false;
     match hit {
         RibbonTab(tab) => app.ui.active_tab = tab,
         Action(id) => app.perform_action(id),
@@ -331,7 +341,9 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> InputOutcome {
         StatusZoomFit => app.perform_action(ActionId::ZoomFit),
         StatusLang => app.perform_action(ActionId::ToggleLang),
         StatusTheme => app.perform_action(ActionId::ToggleTheme),
-        ModalItem(_) | ModalConfirm(_) | ModalBackdrop => return Ignored,
+        ModalItem(_) | ModalConfirm(_) | ModalBackdrop | ModalCard | ModalInput
+        | RibbonOverflow | PopoverItem(_) | Placeholder(_) | TableCell(..) | ContextMenuItem(_)
+        | NotesSave | StatusLayout | FormatField(_) => return Ignored,
     }
     Base
 }

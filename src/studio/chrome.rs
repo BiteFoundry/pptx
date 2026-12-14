@@ -307,13 +307,11 @@ pub fn paint_status(
             }
         }
     }
-    if !view.active_layout_name.is_empty() {
-        let width = bar
-            .width(&view.active_layout_name, Secondary)
-            .saturating_add(3);
+    if !view.status_label().is_empty() {
+        let width = bar.width(view.status_label(), Secondary).saturating_add(3);
         let layout = columns(&mut area, width);
         bar.pill(layout, p.ctx_soft);
-        bar.center(layout, &view.active_layout_name, p.ctx_accent, Secondary);
+        bar.center(layout, view.status_label(), p.ctx_accent, Secondary);
     }
 }
 
@@ -462,6 +460,8 @@ pub fn paint_modal_overlay(
     let mode = &view.ui.edit_mode;
     let (title, height) = match mode {
         OpenPath => (ActionId::OpenDeck.label(ko), 7),
+        InsertPicturePath => (ActionId::InsertPicture.label(ko), 7),
+        InsertLinkUrl => (ActionId::InsertHyperlink.label(ko), 7),
         SaveAs => (ActionId::SaveAs.label(ko), 7),
         Confirm(spec) => (spec.title.as_str(), 8),
         Palette(state) => (state.title.as_str(), 17),
@@ -491,7 +491,7 @@ pub fn paint_modal_overlay(
     bar.label(columns(&mut header, title_width), title, p.ink, Primary);
     bar.center(header, "Esc", p.muted, ScaleBadge);
     match mode {
-        OpenPath | SaveAs => {
+        OpenPath | SaveAs | InsertPicturePath | InsertLinkUrl => {
             let cursor = bar.field(rows(&mut body, 1), view.draft, view.editor.caret);
             bar.label(
                 body,

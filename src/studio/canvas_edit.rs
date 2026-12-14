@@ -759,7 +759,7 @@ fn owns(s: &ShapeNode, id: u32) -> bool {
         || matches!(&s.kind, ShapeKind::Group { children, .. } if children.iter().any(|c| owns(c, id)))
 }
 
-fn begin_text(app: &mut StudioApp, id: u32, click: Option<Pt>) -> Result<()> {
+pub(super) fn begin_text(app: &mut StudioApp, id: u32, click: Option<Pt>) -> Result<()> {
     let slide = app.ui.selected_slide_id;
     app.ui.selected_shape_id = Some(id);
     app.begin_inline(slide, ActionId::InsertTextBox)?;
@@ -777,7 +777,7 @@ fn begin_text(app: &mut StudioApp, id: u32, click: Option<Pt>) -> Result<()> {
     Ok(())
 }
 
-fn finish_text(app: &mut StudioApp, commit: bool) -> Result<()> {
+pub(super) fn finish_text(app: &mut StudioApp, commit: bool) -> Result<()> {
     let id = app.manip.text_draft.as_ref().unwrap().shape_id;
     app.editor.flush();
     let shapes = app.session.deck().shapes(app.ui.selected_slide_id)?;
@@ -787,6 +787,7 @@ fn finish_text(app: &mut StudioApp, commit: bool) -> Result<()> {
         .context("Missing shape")?
         .id;
     if commit {
+        refresh_text(app, app.editor.caret)?;
         let target = app.inline_target.as_ref().unwrap();
         let slide_id = target.slide_id;
         let old = super::selected_shape(shapes, id).context("Missing shape")?;
@@ -809,8 +810,6 @@ fn finish_text(app: &mut StudioApp, commit: bool) -> Result<()> {
         }
     }
     app.cancel_inline_edit();
-    app.manip.text_draft = None;
-    app.scene = None;
     select(app, [parent]);
     Ok(())
 }
@@ -938,7 +937,6 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> Result<bool> {
     {
         return Ok(false);
     }
-    app.ui.notes_focused = false;
     let mut ids = selection(app);
     let mut active = app.ui.selected_shape_id;
     let double = app.clicks.record(pos).is_double();
@@ -1258,6 +1256,8 @@ pub fn paint_canvas_stage(
             deck_title: view.deck_title.clone(),
             active_notes: view.active_notes.clone(),
             active_layout_name: view.active_layout_name.clone(),
+            toast: view.toast.clone(),
+            preedit: view.preedit.clone(),
             styles: view.styles.clone(),
             ..*view
         };

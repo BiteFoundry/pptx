@@ -175,7 +175,12 @@ fn review(app: &mut StudioApp, key: KeyEvent) -> Result<()> {
 
 pub fn handle_event(app: &mut StudioApp, event: &Event) -> Option<InputOutcome> {
     use KeyCode::*;
-    if !matches!(app.ui.edit_mode, EditMode::Normal) {
+    if !matches!(app.ui.edit_mode, EditMode::Normal)
+        || app
+            .right_drawer
+            .as_ref()
+            .is_some_and(|drawer| !handles(drawer.kind))
+    {
         return None;
     }
     if matches!(event,Event::Key(k) if k.modifiers.contains(KeyModifiers::CONTROL) && matches!(k.code,Char('o'|'O')))
@@ -255,11 +260,19 @@ pub fn handle_event(app: &mut StudioApp, event: &Event) -> Option<InputOutcome> 
     Some(InputOutcome::Base)
 }
 
+fn handles(kind: DrawerKind) -> bool {
+    matches!(
+        kind,
+        DrawerKind::Files | DrawerKind::Review | DrawerKind::Audit
+    )
+}
+
 pub fn action(kind: DrawerKind) -> ActionId {
     match kind {
         DrawerKind::Files => ActionId::ToggleFilesDrawer,
         DrawerKind::Review => ActionId::ToggleReviewDrawer,
         DrawerKind::Audit => ActionId::ToggleAuditDrawer,
+        DrawerKind::Format => ActionId::ToggleFormatDrawer,
     }
 }
 
@@ -269,7 +282,7 @@ pub fn paint(
     hits: &mut HitMap<StudioHit>,
     mut area: Rect,
 ) {
-    let Some(drawer) = view.right_drawer else {
+    let Some(drawer) = view.right_drawer.filter(|drawer| handles(drawer.kind)) else {
         return;
     };
     let toggle = action(drawer.kind);
