@@ -1,4 +1,8 @@
 //! Shared state for the pixel and text presentation workspaces.
+pub mod chrome;
+pub mod filmstrip;
+pub mod notes_pane;
+
 pub mod actions;
 pub mod geom;
 pub mod layout;

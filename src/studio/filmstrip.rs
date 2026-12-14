@@ -1,0 +1,446 @@
+//! Live slide previews shared by the docked drawer and its narrow-screen overlay.
+use super::{
+    chrome::{columns, rows, Chrome, Slot},
+    ActionId, StudioFrameView, StudioHit,
+};
+use crate::render::{render_slide_rgba, MediaCache};
+use bitefoundry_pixel_ui::{
+    cell_pixels, rgba_to_premultiplied_pixmap, PixelHitCollector, PixelSurface,
+    UiFontRole::{ScaleBadge, Secondary},
+};
+use bitefoundry_pptx::PptxDeck;
+use bitefoundry_tui_mouse::HitMap;
+use cosmic_text::{FontSystem, SwashCache};
+use ratatui::layout::{Margin, Rect};
+use std::{collections::VecDeque, sync::Arc};
+use tiny_skia::{FilterQuality, Pixmap, Transform};
+
+const CAPACITY: usize = 64;
+type ThumbnailKey = (u64, u32, u32, u32);
+
+#[derive(Default)]
+pub struct ThumbnailCache {
+    entries: VecDeque<(ThumbnailKey, Arc<Pixmap>)>,
+    hits: usize,
+}
+
+impl ThumbnailCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.hits = 0;
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn cache_hits(&self) -> usize {
+        self.hits
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Key dimensions and caller-owned raster resources"
+    )]
+    pub fn get_or_render(
+        &mut self,
+        deck: &PptxDeck,
+        deck_epoch: u64,
+        slide_id: u32,
+        w_px: u32,
+        h_px: u32,
+        fonts: &mut FontSystem,
+        swash: &mut SwashCache,
+        media: &mut MediaCache,
+    ) -> Option<Arc<Pixmap>> {
+        let key = (deck_epoch, slide_id, w_px, h_px);
+        let pix = if let Some(i) = self.entries.iter().position(|(k, _)| *k == key) {
+            self.hits += 1;
+            self.entries.remove(i)?.1
+        } else {
+            let rgba = render_slide_rgba(deck, slide_id, w_px, h_px, fonts, swash, media).ok()?;
+            let pix = rgba_to_premultiplied_pixmap(w_px, h_px, &rgba)?;
+            if self.len() == CAPACITY {
+                self.entries.pop_front();
+            }
+            Arc::new(pix)
+        };
+        self.entries.push_back((key, pix.clone()));
+        Some(pix)
+    }
+}
+
+pub fn paint_left(
+    view: &StudioFrameView<'_>,
+    thumbs: &mut ThumbnailCache,
+    media: &mut MediaCache,
+    fonts: &mut FontSystem,
+    swash: &mut SwashCache,
+    surf: &mut PixelSurface<'_>,
+    hits: &mut HitMap<StudioHit>,
+) {
+    let mut area = view.layout.left;
+    if area.is_empty() {
+        return;
+    }
+    let p = &view.palette;
+    surf.clear(p.chrome_rail);
+    let mut slot = Slot {
+        area,
+        surf,
+        hits,
+        fonts,
+        swash,
+    };
+    let mut rail = columns(&mut area, view.layout.rail_cols);
+    let [_, _, w, h] = cell_pixels(rail, slot.area, view.cell_px);
+    let height = if rail.height >= 10 { 2 } else { 1 };
+    rail.height = rail.height.min(height * 5);
+    slot.tile(view, rail, |bar| paint_rail(view, bar, rail, height));
+    slot.surf.fill_rect([w - 1., 0., 1., h], p.hairline);
+    if view.ui.filmstrip_open && !area.is_empty() {
+        strip(view, thumbs, media, &mut slot, area);
+    }
+}
+
+fn paint_rail(view: &StudioFrameView<'_>, bar: &mut Chrome<'_, '_>, mut rail: Rect, height: u16) {
+    let p = &view.palette;
+    bar.ctx.surf.clear(p.chrome_rail);
+    use ActionId::*;
+    use StudioHit::*;
+    for (hit, label, active) in [
+        (FilmstripToggle, "", view.ui.filmstrip_open),
+        (Action(ToggleNotesPane), "", view.ui.notes_open),
+        (Action(PlayFromCurrent), "F5", false),
+        (Action(ToggleTextUi), "F6", view.text_ui),
+        (Action(OpenHelp), "?", false),
+    ] {
+        let button = rows(&mut rail, height);
+        if button.is_empty() {
+            break;
+        }
+        bar.button(button, hit, label, active);
+        if label.is_empty() {
+            let [x, y, w, h] = bar.px(button);
+            let u = (w.min(h) / 14.).min(f32::from(view.cell_px.1) / 10.);
+            let (x, y) = (x + w / 2. - 5. * u, y + h / 2. - 4. * u);
+            let ink = if active { p.accent } else { p.ink_soft };
+            bar.ctx
+                .surf
+                .stroke_rounded_rect([x, y, 10. * u, 8. * u], u, u, ink);
+            if hit == FilmstripToggle {
+                bar.ctx
+                    .surf
+                    .draw_line([x + 3. * u, y], [x + 3. * u, y + 8. * u], u, ink);
+            } else {
+                for dy in [3., 5.] {
+                    bar.ctx.surf.draw_line(
+                        [x + 2. * u, y + dy * u],
+                        [x + 8. * u, y + dy * u],
+                        u,
+                        ink,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The compositor supplies a surface rooted at the overlay rectangle.
+pub fn paint_filmstrip_overlay(
+    view: &StudioFrameView<'_>,
+    thumbs: &mut ThumbnailCache,
+    media: &mut MediaCache,
+    fonts: &mut FontSystem,
+    swash: &mut SwashCache,
+    surf: &mut PixelSurface<'_>,
+    hits: &mut HitMap<StudioHit>,
+) {
+    if let Some(area) = view.layout.filmstrip_overlay {
+        hits.push(area, StudioHit::FilmstripToggle);
+        let mut slot = Slot {
+            area,
+            surf,
+            hits,
+            fonts,
+            swash,
+        };
+        strip(view, thumbs, media, &mut slot, area);
+    }
+}
+
+fn strip(
+    view: &StudioFrameView<'_>,
+    thumbs: &mut ThumbnailCache,
+    media: &mut MediaCache,
+    slot: &mut Slot<'_, '_>,
+    mut area: Rect,
+) {
+    let p = view.palette;
+    let origin = slot.area;
+    let px = |r| cell_pixels(r, origin, view.cell_px);
+    let [x, y, w, h] = px(area);
+    slot.surf.fill_rect([x, y, w, h], p.chrome_drawer);
+    slot.surf.fill_rect([x + w - 1., y, 1., h], p.border);
+    let (cw, ch) = (f32::from(view.cell_px.0), f32::from(view.cell_px.1));
+    let size = &view.deck.summary().slide_size;
+    let aspect = size.cx_emu as f32 / size.cy_emu as f32;
+    let gutter = (view.deck.slides().len().to_string().len() as u16 + 1).max(3);
+    let available = w - f32::from(gutter + 1) * cw;
+    let tw = available.min((h - ch).max(ch) * aspect).floor();
+    let th = (tw / aspect).round();
+    if tw < 1. || th < 1. {
+        return;
+    }
+    let card_rows = (th / ch).ceil() as u16 + 1;
+    let mut insertion = None;
+    let feedback = view
+        .ui
+        .drag_reorder
+        .as_ref()
+        .and_then(|d| d.active_feedback())
+        .filter(|f| f.valid);
+    for slide in view.deck.slides().iter().skip(view.ui.filmstrip_scroll) {
+        if area.is_empty() {
+            break;
+        }
+        let id = slide.slide_id;
+        if let Some(section) = view.deck.sections().iter().find(|s| {
+            s.slide_ids.first() == Some(&id)
+                || (slide.index == view.ui.filmstrip_scroll && s.slide_ids.contains(&id))
+        }) {
+            let header = rows(&mut area, 1);
+            slot.tile(view, header, |bar| {
+                bar.ctx.surf.clear(p.chrome_bar);
+                bar.label(
+                    header.inner(Margin::new(1, 0)),
+                    &section.name,
+                    p.ink_soft,
+                    Secondary,
+                );
+            });
+        }
+        if area.is_empty() {
+            break;
+        }
+        let mut card = rows(&mut area, card_rows);
+        let hit = StudioHit::FilmstripSlide(id);
+        PixelHitCollector {
+            area: card,
+            hits: slot.hits,
+        }
+        .register(card.x, card.right(), hit);
+        let rect = px(card);
+        if let Some(f) = feedback.filter(|f| *f.position.target() == id) {
+            insertion = Some(if f.position.is_after() {
+                rect[1] + rect[3] - 3.
+            } else {
+                rect[1]
+            });
+        }
+        let active = slide.index == view.active_slide_index;
+        let highlight = if view.ui.hover == Some(hit) {
+            Some(p.accent_soft_hover)
+        } else {
+            active.then_some(p.accent_soft)
+        };
+        if let Some(color) = highlight {
+            slot.surf.fill_rect(rect, color);
+        }
+        let mut index = columns(&mut card, gutter);
+        index.height = index.height.min(2);
+        slot.tile(view, index, |bar| {
+            bar.ctx.surf.clear(p.chrome_drawer);
+            if let Some(color) = highlight {
+                bar.ctx.surf.fill_rect(bar.px(index), color);
+            }
+            bar.center(
+                index,
+                &(slide.index + 1).to_string(),
+                if active { p.accent } else { p.muted },
+                ScaleBadge,
+            );
+        });
+        let [left, top, ..] = px(card);
+        let left = left + ((available - tw) / 2.).floor();
+        let top = top + ((f32::from(card_rows) * ch - th) / 2.).floor();
+        if let Some(pix) = thumbs.get_or_render(
+            view.deck,
+            view.deck_epoch,
+            id,
+            tw as u32,
+            th as u32,
+            slot.fonts,
+            slot.swash,
+            media,
+        ) {
+            slot.surf.draw_pixmap(
+                pix.as_ref().as_ref(),
+                Transform::from_translate(left, top),
+                FilterQuality::Nearest,
+                1.,
+                None,
+            );
+        }
+        if slide.hidden {
+            slot.surf.fill_rect([left, top, tw, th], [12, 16, 24, 105]);
+            slot.surf
+                .draw_line([left, top + th], [left + tw, top], 2., p.badge_amber);
+            let badge = Rect::new(card.x + 1, card.y + 1, 2, 1).intersection(card);
+            slot.tile(view, badge, |bar| {
+                bar.ctx
+                    .surf
+                    .fill_rounded_rect(bar.px(badge), 4., p.chrome_bar);
+                bar.center(badge, "H", p.ink, Secondary);
+            });
+        }
+        let (line, color) = if active {
+            (2., p.accent)
+        } else {
+            (1., p.border_strong)
+        };
+        slot.surf.stroke_rounded_rect(
+            [left - line / 2., top - line / 2., tw + line, th + line],
+            1.,
+            line,
+            color,
+        );
+    }
+    if let Some(y) = insertion {
+        slot.surf.fill_rect([x + 4., y, w - 8., 3.], p.accent);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::studio::{
+        chrome::tests::{draw, AREA},
+        StudioApp, StudioFonts, StudioLayout,
+    };
+    use bitefoundry_tui_mouse::{DragDropState, DropFeedback, DropPosition};
+
+    #[test]
+    fn thumbnails_promote_hits_and_evict_the_least_recently_used() -> anyhow::Result<()> {
+        let deck = PptxDeck::blank()?;
+        let id = deck.slides()[0].slide_id;
+        let mut cache = ThumbnailCache::new();
+        let mut media = MediaCache::new();
+        let mut fonts = StudioFonts::default();
+        let mut get = |cache: &mut ThumbnailCache, epoch, w, h| {
+            cache
+                .get_or_render(
+                    &deck,
+                    epoch,
+                    id,
+                    w,
+                    h,
+                    &mut fonts.fonts,
+                    &mut fonts.swash,
+                    &mut media,
+                )
+                .unwrap()
+        };
+        let first = get(&mut cache, 0, 32, 18);
+        assert!(Arc::ptr_eq(&first, &get(&mut cache, 0, 32, 18)));
+        assert_eq!(cache.cache_hits(), 1);
+        let second = get(&mut cache, 1, 32, 18);
+        assert!(!Arc::ptr_eq(&first, &second));
+        for epoch in 2..CAPACITY as u64 {
+            get(&mut cache, epoch, 32, 18);
+        }
+        assert!(Arc::ptr_eq(&first, &get(&mut cache, 0, 32, 18)));
+        get(&mut cache, 0, 33, 18);
+        assert!(Arc::ptr_eq(&first, &get(&mut cache, 0, 32, 18)));
+        assert!(!Arc::ptr_eq(&second, &get(&mut cache, 1, 32, 18)));
+        assert_eq!(cache.len(), CAPACITY);
+        assert_eq!(cache.cache_hits(), 3);
+        cache.clear();
+        assert!(cache.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_card_drop_feedback_and_scrolled_overlay() -> anyhow::Result<()> {
+        let mut app = StudioApp::blank(false, false)?;
+        let mut fonts = StudioFonts::default();
+        let mut thumbs = ThumbnailCache::default();
+        let mut media = MediaCache::new();
+        let mut paint = |app: &StudioApp| {
+            let view = app.frame_view();
+            let overlay = view.layout.filmstrip_overlay;
+            let paint = if overlay.is_some() {
+                paint_filmstrip_overlay
+            } else {
+                paint_left
+            };
+            draw(
+                &view,
+                &mut fonts,
+                overlay.unwrap_or(view.layout.left),
+                |ctx, hits| {
+                    paint(
+                        &view,
+                        &mut thumbs,
+                        &mut media,
+                        ctx.fonts,
+                        ctx.swash,
+                        ctx.surf,
+                        hits,
+                    );
+                },
+            )
+        };
+        app.layout = StudioLayout::compute(AREA, &app.ui);
+        let first = app.ui.selected_slide_id;
+        app.perform_action(ActionId::NewSlide);
+        let id = app.ui.selected_slide_id;
+        let (hits, visible) = paint(&app);
+        let target = hits
+            .find_rect(|t| *t == StudioHit::FilmstripSlide(id))
+            .unwrap();
+        app.perform_action(ActionId::ToggleSlideHidden);
+        let (_, hidden) = paint(&app);
+        let left = app.layout.left;
+        let pixel = |x, y| {
+            usize::from((y - left.y) * 20) * usize::from(left.width * 10)
+                + usize::from((x - left.x) * 10)
+        };
+        let center = pixel(target.x + target.width / 2, target.y + target.height / 2);
+        assert_ne!(hidden[center], visible[center]);
+        let mut drag = DragDropState::new();
+        drag.begin_pending(first, "1", (target.x, left.y).into());
+        drag.on_drag((target.x, target.y).into());
+        drag.set_feedback(Some(DropFeedback::valid(
+            DropPosition::Before(id),
+            target,
+            "2",
+        )));
+        app.ui.drag_reorder = Some(drag);
+        let (_, dragging) = paint(&app);
+        let line = pixel(target.x + 2, target.y);
+        assert_eq!(dragging[line], app.palette().accent);
+        assert_ne!(hidden[line], dragging[line]);
+        app.ui.drag_reorder = None;
+        app.ui.filmstrip_scroll = 1;
+        app.layout = StudioLayout::compute(Rect::new(2, 1, 80, 24), &app.ui);
+        let overlay = app.layout.filmstrip_overlay.unwrap();
+        let (hits, _) = paint(&app);
+        assert_eq!(
+            hits.hit(overlay.x, overlay.y),
+            Some(StudioHit::FilmstripSlide(id))
+        );
+        assert!(hits
+            .find_rect(|t| *t == StudioHit::FilmstripSlide(first))
+            .is_none());
+        Ok(())
+    }
+}
