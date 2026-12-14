@@ -123,7 +123,11 @@ pub fn paint_notes(
     };
     let n = visual_row_count(&text[..at], field.width).saturating_sub(1);
     let current = n + usize::from(at < text.len() && edge(n + 1, 0) == at);
-    let first = (current + 1).saturating_sub(field.height.into());
+    let first = if editing {
+        (current + 1).saturating_sub(field.height.into())
+    } else {
+        view.ui.notes_scroll
+    };
     let mut cursor = None;
     for dy in 0..field.height {
         let row = first + usize::from(dy);

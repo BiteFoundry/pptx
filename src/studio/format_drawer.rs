@@ -50,7 +50,7 @@ pub(super) enum TextFormatPatch {
     Underline(bool),
     Align(TextAlign),
     Bullets(bool),
-    Color([u8; 3]),
+    Color(Option<[u8; 3]>),
 }
 #[derive(Clone)]
 pub(super) enum ShapeFormatPatch {
@@ -111,7 +111,7 @@ fn patch_body(body: &mut TextBody, patch: &TextFormatPatch, range: Option<(usize
                 Bold(on) => s.bold = Some(*on),
                 Italic(on) => s.italic = Some(*on),
                 Underline(on) => s.underline = Some(if *on { "s" } else { "none" }.into()),
-                Color(rgb) => s.fill = Some(super::solid(*rgb)),
+                Color(rgb) => s.fill = rgb.map(super::solid),
                 Align(_) | Bullets(_) => unreachable!(),
             }
         }
@@ -344,7 +344,7 @@ fn fields(view: &StudioFrameView<'_>) -> Vec<Vec<Item>> {
         .collect(),
     );
     rows.push(heading(label("Text color", "글자색")));
-    rows.push(palette(style.fill.as_ref(), |rgb| Text(Color(rgb))));
+    rows.push(palette(style.fill.as_ref(), |rgb| Text(Color(Some(rgb)))));
     for (title, current, patch) in [
         (
             label("Shape · Fill", "도형 · 채우기"),

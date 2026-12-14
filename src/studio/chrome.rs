@@ -60,11 +60,8 @@ pub(super) fn pane_active(view: &StudioFrameView<'_>, id: ActionId) -> bool {
     view.right_drawer.is_some_and(|d| d.kind == kind)
 }
 
-fn selected_style(view: &StudioFrameView<'_>) -> Option<TextStyle> {
-    let id = view.ui.selected_shape_id?;
-    let (mut style, run) = if let Some(d) =
-        view.manip.text_draft.as_ref().filter(|d| d.shape_id == id)
-    {
+pub(super) fn selected_style(view: &StudioFrameView<'_>) -> Option<TextStyle> {
+    let (mut style, run) = if let Some(d) = &view.manip.text_draft {
         let at = d.plain.floor_char_boundary(view.editor.caret);
         let p = d.plain[..at].matches('\n').count();
         let run = d
@@ -77,14 +74,25 @@ fn selected_style(view: &StudioFrameView<'_>) -> Option<TextStyle> {
             run.map(|(_, r)| r.clone()),
         )
     } else {
+        let id = view.ui.selected_shape_id?;
         let shape = super::selected_shape(view.deck.shapes(view.ui.selected_slide_id).ok()?, id)?;
-        let ShapeKind::Shape {
-            text: Some(text), ..
-        } = shape.kind
-        else {
-            return None;
+        let p = match shape.kind {
+            ShapeKind::Shape {
+                text: Some(text), ..
+            } => text.paragraphs.into_iter().next()?,
+            ShapeKind::GraphicFrame(bitefoundry_pptx::GraphicFrameKind::Table(t)) => {
+                let (_, r, c) = view.ui.table_cell.unwrap_or_default();
+                t.rows
+                    .get(r)?
+                    .cells
+                    .get(c)?
+                    .text
+                    .paragraphs
+                    .first()?
+                    .clone()
+            }
+            _ => return None,
         };
-        let p = text.paragraphs.into_iter().next()?;
         (p.style, p.runs.into_iter().next().map(|r| r.style))
     };
     if let Some(r) = run {
@@ -371,7 +379,13 @@ impl<'a, 'b> Chrome<'a, 'b> {
             .surf
             .stroke_rounded_rect(self.px(r), 5., 1., p.border_strong);
         let input = r.inner(Margin::new(1, 0));
-        if !matches!(view.ui.edit_mode, EditMode::InlineText { .. }) {
+        if !matches!(
+            view.ui.edit_mode,
+            EditMode::InlineText {
+                shape_id: Some(_),
+                ..
+            }
+        ) {
             self.register(input, StudioHit::ModalInput);
         }
         self.input(view, input, value, caret)
@@ -691,7 +705,7 @@ fn overflow_items(view: &StudioFrameView<'_>, hits: &HitMap<StudioHit>) -> Vec<C
 pub(super) fn popover_items(
     view: &StudioFrameView<'_>,
     hits: &HitMap<StudioHit>,
-    fonts: &FontSystem,
+    fonts: Option<&FontSystem>,
 ) -> Vec<Choice> {
     use ActionId::*;
     use RibbonPopover as Menu;
@@ -778,6 +792,12 @@ pub(super) fn popover_items(
                 "Noto Sans CJK KR",
                 "Times New Roman",
             ];
+            let Some(fonts) = fonts else {
+                return curated
+                    .into_iter()
+                    .map(|f| Choice::Font(f.into()))
+                    .collect();
+            };
             let names = fonts
                 .db()
                 .faces()
@@ -810,7 +830,7 @@ pub(super) fn paint_popover(
     };
     let top = view.layout.top;
     let area = top.union(view.layout.status);
-    let items = popover_items(view, hits, ctx.fonts);
+    let items = popover_items(view, hits, Some(ctx.fonts));
     if area.is_empty() || items.is_empty() {
         return;
     }
@@ -1038,7 +1058,7 @@ pub fn paint_modal_overlay(
         }
         Palette(state) => {
             let field = rows(&mut body, 1);
-            let cursor = bar.field(view, field, &state.query, state.query.len());
+            let cursor = bar.field(view, field, &state.query, view.editor.caret);
             if state.query.is_empty() {
                 bar.label(
                     field.inner(Margin::new(2, 0)),
@@ -1091,7 +1111,7 @@ pub fn paint_modal_overlay(
         }
         Help => {
             use ActionId::*;
-            for id in [
+            let primary = [
                 OpenPalette,
                 OpenDeck,
                 Save,
@@ -1104,8 +1124,17 @@ pub fn paint_modal_overlay(
                 ToggleTextUi,
                 ToggleLang,
                 ZoomFit,
-            ] {
-                let meta = actions::meta(id);
+            ];
+            let rest = actions::ACTIONS
+                .iter()
+                .filter(|a| !a.shortcut.is_empty() && !primary.contains(&a.id));
+            for meta in primary
+                .into_iter()
+                .map(actions::meta)
+                .chain(rest)
+                .skip(view.ui.help_scroll)
+            {
+                let id = meta.id;
                 let row = rows(&mut body, 1);
                 if row.is_empty() {
                     break;
@@ -1462,7 +1491,7 @@ pub(super) mod tests {
                 paint_top(&v, ctx, h);
                 paint_modal_overlay(&v, ctx, h);
             });
-            let choices = popover_items(&v, &hits, &fonts.fonts);
+            let choices = popover_items(&v, &hits, Some(&fonts.fonts));
             let card = hits.find_rect(|h| *h == ModalCard).unwrap();
             assert_eq!(hits.hit(card.x, card.y), Some(ModalCard));
             assert_eq!(hits.hit(area.x, area.y), Some(ModalBackdrop));

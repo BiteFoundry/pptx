@@ -159,7 +159,14 @@ fn metrics() -> TableData {
 
 fn demo() -> Result<StudioApp> {
     let mut session = DeckSession::blank()?;
-    let layout = &session.deck().layouts()[0].part_path;
+    let layout = session
+        .deck()
+        .layouts()
+        .iter()
+        .find(|l| l.kind.as_deref() == Some("blank"))
+        .context("Missing blank layout")?
+        .part_path
+        .clone();
     let slides = (1..4)
         .map(|index| PptxEdit::AddSlide {
             index,
@@ -183,6 +190,7 @@ fn demo() -> Result<StudioApp> {
     .to_vec();
     let book = chart_workbook(session.deck(), None, ChartKind::Col, &series)?;
     let mut edits = vec![
+        PptxEdit::SetSlideLayout { slide_id:cover,layout_part:layout.clone() },
         PptxEdit::SetSlideBackground { slide_id:cover, fill:fill(INK) },
         label(cover,[50,72,600,46],"TIDELINE    /    FINANCE",18,MINT),
         label(cover,[46,190,590,100],"Q4 in review",70,WHITE),
@@ -250,7 +258,7 @@ fn demo() -> Result<StudioApp> {
         .context("Missing active accounts card")?;
     let mut app = StudioApp::new(session, false, false);
     app.select_slide(growth);
-    app.ui.active_tab = RibbonTabId::Insert;
+    app.ui.active_tab = RibbonTabId::Home;
     app.ui.selected_shape_id = Some(card.id);
     Ok(app)
 }
@@ -270,12 +278,29 @@ fn main() -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| env::temp_dir().join("studio-capture").join(&mode));
     fs::create_dir_all(&dir)?;
+    let dark = !mode.eq_ignore_ascii_case("light");
+    let mut blank = StudioApp::blank(false, false)?;
+    blank.ui.dark = dark;
+    capture(&mut blank, &dir.join("blank_title.png"))?;
     let mut app = demo()?;
-    app.ui.dark = !mode.eq_ignore_ascii_case("light");
-    capture(&mut app, &dir.join("studio.png"))?;
+    app.ui.dark = dark;
+    app.perform_action(ActionId::ToggleFormatDrawer);
+    capture(&mut app, &dir.join("studio_format.png"))?;
+    app.perform_action(ActionId::ToggleFormatDrawer);
+    app.select_slide_by_index(2);
+    let id = app.session.deck().tables(app.ui.selected_slide_id)?[0].0;
+    app.ui.selected_shape_id = Some(id);
+    app.ui.table_cell = Some((id, 3, 2));
+    handle_event(
+        &mut app,
+        Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        AREA,
+    );
+    anyhow::ensure!(app.draft == "94%", "Missing active renewal cell");
+    capture(&mut app, &dir.join("studio_table.png"))?;
+    app.cancel_inline_edit();
     app.select_slide_by_index(2);
     app.ui.active_tab = RibbonTabId::Review;
-    capture(&mut app, &dir.join("studio_table.png"))?;
     app.perform_action(ActionId::ToggleReviewDrawer);
     capture(&mut app, &dir.join("studio_review.png"))?;
     app.perform_action(ActionId::ToggleReviewDrawer);

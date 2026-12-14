@@ -213,6 +213,8 @@ pub struct StudioUiState {
     pub filmstrip_width: Option<u16>,
     pub filmstrip_scroll: usize,
     pub notes_open: bool,
+    pub notes_scroll: usize,
+    pub help_scroll: usize,
     pub notes_rows: u16,
     pub active_popover: Option<RibbonPopover>,
     pub pan_pt: [f32; 2],
@@ -241,6 +243,8 @@ impl Default for StudioUiState {
             filmstrip_width: None,
             filmstrip_scroll: 0,
             notes_open: true,
+            notes_scroll: 0,
+            help_scroll: 0,
             notes_rows: 5,
             active_popover: None,
             pan_pt: [0.; 2],
@@ -409,14 +413,6 @@ pub struct StudioFrameView<'a> {
     pub protocol: TerminalImageProtocol,
     pub preedit: Option<String>,
     pub scene: Option<&'a SlideScene>,
-}
-
-impl StudioFrameView<'_> {
-    pub(super) fn status_label(&self) -> &str {
-        self.toast
-            .as_ref()
-            .map_or(&self.active_layout_name, |(message, _)| message)
-    }
 }
 
 #[test]

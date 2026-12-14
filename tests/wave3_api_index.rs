@@ -252,6 +252,8 @@ fn review_and_audit_drawers() -> anyhow::Result<()> {
     assert!(!app.dirty);
     assert_eq!(app.session.deck().comments(256)?[0].resolved, None);
     key(&mut app, Delete, Mods::NONE);
+    assert_eq!(app.session.deck().comments(256)?.len(), 1);
+    key(&mut app, Delete, Mods::CONTROL);
     assert!(app.session.deck().comments(256)?.is_empty());
 
     let mut app = StudioApp::blank(false, false)?;
@@ -261,8 +263,16 @@ fn review_and_audit_drawers() -> anyhow::Result<()> {
     app.render_pixel_rgba(area, (8, 16)).unwrap();
     assert_eq!(
         first(&app).y,
-        legacy_y + 2,
-        "only modern threads show Reply and Resolve"
+        legacy_y,
+        "thread controls share a single row"
+    );
+    assert_eq!(
+        app.hits
+            .entries()
+            .iter()
+            .filter(|(_, h)| matches!(h, StudioHit::ModalItem(i) if *i>0))
+            .count(),
+        4
     );
     review_drawer::handle_event(&mut app, &Event::Paste("Reply".into()));
     key(&mut app, Char('r'), Mods::CONTROL);
@@ -271,6 +281,8 @@ fn review_and_audit_drawers() -> anyhow::Result<()> {
     assert_eq!(c.replies[0].text, "Reply");
     assert_eq!(c.resolved, Some(true));
     key(&mut app, Delete, Mods::NONE);
+    assert_eq!(app.session.deck().comments(256)?.len(), 1);
+    key(&mut app, Delete, Mods::CONTROL);
     assert!(app.session.deck().comments(256)?.is_empty());
 
     fs::write(tmp.path().join("audit.pptx"), KR)?;
@@ -593,7 +605,14 @@ async fn four_transports_and_quick_open() -> anyhow::Result<()> {
     key(&mut app, Down, Mods::NONE);
     key(&mut app, Up, Mods::NONE);
     review_drawer::handle_event(&mut app, &Event::Paste("다음".into()));
-    assert!(app.draft.contains("[Slide 2 · Body]"));
+    assert!(app.draft.is_empty());
+    assert!(app
+        .right_drawer
+        .as_ref()
+        .unwrap()
+        .file_hits
+        .iter()
+        .any(|s| s.contains("[Slide 2 · Body]")));
     app.render_pixel_rgba(Rect::new(0, 0, 150, 40), (8, 16))
         .unwrap();
     key(&mut app, Enter, Mods::NONE);
