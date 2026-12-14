@@ -1,17 +1,12 @@
 use super::{
-    chrome::{rows, Chrome},
     input::InputOutcome,
     review_drawer::{clicked, navigate},
-    StudioApp, StudioFrameView, StudioHit,
+    StudioApp, StudioFrameView,
 };
 use crate::audit::{AuditReport, SlideAudit};
-use bitefoundry_pixel_ui::UiFontRole;
 use bitefoundry_pptx::PptxDeck;
 use bitefoundry_tui_chrome::wrap_plain_text;
-use ratatui::{
-    crossterm::event::{Event, KeyCode},
-    layout::Rect,
-};
+use ratatui::crossterm::event::{Event, KeyCode};
 use std::{
     cell::RefCell,
     hash::{DefaultHasher, Hasher},
@@ -72,67 +67,52 @@ pub(super) fn handle_event(app: &mut StudioApp, event: &Event) -> Option<InputOu
     Some(InputOutcome::Base)
 }
 
-pub(super) fn paint(view: &StudioFrameView<'_>, bar: &mut Chrome<'_, '_>, mut area: Rect) {
+pub(super) fn findings(view: &StudioFrameView<'_>, width: usize) -> (String, Vec<(usize, String)>) {
     let report = match report(view.deck, view.deck_epoch) {
         Ok(report) => report,
-        Err(e) => {
-            return bar.label(
-                rows(&mut area, 1),
-                &e.to_string(),
-                view.palette.ink,
-                UiFontRole::Secondary,
-            )
-        }
+        Err(e) => return (e.to_string(), vec![]),
     };
-    let selected = view
-        .right_drawer
-        .unwrap()
-        .selected
-        .min(report.findings.len().saturating_sub(1));
-    let summary = &report.summary;
-    bar.label(
-        rows(&mut area, 1),
-        &format!("{} warnings · {} info", summary.warnings, summary.info),
-        view.palette.ink,
-        UiFontRole::Secondary,
-    );
-    let mut slide = None;
-    let mut lines = Vec::new();
-    let mut start = 0;
+    let ko = view.ui.ko;
+    let s = &report.summary;
+    let summary = if ko {
+        format!("경고 {} · 정보 {}", s.warnings, s.info)
+    } else {
+        format!("{} warnings · {} info", s.warnings, s.info)
+    };
+    let mut lines = vec![];
     for (i, f) in report.findings.iter().enumerate() {
-        if slide != Some(f.slide_id) {
-            lines.push((i, format!("Slide {}", f.slide_index + 1), true));
-            slide = Some(f.slide_id)
-        }
-        let ratio = f
-            .contrast_ratio
-            .map_or(String::new(), |n| format!(" · {n:.2}:1"));
-        let severity = if f.severity == "info" { "i" } else { "!" };
-        lines.push((i, format!("{severity} {}{ratio}", f.check), false));
-        for line in wrap_plain_text(&f.message, usize::from(area.width.max(1))) {
-            lines.push((i, line, false))
-        }
-        if i == selected {
-            start = lines.len().saturating_sub(usize::from(area.height))
-        }
-    }
-    for (i, text, heading) in lines.into_iter().skip(start).take(area.height as usize) {
-        let row = rows(&mut area, 1);
-        bar.register(row, StudioHit::ModalItem(i));
-        let color = if i == selected {
-            view.palette.accent
+        let severity = if f.severity == "info" { "ⓘ" } else { "⚠" };
+        let label = if ko { "슬라이드" } else { "Slide" };
+        let message = if ko {
+            match f.check {
+                "missing_notes" => "발표자 노트가 없습니다".into(),
+                "empty_slide" => "표시할 내용이 없습니다".into(),
+                "shape_off_slide" => "도형이 슬라이드 경계를 벗어납니다".into(),
+                "missing_alt" => "설명이나 제목을 추가하세요".into(),
+                "unreplaced_token" if f.message.ends_with("notes") => {
+                    "노트에 미완성 자리 표시자가 있습니다".into()
+                }
+                "unreplaced_token" => "본문에 미완성 자리 표시자가 있습니다".into(),
+                "text_overflow" => f
+                    .message
+                    .replace("Text height", "텍스트 높이")
+                    .replace("pt exceeds the", "pt, 상자 높이")
+                    .replace("pt inner box by", "pt, 초과량"),
+                "low_contrast" => f
+                    .message
+                    .replace("Contrast", "명암비")
+                    .replace("is below", "미달, 기준"),
+                _ => f.message.clone(),
+            }
         } else {
-            view.palette.ink
+            f.message.clone()
         };
-        bar.label(
-            row,
-            &text,
-            color,
-            if heading {
-                UiFontRole::Primary
-            } else {
-                UiFontRole::Secondary
-            },
+        lines.push((i, format!("{severity} {label} {}", f.slide_index + 1)));
+        lines.extend(
+            wrap_plain_text(&message, width)
+                .into_iter()
+                .map(|line| (i, line)),
         );
     }
+    (summary, lines)
 }
