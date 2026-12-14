@@ -1434,15 +1434,20 @@ dependencies = [
  "anyhow",
  "axum",
  "bitefoundry-mcp",
+ "bitefoundry-media",
  "bitefoundry-pixel-ui",
  "bitefoundry-pptx",
  "bitefoundry-runtime",
  "bitefoundry-serve",
+ "bitefoundry-theme",
+ "bitefoundry-tui-chrome",
+ "bitefoundry-tui-mouse",
  "bitefoundry-xlsx",
  "clap",
  "cosmic-text",
  "http-body-util",
  "image",
+ "ratatui",
  "same-file",
  "serde",
  "serde_json",
@@ -1450,6 +1455,7 @@ dependencies = [
  "tiny-skia",
  "tokio",
  "tower",
+ "unicode-width",
 ]
 
 [[package]]
