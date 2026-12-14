@@ -266,8 +266,6 @@ pub fn handle_event(app: &mut StudioApp, event: &Event) -> Option<InputOutcome> 
     };
     if open_files {
         app.perform_action(toggle);
-        app.editor = Editor::new(app.ui.ko);
-        populate_files(app);
         return Some(InputOutcome::Base);
     }
     if !matches!(app.ui.edit_mode, EditMode::Normal) {

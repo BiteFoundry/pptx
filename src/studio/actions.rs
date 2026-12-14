@@ -157,11 +157,11 @@ actions! {
     Home {
         FontFamily, "Font", "글꼴", "";
         FontSize, "Font size", "글꼴 크기", "";
-        FontSizeUp, "Increase font size", "글꼴 크게", "";
-        FontSizeDown, "Decrease font size", "글꼴 작게", "";
-        ToggleBold, "Bold", "굵게", "";
-        ToggleItalic, "Italic", "기울임꼴", "";
-        ToggleUnderline, "Underline", "밑줄", "";
+        FontSizeUp, "Increase font size", "글꼴 크게", "Ctrl+Shift+>";
+        FontSizeDown, "Decrease font size", "글꼴 작게", "Ctrl+Shift+<";
+        ToggleBold, "Bold", "굵게", "Ctrl+B";
+        ToggleItalic, "Italic", "기울임꼴", "Ctrl+I";
+        ToggleUnderline, "Underline", "밑줄", "Ctrl+U";
         TextColor, "Font color", "글꼴 색", "";
         ToggleBullets, "Bullets", "글머리 기호", "";
         CycleAlign, "Text alignment", "텍스트 맞춤", "";
@@ -182,7 +182,7 @@ actions! {
         InsertHyperlink, "Hyperlink", "하이퍼링크", "";
     }
     View {
-        ToggleFormatDrawer, "Format", "서식", "";
+        ToggleFormatDrawer, "Format", "서식", "Ctrl+1";
     }
 }
 

@@ -535,7 +535,36 @@ pub(super) fn slide_card(
         }
         fill_surface(buf, rect, style);
         if !show {
-            hits.push(rect, CanvasShape(shape.id))
+            hits.push(rect, CanvasShape(shape.id));
+            if let ShapeKind::GraphicFrame(GraphicFrameKind::Table(table)) = &shape.kind {
+                let cols = table
+                    .cols_emu
+                    .len()
+                    .min(rect.width.saturating_sub(1) as usize / 3);
+                if cols > 0 {
+                    let stride = ((rect.width - 1) / cols as u16).min(21);
+                    for (r, row) in table
+                        .rows
+                        .iter()
+                        .take(rect.height.saturating_sub(1) as usize)
+                        .enumerate()
+                    {
+                        for (c, cell) in row.cells.iter().take(cols).enumerate() {
+                            if !cell.h_merge && !cell.v_merge {
+                                hits.push(
+                                    Rect::new(
+                                        rect.x + 1 + c as u16 * stride,
+                                        rect.y + 1 + r as u16,
+                                        stride - 1,
+                                        1,
+                                    ),
+                                    TableCell(shape.id, r, c),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
         for (row, (id, line)) in rect.rows().zip(lines) {
             paint_row(buf, row, &line, style);
@@ -682,6 +711,7 @@ fn notes(frame: &mut Frame<'_>, view: &StudioFrameView<'_>, hits: &mut Hits, are
         let text = sanitize_terminal_text(&view.active_notes);
         frame.render_widget(
             Paragraph::new(text)
+                .scroll((view.ui.notes_scroll as u16, 0))
                 .wrap(Wrap { trim: false })
                 .style(s.composer_style()),
             field,
@@ -807,7 +837,9 @@ fn modal(frame: &mut Frame<'_>, view: &StudioFrameView<'_>, hits: &mut Hits, hel
     {
         return;
     }
-    hits.push(area, ModalBackdrop);
+    if !matches!(mode, EditMode::InlineText { .. }) {
+        hits.push(area, ModalBackdrop);
+    }
     let (title, height) = match mode {
         EditMode::Confirm(spec) => {
             let layout = render_confirm_modal_with_layout(frame.buffer_mut(), area, spec, s);
@@ -845,7 +877,9 @@ fn modal(frame: &mut Frame<'_>, view: &StudioFrameView<'_>, hits: &mut Hits, hel
                 fill_surface(frame.buffer_mut(), field, s.composer_style());
                 paint_row(frame.buffer_mut(), field, " > 명령 검색…", s.muted_style());
             }
-            let col = (3 + state.query.width()).min(inner.width as usize - 1);
+            let col = (3 + state.query[..state.query.floor_char_boundary(view.editor.caret)]
+                .width())
+            .min(inner.width as usize - 1);
             frame.set_cursor_position((inner.x + col as u16, inner.y));
             let indices = state.filtered_indices();
             if ko && indices.is_empty() && inner.height > 2 {
@@ -947,107 +981,40 @@ fn modal(frame: &mut Frame<'_>, view: &StudioFrameView<'_>, hits: &mut Hits, hel
 }
 
 pub fn popover_items(view: &StudioFrameView<'_>, hits: &Hits) -> Vec<String> {
-    use ActionId::*;
+    use super::chrome::Choice;
     let ko = view.ui.ko;
-    let ids: &[ActionId] = match view.ui.active_popover {
-        None => return vec![],
-        Some(RibbonPopover::Overflow) => {
-            return actions::tab_actions(view.ui.active_tab)
-                .filter(|a| {
-                    !hits.entries().iter().any(|(r, h)| {
-                        *h == Action(a.id)
-                            && r.y > view.layout.top.y + view.layout.title_rows
-                            && r.y < view.layout.top.bottom()
-                    })
-                })
-                .map(|a| a.label(ko).to_string())
-                .collect()
-        }
-        Some(RibbonPopover::LayoutGallery) => {
-            return view
-                .deck
-                .layouts()
-                .iter()
-                .map(|l| {
-                    let name = l.name.as_deref().unwrap_or(LayoutGallery.label(ko));
-                    inline(layout_label(name, ko)).into_owned()
-                })
-                .collect()
-        }
-        Some(RibbonPopover::ThemeGallery) => {
-            if ko {
-                return [
-                    "코랄",
-                    "네이비",
-                    "다크 슬레이트",
-                    "에메랄드",
-                    "따뜻한 미니멀",
-                ]
-                .map(String::from)
-                .into();
+    super::chrome::popover_items(view, hits, None)
+        .into_iter()
+        .map(|choice| match choice {
+            Choice::Action(a) => a.label(ko).into(),
+            Choice::Layout(i) => inline(layout_label(
+                view.deck.layouts()[i]
+                    .name
+                    .as_deref()
+                    .unwrap_or(ActionId::LayoutGallery.label(ko)),
+                ko,
+            ))
+            .into_owned(),
+            Choice::Theme(i) if ko => [
+                "코랄",
+                "네이비",
+                "다크 슬레이트",
+                "에메랄드",
+                "따뜻한 미니멀",
+            ][i]
+                .into(),
+            Choice::Theme(i) => bitefoundry_pptx::builtin_themes()[i].0.into(),
+            Choice::Font(name) => name,
+            Choice::Color(Some([r, g, b])) => format!("#{r:02X}{g:02X}{b:02X}"),
+            Choice::Color(None) => match (view.ui.active_popover, ko) {
+                (Some(RibbonPopover::ColorPicker(super::ColorTarget::Text)), true) => "자동",
+                (Some(RibbonPopover::ColorPicker(super::ColorTarget::Text)), false) => "Auto",
+                (_, true) => "없음",
+                _ => "None",
             }
-            return bitefoundry_pptx::builtin_themes()
-                .iter()
-                .map(|(n, _)| n.to_string())
-                .collect();
-        }
-        Some(RibbonPopover::ShapeGallery) => &[
-            InsertRect,
-            InsertRoundRect,
-            InsertEllipse,
-            InsertArrow,
-            InsertConnector,
-        ],
-        Some(RibbonPopover::ArrangeMenu) => &[
-            BringToFront,
-            BringForward,
-            SendBackward,
-            SendToBack,
-            AlignLeft,
-            AlignCenter,
-            AlignRight,
-            AlignTop,
-            AlignMiddle,
-            AlignBottom,
-            DistributeH,
-            DistributeV,
-            GroupShapes,
-            UngroupShapes,
-        ],
-        Some(RibbonPopover::ColorPicker(_)) => {
-            return [
-                "#22242C", "#FFFFFF", "#E45A49", "#296A92", "#FFAB76", "#458779", "#8956A1",
-                "#D69522", "#135EA4", "#803E79",
-            ]
-            .map(String::from)
-            .into()
-        }
-        Some(RibbonPopover::FontPicker) => {
-            return [
-                "Calibri",
-                "Arial",
-                "Aptos",
-                "Georgia",
-                "Malgun Gothic",
-                "Noto Sans CJK KR",
-            ]
-            .map(String::from)
-            .into()
-        }
-        Some(RibbonPopover::ContextMenu {
-            slide_index: Some(_),
-            ..
-        }) => &[NewSlide, DuplicateSlide, ToggleSlideHidden, DeleteSlide],
-        Some(RibbonPopover::ContextMenu { .. }) => &[
-            Cut,
-            Copy,
-            Paste,
-            BringToFront,
-            SendToBack,
-            ToggleFormatDrawer,
-        ],
-    };
-    ids.iter().map(|id| id.label(ko).into()).collect()
+            .into(),
+        })
+        .collect()
 }
 
 fn popover(frame: &mut Frame<'_>, view: &StudioFrameView<'_>, hits: &mut Hits, pop: RibbonPopover) {
@@ -1113,6 +1080,9 @@ pub fn draw_text_ui_scrolled(
     let area = frame.area();
     if area.is_empty() {
         return;
+    }
+    if matches!(view.ui.edit_mode, EditMode::InlineText { .. }) {
+        hits.push(area, ModalBackdrop);
     }
     let mut layout = view.layout;
     // On compact screens share the canvas with the drawer so text stays readable.

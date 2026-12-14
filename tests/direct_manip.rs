@@ -363,7 +363,7 @@ fn rotated_text_click_ime_and_f6_keep_rich_runs() -> Result<()> {
     let unselected = app.render_pixel_rgba(area, (8, 16)).unwrap();
     assert!(selected.2 != unselected.2);
     assert_eq!(app.deck_epoch, epoch);
-    key(&mut app, KeyCode::Enter, Mods::NONE);
+    key(&mut app, KeyCode::Enter, Mods::CONTROL);
     assert_eq!(app.deck_epoch, epoch + 1);
     assert!(app.manip.text_draft.is_none());
     let ShapeKind::Shape {
@@ -383,8 +383,12 @@ fn rotated_text_click_ime_and_f6_keep_rich_runs() -> Result<()> {
     key(&mut app, KeyCode::Char('a'), Mods::CONTROL);
     handle_event(&mut app, Event::Paste("새\r\n문장".into()), area);
     assert_eq!(app.draft, "새\n문장");
-    key(&mut app, KeyCode::Esc, Mods::NONE);
+    key(&mut app, KeyCode::Enter, Mods::NONE);
+    assert_eq!(app.draft, "새\n문장\n");
     assert_eq!(app.deck_epoch, epoch + 1);
+    key(&mut app, KeyCode::Esc, Mods::NONE);
+    assert_eq!(app.deck_epoch, epoch + 2);
+    assert_eq!(app.ui.selected_shape_id, Some(nodes(&app)[0].id));
     Ok(())
 }
 
@@ -507,7 +511,7 @@ fn paste_plain_edit_inside_a_run_and_toggle_fill() -> Result<()> {
         key(&mut app, KeyCode::Left, Mods::NONE);
     }
     key(&mut app, KeyCode::Char('국'), Mods::NONE);
-    key(&mut app, KeyCode::Enter, Mods::NONE);
+    key(&mut app, KeyCode::Enter, Mods::CONTROL);
     let ShapeKind::Shape {
         text: Some(body), ..
     } = &nodes(&app)[0].kind

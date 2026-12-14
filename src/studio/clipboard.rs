@@ -105,7 +105,6 @@ thread_local! {
     static CLIP: RefCell<StudioClipboard> = RefCell::default();
 }
 
-#[allow(dead_code)] // Called by replace_session in the Studio wiring slice.
 pub(super) fn clear_clipboard() {
     CLIP.with_borrow_mut(|clip| *clip = StudioClipboard::default());
 }
@@ -385,9 +384,12 @@ pub(super) fn paste_plain(app: &mut StudioApp, text: &str) -> Result<()> {
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut edit = super::add_shape(
         slide_id,
-        &app.session.deck().summary().slide_size,
+        super::placement(
+            &app.session.deck().summary().slide_size,
+            ActionId::InsertTextBox,
+        ),
         ActionId::InsertTextBox,
-        Some(super::text_body(&text, false)),
+        super::text_body(&text, false),
     );
     if let PptxEdit::AddShape { shape, .. } = &mut edit {
         let deck = app.session.deck();

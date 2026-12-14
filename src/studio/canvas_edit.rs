@@ -747,7 +747,7 @@ thread_local! {
     static WORKING: std::cell::RefCell<Option<Working>> = const { std::cell::RefCell::new(None) };
 }
 
-fn placeholder(guide: &PlaceholderGuide, body: TextBody) -> ShapeNode {
+pub(super) fn placeholder(guide: &PlaceholderGuide, body: TextBody) -> ShapeNode {
     ShapeNode {
         id: 0,
         name: guide.kind.clone(),
@@ -990,7 +990,6 @@ fn begin_special(
 }
 
 /// Default text for the Insert gallery's roundRect preset.
-#[allow(dead_code)] // Used when constructing AddShape in Studio wiring.
 pub(super) fn rounded_text() -> TextBody {
     let mut body = super::text_body("", false);
     body.props.anchor = Some(bitefoundry_pptx::TextAnchor::Center);
@@ -1038,7 +1037,6 @@ pub(super) fn begin_text(app: &mut StudioApp, id: u32, click: Option<Pt>) -> Res
     Ok(())
 }
 
-#[allow(dead_code)] // InsertTextBox entry point for Studio wiring.
 pub(super) fn begin_new_textbox(app: &mut StudioApp, slide_id: u32, shape_id: u32) -> Result<()> {
     if slide_id != app.ui.selected_slide_id {
         app.select_slide(slide_id);
@@ -1562,15 +1560,7 @@ fn route(app: &mut StudioApp, event: &Event) -> Result<bool> {
                     .collect::<Vec<_>>();
                 apply(app, &edits, ids)?;
             }
-            Delete => {
-                let slide_id = app.ui.selected_slide_id;
-                let edits = selection(app)
-                    .into_iter()
-                    .map(|shape_id| PptxEdit::DeleteShape { slide_id, shape_id })
-                    .collect::<Vec<_>>();
-                app.apply_deck_edits(&edits, None)?;
-                app.ui.table_cell = None;
-            }
+            Delete => app.execute(ActionId::DeleteSlide, false)?,
             _ => return Ok(false),
         },
         _ => return Ok(false),
@@ -2105,7 +2095,7 @@ mod tests {
             ShapeFormatPatch::Fill(super::super::solid([12, 98, 37])),
         )?;
         apply_text_format(&mut app, TextFormatPatch::Bold(true))?;
-        apply_text_format(&mut app, TextFormatPatch::Color([12, 34, 56]))?;
+        apply_text_format(&mut app, TextFormatPatch::Color(Some([12, 34, 56])))?;
         begin_text(&mut app, id, None)?;
         let before = app.inline_target.as_ref().unwrap().original.clone();
         assert_eq!(app.draft, "Hello");

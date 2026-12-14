@@ -84,6 +84,9 @@ async fn scenario_a_studio_to_slideshow_exports_and_reopen() -> Result<()> {
     let mut app = StudioApp::new(DeckSession::open(root.join("a.pptx"))?, false, false);
     let size = &app.session.deck().summary().slide_size;
     assert_eq!(size.cx_emu * 9, size.cy_emu * 16);
+    // This slide has a chart and a KPI card below a top-aligned title.
+    app.perform_action(ActionId::CycleLayout);
+    assert_eq!(app.frame_view().active_layout_name, "TitleAndContent");
     for (action, text) in [
         (ActionId::EditTitle, "Quarterly results"),
         (ActionId::EditNotes, "Explain the change"),
@@ -144,7 +147,8 @@ async fn scenario_a_studio_to_slideshow_exports_and_reopen() -> Result<()> {
     );
     assert_eq!(app.active_notes_text(), "Explain the change");
     assert_eq!(app.draft, "中 94%한");
-    key(&mut app, Enter);
+    key(&mut app, Esc);
+    assert!(app.manip.text_draft.is_none());
 
     let deck = app.session.deck();
     for (layout, pages) in [

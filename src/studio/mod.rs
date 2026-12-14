@@ -40,8 +40,10 @@ use bitefoundry_media::{
 };
 use bitefoundry_pixel_ui::{DrawCtx, PixelCompositor, RegionSpec, StudioPalette};
 use bitefoundry_pptx::{
-    ColorSpec, FillSpec, PlaceholderRef, PptxEdit, ShapeGeom, ShapeKind, ShapeNode, SlideSize,
-    TableCell, TableData, TableRow, TextBody, TextParagraph, TextRun, TextStyle, Transform2D,
+    builtin_themes, BulletSpec, ChartEditPayload, ChartGrouping, ChartKind, ChartSeriesData,
+    ColorSpec, FillSpec, HyperlinkAction, LayoutInfo, LineSpec, PlaceholderRef, PptxEdit,
+    ShapeGeom, ShapeKind, ShapeNode, SlideSize, TableCell, TableData, TableRow, TextAlign,
+    TextBody, TextParagraph, TextRun, TextStyle, Transform2D,
 };
 use bitefoundry_runtime::sanitize_terminal_inline;
 use bitefoundry_theme::{builtin_theme, editorial_dark, SemanticStyles};
@@ -58,7 +60,7 @@ use ratatui::{
     Terminal, Viewport,
 };
 use std::{
-    io::{self, Write},
+    io::{self, Read, Write},
     path::Path,
     sync::mpsc::RecvTimeoutError,
     time::{Duration, Instant},
@@ -111,6 +113,7 @@ pub struct StudioApp {
     pub media: MediaCache,
     pub thumbs: filmstrip::ThumbnailCache,
     clicks: ClickTracker,
+    drawer_focus: bool,
     scope: PathScope,
     read_only: bool,
     pub layout: StudioLayout,
@@ -195,6 +198,7 @@ impl StudioApp {
             media: MediaCache::new(),
             thumbs: filmstrip::ThumbnailCache::new(),
             clicks: ClickTracker::new(),
+            drawer_focus: false,
             scope: PathScope::default(),
             read_only: false,
             layout: StudioLayout::default(),
@@ -227,6 +231,7 @@ impl StudioApp {
         // The editor keeps the composing syllable immediately before the byte caret.
         let text = match (&self.ui.edit_mode, &self.right_drawer) {
             (EditMode::Normal, Some(drawer)) => &drawer.query,
+            (EditMode::Palette(state), _) => &state.query,
             _ => &self.draft,
         };
         let prefix = text.get(..self.editor.caret)?;
@@ -277,6 +282,9 @@ impl StudioApp {
                 self.ui.edit_mode = EditMode::Normal;
             }
             self.ui.selected_slide_id = slide.slide_id;
+            self.ui.table_cell = None;
+            self.ui.notes_scroll = 0;
+            self.reveal_slide(idx);
             self.ui.selected_shape_id = None;
             self.manip = DirectManipState::default();
             if let Some(show) = &mut self.ui.slideshow {
@@ -284,6 +292,46 @@ impl StudioApp {
                 show.overlay_dirty = true;
             }
         }
+    }
+
+    fn reveal_slide(&mut self, idx: usize) {
+        let area = self.layout.filmstrip_overlay.unwrap_or(self.layout.left);
+        if area.is_empty() || !self.ui.filmstrip_open {
+            return;
+        }
+        let (cw, ch) = self.ui.last_cell_px;
+        let deck = self.session.deck();
+        let size = &deck.summary().slide_size;
+        let rows = if self.text_ui {
+            1
+        } else {
+            let gutter = (deck.slides().len().to_string().len() as u16 + 1).max(3) + 1;
+            let rail = if self.layout.filmstrip_overlay.is_some() {
+                0
+            } else {
+                self.layout.rail_cols
+            };
+            let width = area.width.saturating_sub(rail + gutter) as f32 * cw as f32;
+            let h = width * size.cy_emu as f32 / size.cx_emu as f32;
+            (h.round() / ch as f32).ceil() as usize + 1
+        };
+        let mut space = usize::from(area.height).saturating_sub(usize::from(self.text_ui));
+        let mut first = idx;
+        for slide in deck.slides()[..=idx].iter().rev() {
+            let header = deck
+                .sections()
+                .iter()
+                .any(|s| s.slide_ids.first() == Some(&slide.slide_id));
+            let Some(rest) = space.checked_sub(rows + usize::from(header)) else {
+                break;
+            };
+            first = slide.index;
+            space = rest;
+            if first <= self.ui.filmstrip_scroll {
+                break;
+            }
+        }
+        self.ui.filmstrip_scroll = self.ui.filmstrip_scroll.clamp(first, idx);
     }
 
     pub fn active_notes_text(&self) -> String {
@@ -348,6 +396,12 @@ impl StudioApp {
     }
 
     fn replace_session(&mut self, session: DeckSession) {
+        clipboard::clear_clipboard();
+        self.right_drawer = None;
+        self.ui.active_popover = None;
+        self.ui.table_cell = None;
+        self.ui.notes_scroll = 0;
+        self.ui.pan_pt = [0.; 2];
         self.session = session;
         self.ui.slideshow = None;
         self.ui.filmstrip_scroll = 0;
@@ -406,7 +460,21 @@ impl StudioApp {
         use ActionId::*;
         let ko = self.ui.ko;
         if matches!(self.ui.edit_mode, EditMode::Palette(_)) {
+            self.editor = Editor::new(ko);
             self.ui.edit_mode = EditMode::Normal;
+        }
+        if action == DeleteSlide {
+            let ids = canvas_edit::selection(self);
+            if !ids.is_empty() {
+                let slide_id = self.ui.selected_slide_id;
+                let edits = ids
+                    .into_iter()
+                    .map(|shape_id| PptxEdit::DeleteShape { slide_id, shape_id })
+                    .collect::<Vec<_>>();
+                self.apply_deck_edits(&edits, None)?;
+                self.ui.table_cell = None;
+                return Ok(());
+            }
         }
         let deck = self.session.deck();
         let slides = deck.slides();
@@ -459,21 +527,19 @@ impl StudioApp {
                 };
                 if changed {
                     let step = if action == Undo { -1 } else { 1 };
+                    self.ui.table_cell = None;
                     self.deck_changed(self.save_offset.map(|n| n + step));
+                    if self.current_slide_id().is_some() {
+                        self.reveal_slide(self.current_slide_index());
+                    }
                 }
             }
             NewSlide | DuplicateSlide => {
                 let index = (idx + 1).min(slides.len());
                 let edit = if action == NewSlide {
-                    let layout = deck
-                        .layouts()
-                        .iter()
-                        .find(|l| l.kind.as_deref() == Some("blank"))
-                        .or_else(|| deck.layouts().first())
-                        .context("Deck has no layout")?;
                     PptxEdit::AddSlide {
                         index,
-                        layout_part: layout.part_path.clone(),
+                        layout_part: self.layout_for(false)?,
                     }
                 } else {
                     PptxEdit::DuplicateSlide {
@@ -485,12 +551,17 @@ impl StudioApp {
                 self.select_slide_by_index(index);
             }
             DeleteSlide => {
-                self.apply_deck_edits(
-                    &[PptxEdit::DeleteSlide {
-                        slide_id: current()?.slide_id,
-                    }],
-                    None,
-                )?;
+                let mut edits = vec![];
+                if slides.len() == 1 {
+                    edits.push(PptxEdit::AddSlide {
+                        index: 1,
+                        layout_part: self.layout_for(true)?,
+                    });
+                }
+                edits.push(PptxEdit::DeleteSlide {
+                    slide_id: current()?.slide_id,
+                });
+                self.apply_deck_edits(&edits, None)?;
                 self.select_slide_by_index(
                     idx.min(self.session.deck().slides().len().saturating_sub(1)),
                 );
@@ -517,15 +588,14 @@ impl StudioApp {
                 }
             }
             EditTitle | EditBody | EditNotes => self.begin_inline(current()?.slide_id, action)?,
-            InsertTextBox | InsertRect | InsertRoundRect | InsertEllipse | InsertTable => {
-                let slide_id = current()?.slide_id;
-                let edit = insert(slide_id, &deck.summary().slide_size, action, ko);
-                self.apply_deck_edits(&[edit], None)?;
-                self.ui.selected_shape_id =
-                    self.session.deck().shapes(slide_id)?.last().map(|s| s.id);
-                if action == InsertTextBox {
-                    self.begin_inline(slide_id, InsertTextBox)?;
-                }
+            InsertTextBox | InsertRect | InsertRoundRect | InsertEllipse | InsertArrow
+            | InsertTable | InsertChart | InsertConnector => self.insert(action)?,
+            InsertPicture => self.begin_input(EditMode::InsertPicturePath, String::new()),
+            InsertHyperlink => {
+                self.ui
+                    .selected_shape_id
+                    .context("Select a shape with text")?;
+                self.begin_input(EditMode::InsertLinkUrl, String::new());
             }
             CycleLayout => {
                 let slide = current()?;
@@ -587,6 +657,7 @@ impl StudioApp {
             ToggleNotesPane => self.ui.notes_open = !self.ui.notes_open,
             ToggleTextUi => self.text_ui = !self.text_ui,
             ZoomIn | ZoomOut | ZoomFit => {
+                self.ui.pan_pt = [0.; 2];
                 self.ui.zoom_fit = action == ZoomFit;
                 self.ui.zoom = match action {
                     ZoomIn => self.ui.zoom + 0.1,
@@ -600,17 +671,50 @@ impl StudioApp {
                 self.editor.hangul = !ko;
             }
             OpenPalette => {
+                self.editor.flush();
                 self.ui.edit_mode = EditMode::Palette(PaletteState::new(
                     action.label(ko),
                     actions::palette_entries(ko),
                 ))
             }
-            OpenHelp => self.ui.edit_mode = EditMode::Help,
-            FontFamily | FontSize | FontSizeUp | FontSizeDown | ToggleBold | ToggleItalic
-            | ToggleUnderline | TextColor | ToggleBullets | CycleAlign | ShapeFill
-            | ShapeOutline | ToggleFormatDrawer | LayoutGallery | ThemeGallery | ShapeGallery
-            | ArrangeMenu | InsertArrow | InsertPicture | InsertChart | InsertConnector
-            | InsertHyperlink => {}
+            OpenHelp => {
+                self.ui.help_scroll = 0;
+                self.ui.edit_mode = EditMode::Help;
+            }
+            FontFamily => self.toggle_menu(RibbonPopover::FontPicker),
+            ShapeFill => self.toggle_menu(RibbonPopover::ColorPicker(ColorTarget::Fill)),
+            ShapeOutline => self.toggle_menu(RibbonPopover::ColorPicker(ColorTarget::Outline)),
+            TextColor => self.toggle_menu(RibbonPopover::ColorPicker(ColorTarget::Text)),
+            LayoutGallery => self.toggle_menu(RibbonPopover::LayoutGallery),
+            ThemeGallery => self.toggle_menu(RibbonPopover::ThemeGallery),
+            ShapeGallery => self.toggle_menu(RibbonPopover::ShapeGallery),
+            ArrangeMenu => self.toggle_menu(RibbonPopover::ArrangeMenu),
+            FontSize | FontSizeUp | FontSizeDown | ToggleBold | ToggleItalic | ToggleUnderline
+            | ToggleBullets | CycleAlign => {
+                use format_drawer::TextFormatPatch::*;
+                let style = chrome::selected_style(&self.frame_view()).unwrap_or_default();
+                let size = style.size_100pt.unwrap_or(1800);
+                let patch = match action {
+                    ToggleBold => Bold(!style.bold.unwrap_or(false)),
+                    ToggleItalic => Italic(!style.italic.unwrap_or(false)),
+                    ToggleUnderline => {
+                        Underline(style.underline.as_deref().is_none_or(|u| u == "none"))
+                    }
+                    ToggleBullets => Bullets(!matches!(
+                        style.bullet,
+                        Some(BulletSpec::Char(_) | BulletSpec::AutoNum { .. })
+                    )),
+                    CycleAlign => Align(match style.align.unwrap_or(TextAlign::Left) {
+                        TextAlign::Left => TextAlign::Center,
+                        TextAlign::Center => TextAlign::Right,
+                        _ => TextAlign::Left,
+                    }),
+                    FontSizeDown => Size(size.saturating_sub(100).max(100)),
+                    _ => Size(size.saturating_add(100)),
+                };
+                format_drawer::apply_text_format(self, patch)?;
+            }
+            ToggleFormatDrawer => self.toggle_drawer(DrawerKind::Format),
             ToggleFilesDrawer => self.toggle_drawer(DrawerKind::Files),
             ToggleReviewDrawer => self.toggle_drawer(DrawerKind::Review),
             ToggleAuditDrawer => self.toggle_drawer(DrawerKind::Audit),
@@ -627,14 +731,134 @@ impl StudioApp {
         Ok(())
     }
 
+    fn active_layout(&self) -> Option<&LayoutInfo> {
+        let deck = self.session.deck();
+        let path = deck
+            .slides()
+            .get(self.current_slide_index())?
+            .layout_part
+            .as_ref()?;
+        deck.layouts().iter().find(|l| &l.part_path == path)
+    }
+
+    fn layout_for(&self, title: bool) -> Result<String> {
+        let active = self.active_layout();
+        let layouts = self.session.deck().layouts();
+        layouts
+            .iter()
+            .filter(|l| active.is_none_or(|a| a.master_part == l.master_part))
+            .min_by_key(|layout| {
+                let has = |kinds: &[&str]| {
+                    layout
+                        .placeholders
+                        .iter()
+                        .any(|p| kinds.contains(&p.placeholder.kind.as_str()))
+                };
+                let kind = layout.kind.as_deref().unwrap_or_default();
+                let named = layout.name.as_deref().unwrap_or_default();
+                if title {
+                    return if kind == "title" || named == "Title" {
+                        0
+                    } else if has(&["ctrTitle", "subTitle"]) {
+                        1
+                    } else {
+                        2
+                    };
+                }
+                if named == "TitleAndContent" || matches!(kind, "obj" | "objTx") {
+                    0
+                } else if has(&["title", "ctrTitle"])
+                    && has(&["obj", "objTx", "body"])
+                    && kind != "secHead"
+                {
+                    1
+                } else if has(&["obj", "objTx"]) {
+                    2
+                } else {
+                    3
+                }
+            })
+            .context("Deck has no layout")
+            .map(|l| l.part_path.clone())
+    }
+
+    fn toggle_menu(&mut self, menu: RibbonPopover) {
+        self.ui.active_popover = (self.ui.active_popover != Some(menu)).then_some(menu);
+    }
+
+    fn choose(&mut self, index: usize) -> Result<()> {
+        use chrome::Choice;
+        use format_drawer::{
+            apply_shape_format, apply_text_format, ShapeFormatPatch as Shape,
+            TextFormatPatch as Text,
+        };
+        let choice = chrome::popover_items(
+            &self.frame_view(),
+            &self.hits,
+            (!self.text_ui).then_some(&self.fonts.fonts),
+        )
+        .into_iter()
+        .nth(index);
+        let menu = self.ui.active_popover.take();
+        let slide_id = self.ui.selected_slide_id;
+        match choice.context("Missing menu item")? {
+            Choice::Action(a) => self.execute(a, false)?,
+            Choice::Layout(i) => {
+                let layout_part = self.session.deck().layouts()[i].part_path.clone();
+                self.apply_deck_edits(
+                    &[PptxEdit::SetSlideLayout {
+                        slide_id,
+                        layout_part,
+                    }],
+                    None,
+                )?;
+            }
+            Choice::Theme(i) => {
+                let master_part = self
+                    .active_layout()
+                    .context("Missing slide master")?
+                    .master_part
+                    .clone();
+                self.apply_deck_edits(
+                    &[PptxEdit::ApplyTheme {
+                        master_part,
+                        theme_xml: builtin_themes()[i].1.into(),
+                    }],
+                    None,
+                )?;
+            }
+            Choice::Font(font) => apply_text_format(self, Text::Font(font))?,
+            Choice::Color(rgb) => {
+                let fill = rgb.map_or(FillSpec::None, solid);
+                match menu {
+                    Some(RibbonPopover::ColorPicker(ColorTarget::Fill)) => {
+                        apply_shape_format(self, Shape::Fill(fill))?
+                    }
+                    Some(RibbonPopover::ColorPicker(ColorTarget::Outline)) => {
+                        apply_shape_format(self, Shape::Outline(fill))?
+                    }
+                    _ => apply_text_format(self, Text::Color(rgb))?,
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn toggle_drawer(&mut self, kind: DrawerKind) {
         let previous = self.right_drawer.take();
+        self.drawer_focus = true;
+        if matches!(self.ui.edit_mode, EditMode::Normal) {
+            self.editor = Editor::new(self.ui.ko);
+        }
         if previous.as_ref().is_none_or(|d| d.kind != kind) {
             self.right_drawer = Some(RightDrawerState {
                 kind,
                 width: previous.and_then(|d| d.width),
                 ..Default::default()
             });
+            if kind == DrawerKind::Files {
+                review_drawer::populate_files(self);
+            }
         }
     }
 
@@ -649,6 +873,7 @@ impl StudioApp {
     }
 
     fn begin_input(&mut self, mode: EditMode, draft: String) {
+        self.drawer_focus = false;
         self.editor = Editor::new(self.ui.ko);
         self.editor.caret = draft.len();
         self.draft = draft;
@@ -662,6 +887,7 @@ impl StudioApp {
         let (shape_id, original) = if is_notes {
             let notes = deck.notes(slide_id)?.map(|n| n.body).unwrap_or_default();
             self.ui.notes_open = true;
+            self.ui.notes_scroll = 0;
             (None, notes)
         } else {
             let shapes = deck.shapes(slide_id)?;
@@ -675,7 +901,7 @@ impl StudioApp {
                     matches!(s.kind, ShapeKind::Shape { .. })
                         && s.placeholder.as_ref().is_some_and(|p| match action {
                             EditTitle => matches!(p.kind.as_str(), "title" | "ctrTitle"),
-                            _ => matches!(p.kind.as_str(), "body" | "obj" | "subTitle"),
+                            _ => matches!(p.kind.as_str(), "body" | "obj" | "objTx" | "subTitle"),
                         })
                 })
             };
@@ -689,7 +915,7 @@ impl StudioApp {
                 _ => (None, TextBody::default()),
             }
         };
-        self.ui.selected_shape_id = shape_id;
+        canvas_edit::select(self, shape_id);
         let draft = plain(&original);
         self.inline_target = Some(InlineTarget {
             slide_id,
@@ -728,6 +954,51 @@ impl StudioApp {
 
     fn submit_input(&mut self) -> Result<()> {
         match self.ui.edit_mode {
+            EditMode::InsertPicturePath => self.insert(ActionId::InsertPicture)?,
+            EditMode::InsertLinkUrl => {
+                let value = self.draft.trim();
+                let slides = self.session.deck().slides();
+                let action = if let Some(raw) = value.strip_prefix("#slide:") {
+                    let id: u32 = raw.parse().context("Expected #slide:<id>")?;
+                    anyhow::ensure!(slides.iter().any(|s| s.slide_id == id), "Slide not found");
+                    HyperlinkAction::SlideJump {
+                        rel_id: String::new(),
+                        target_slide_id: id,
+                    }
+                } else if let Ok(number) = value.parse::<usize>() {
+                    let slide = slides
+                        .iter()
+                        .find(|s| s.index + 1 == number)
+                        .context("Slide not found")?;
+                    HyperlinkAction::SlideJump {
+                        rel_id: String::new(),
+                        target_slide_id: slide.slide_id,
+                    }
+                } else {
+                    anyhow::ensure!(
+                        ["https://", "http://", "mailto:"].iter().any(|prefix| value
+                            .strip_prefix(prefix)
+                            .is_some_and(|s| !s.is_empty()))
+                            && !value.contains(char::is_whitespace),
+                        "Enter a URL, slide number or #slide:<id>"
+                    );
+                    HyperlinkAction::External(value.into())
+                };
+                canvas_edit::apply(
+                    self,
+                    &[PptxEdit::SetHyperlink {
+                        slide_id: self.ui.selected_slide_id,
+                        shape_id: self
+                            .ui
+                            .selected_shape_id
+                            .context("Select a shape with text")?,
+                        paragraph: 0,
+                        run: 0,
+                        action: Some(action),
+                    }],
+                    canvas_edit::selection(self),
+                )?;
+            }
             EditMode::OpenPath | EditMode::SaveAs => {
                 let path = self.scope.resolve(&self.draft)?;
                 if matches!(self.ui.edit_mode, EditMode::OpenPath) {
@@ -781,8 +1052,27 @@ impl StudioApp {
                         text,
                     }
                 } else {
-                    let size = &self.session.deck().summary().slide_size;
-                    add_shape(slide_id, size, action, Some(text))
+                    let title = action == ActionId::EditTitle;
+                    let guide = self
+                        .ensure_scene(slide_id)?
+                        .placeholder_guides
+                        .iter()
+                        .find(|g| {
+                            if title {
+                                matches!(g.kind.as_str(), "title" | "ctrTitle")
+                            } else {
+                                matches!(g.kind.as_str(), "body" | "subTitle" | "obj" | "objTx")
+                            }
+                        });
+                    if let Some(g) = guide {
+                        PptxEdit::AddShape {
+                            slide_id,
+                            shape: Box::new(canvas_edit::placeholder(g, text)),
+                        }
+                    } else {
+                        let xfrm = placement(&self.session.deck().summary().slide_size, action);
+                        add_shape(slide_id, xfrm, action, text)
+                    }
                 };
                 self.apply_deck_edits(&[edit], None)?;
             }
@@ -792,6 +1082,7 @@ impl StudioApp {
     }
 
     pub fn cancel_inline_edit(&mut self) {
+        self.ui.active_popover = None;
         self.clear_inline_state();
         self.editor = Editor::new(self.ui.ko);
         self.draft.clear();
@@ -808,8 +1099,13 @@ impl StudioApp {
 
 impl StudioApp {
     fn prepare_layout(&mut self, area: Rect, cell: (u16, u16)) {
+        let layout = StudioLayout::with_drawer(area, &self.ui, self.right_drawer.as_ref());
+        let changed = self.layout.left != layout.left || self.ui.last_cell_px != cell;
         self.ui.last_cell_px = cell;
-        self.layout = StudioLayout::with_drawer(area, &self.ui, self.right_drawer.as_ref());
+        self.layout = layout;
+        if changed && self.current_slide_id().is_some() {
+            self.reveal_slide(self.current_slide_index());
+        }
         let size = &self.session.deck().summary().slide_size;
         let (w, h) = (size.cx_emu as f32 / 12700., size.cy_emu as f32 / 12700.);
         self.viewport = if self.ui.slideshow.is_some() {
@@ -824,6 +1120,9 @@ impl StudioApp {
                 self.ui.zoom_fit,
             )
         };
+        if !self.ui.zoom_fit && self.ui.slideshow.is_none() {
+            self.viewport.slide_rect_px[1] -= self.ui.pan_pt[1] * self.viewport.scale_px_per_pt;
+        }
         self.editor
             .set_width(self.layout.notes.width.saturating_sub(2));
     }
@@ -1002,10 +1301,12 @@ impl StudioApp {
                 })
                 .then_some(())?;
         }
-        if !matches!(
-            self.ui.edit_mode,
-            EditMode::Normal | EditMode::InlineText { .. }
-        ) {
+        if self.ui.active_popover.is_some()
+            || !matches!(
+                self.ui.edit_mode,
+                EditMode::Normal | EditMode::InlineText { .. }
+            )
+        {
             compositor
                 .composite_overlay(area, |mut surf| {
                     let mut slot = chrome::Slot {
@@ -1057,7 +1358,7 @@ impl StudioApp {
         Some((width, height, out))
     }
 
-    fn draw_text(&mut self, frame: &mut ratatui::Frame<'_>) -> Result<()> {
+    pub fn draw_text(&mut self, frame: &mut ratatui::Frame<'_>) -> Result<()> {
         self.hits.clear();
         let show = self.ui.slideshow.is_some();
         self.prepare_layout(frame.area(), (1, 2));
@@ -1065,7 +1366,13 @@ impl StudioApp {
             self.ensure_scene(id)?;
         }
         let view = frame_view!(self);
-        if show {
+        if show && self.text_ui {
+            slideshow::render_slideshow_text(
+                frame,
+                &view,
+                view.scene.context("No slide selected")?,
+            );
+        } else if show {
             slideshow::render_slideshow_halfblock(
                 frame,
                 &view,
@@ -1075,7 +1382,7 @@ impl StudioApp {
                 &mut self.fonts.swash,
             );
         } else {
-            text_ui::draw_text_ui(frame, &view, &mut self.hits);
+            text_ui::draw_text_ui_scrolled(frame, &view, &mut self.hits, self.ui.help_scroll);
         }
         Ok(())
     }
@@ -1217,6 +1524,18 @@ pub(crate) fn run_scoped(
     if !app.text_ui {
         display.probe(&mut app, flags.protocol);
     }
+    if app.ui.ko && !app.text_ui {
+        let fonts = &mut app.fonts.fonts;
+        let faces: Vec<_> = fonts.db().faces().map(|f| (f.id, f.weight)).collect();
+        if !faces.into_iter().any(|(id, w)| {
+            fonts
+                .get_font(id, w)
+                .is_some_and(|f| f.as_swash().charmap().map('가') != 0)
+        }) {
+            app.toasts
+                .warn("No Korean font found — install fonts-noto-cjk or press F6 for Text View");
+        }
+    }
     guard.set_mouse_capture(true)?;
     let (events, reader) = EventReader::spawn_channel()?;
     let mut out = io::BufWriter::new(io::stdout());
@@ -1349,6 +1668,8 @@ fn placement(size: &SlideSize, action: ActionId) -> Transform2D {
         EditTitle => (5, 5, 90, 18),
         EditBody => (5, 25, 90, 65),
         InsertTable => (15, 30, 70, 40),
+        InsertChart | InsertPicture => (20, 20, 60, 60),
+        InsertConnector => (35, 45, 30, 10),
         InsertTextBox => (25, 40, 50, 20),
         _ => (35, 35, 30, 30),
     };
@@ -1361,15 +1682,11 @@ fn placement(size: &SlideSize, action: ActionId) -> Transform2D {
     }
 }
 
-fn add_shape(
-    slide_id: u32,
-    size: &SlideSize,
-    action: ActionId,
-    text: Option<TextBody>,
-) -> PptxEdit {
+fn add_shape(slide_id: u32, xfrm: Transform2D, action: ActionId, text: TextBody) -> PptxEdit {
     use ActionId::*;
     let preset = match action {
         InsertEllipse => "ellipse",
+        InsertArrow => "rightArrow",
         InsertRoundRect => "roundRect",
         _ => "rect",
     };
@@ -1390,7 +1707,7 @@ fn add_shape(
         alt_title: None,
         alt_desc: None,
         placeholder,
-        raw_xfrm: Some(placement(size, action)),
+        raw_xfrm: Some(xfrm),
         effective_xfrm: None,
         xml_span: Default::default(),
         kind: ShapeKind::Shape {
@@ -1398,14 +1715,14 @@ fn add_shape(
                 name: preset.into(),
                 av_lst: vec![],
             }),
-            fill: if text.is_some() {
+            fill: if matches!(action, EditTitle | EditBody | InsertTextBox) {
                 FillSpec::None
             } else {
                 accent()
             },
             line: None,
             shadow: None,
-            text: text.map(Box::new),
+            text: Some(Box::new(text)),
         },
     };
     PptxEdit::AddShape {
@@ -1414,12 +1731,146 @@ fn add_shape(
     }
 }
 
-fn insert(slide_id: u32, size: &SlideSize, action: ActionId, ko: bool) -> PptxEdit {
-    if action != ActionId::InsertTable {
-        let text = (action == ActionId::InsertTextBox).then(|| text_body(action.label(ko), false));
-        return add_shape(slide_id, size, action, text);
+impl StudioApp {
+    fn insert(&mut self, action: ActionId) -> Result<()> {
+        use ActionId::*;
+        let deck = self.session.deck();
+        let slide_id = self.current_slide_id().context("No slide selected")?;
+        let size = &deck.summary().slide_size;
+        let shapes = deck.shapes(slide_id)?;
+        let bounds = placement(size, action);
+        let xfrm = canvas_edit::free_placement(&shapes, size, bounds.ext_cx, bounds.ext_cy);
+        let edit = match action {
+            InsertPicture => {
+                let path = self.scope.resolve(&self.draft)?;
+                const LIMIT: u64 = 64 * 1024 * 1024;
+                let mut bytes = Vec::new();
+                std::fs::File::open(path)?
+                    .take(LIMIT + 1)
+                    .read_to_end(&mut bytes)?;
+                anyhow::ensure!(bytes.len() as u64 <= LIMIT, "Image exceeds 64 MiB");
+                PptxEdit::AddPicture {
+                    slide_id,
+                    bytes,
+                    xfrm,
+                    alt_desc: None,
+                }
+            }
+            InsertChart => {
+                let series = vec![ChartSeriesData {
+                    name: if self.ui.ko { "매출" } else { "Sales" }.into(),
+                    categories: ["Q1", "Q2", "Q3", "Q4"].map(String::from).into(),
+                    values: [3., 5., 4., 7.].map(Some).into(),
+                    x_values: vec![],
+                    color: None,
+                }];
+                let workbook_bytes = Some(crate::ops::chart_workbook(
+                    deck,
+                    None,
+                    ChartKind::Col,
+                    &series,
+                )?);
+                PptxEdit::UpsertChart {
+                    slide_id,
+                    shape_id: None,
+                    xfrm: Some(xfrm),
+                    payload: ChartEditPayload {
+                        kind: Some(ChartKind::Col),
+                        grouping: Some(ChartGrouping::Clustered),
+                        series: Some(series),
+                        workbook_bytes,
+                        ..Default::default()
+                    },
+                }
+            }
+            InsertConnector => {
+                let mut ends = shapes
+                    .iter()
+                    .filter(|s| self.manip.selected_ids.contains(&s.id))
+                    .filter_map(|s| Some((s.id, canvas_edit::transform(s)?)));
+                let (mut start_cxn, mut end_cxn) = (None, None);
+                let mut line = xfrm;
+                if let (Some((a, from)), Some((b, to))) = (ends.next(), ends.next()) {
+                    let center = |t: Transform2D| (t.off_x + t.ext_cx / 2, t.off_y + t.ext_cy / 2);
+                    let ((x, y), (u, v)) = (center(from), center(to));
+                    let (sx, sy, ex, ey, i, j) = if (u - x).abs() >= (v - y).abs() {
+                        let d = if u >= x { 1 } else { -1 };
+                        (
+                            x + d * from.ext_cx / 2,
+                            y,
+                            u - d * to.ext_cx / 2,
+                            v,
+                            2 + d,
+                            2 - d,
+                        )
+                    } else {
+                        let d = if v >= y { 1 } else { -1 };
+                        (
+                            x,
+                            y + d * from.ext_cy / 2,
+                            u,
+                            v - d * to.ext_cy / 2,
+                            1 + d,
+                            1 - d,
+                        )
+                    };
+                    start_cxn = Some((a, i as u32));
+                    end_cxn = Some((b, j as u32));
+                    line = Transform2D {
+                        off_x: sx.min(ex),
+                        off_y: sy.min(ey),
+                        ext_cx: (ex - sx).abs().max(1),
+                        ext_cy: (ey - sy).abs().max(1),
+                        flip_h: ex < sx,
+                        flip_v: ey < sy,
+                        ..Default::default()
+                    };
+                }
+                PptxEdit::AddConnector {
+                    slide_id,
+                    shape: Box::new(ShapeNode {
+                        id: 0,
+                        name: action.label(self.ui.ko).into(),
+                        alt_title: None,
+                        alt_desc: None,
+                        placeholder: None,
+                        raw_xfrm: Some(line),
+                        effective_xfrm: None,
+                        xml_span: Default::default(),
+                        kind: ShapeKind::Connector {
+                            geom: None,
+                            line: Some(Box::new(LineSpec {
+                                fill: accent(),
+                                width_emu: Some(25400),
+                                ..Default::default()
+                            })),
+                            start_cxn,
+                            end_cxn,
+                        },
+                    }),
+                }
+            }
+            InsertTable => insert_table(slide_id, xfrm),
+            InsertTextBox => add_shape(slide_id, xfrm, action, text_body("", false)),
+            _ => add_shape(slide_id, xfrm, action, canvas_edit::rounded_text()),
+        };
+        self.apply_deck_edits(&[edit], None)?;
+        let id = self
+            .session
+            .deck()
+            .shapes(slide_id)?
+            .last()
+            .context("Missing inserted shape")?
+            .id;
+        canvas_edit::select(self, [id]);
+        if action == InsertTextBox {
+            canvas_edit::begin_new_textbox(self, slide_id, id)?;
+        }
+        Ok(())
     }
-    let xfrm = placement(size, action);
+}
+
+fn insert_table(slide_id: u32, xfrm: Transform2D) -> PptxEdit {
     let rows = (0..3)
         .map(|row| {
             let fill = solid(match row {
