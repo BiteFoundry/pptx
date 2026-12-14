@@ -234,7 +234,7 @@ impl<'b> Builder<'b> {
                 } else {
                     1.
                 },
-                1. - ln_spc_reduction_pct as f32 / 100000.,
+                (1. - ln_spc_reduction_pct as f32 / 100000.).clamp(0.1, 1.),
             ),
             _ => (1., 1.),
         };
@@ -333,7 +333,9 @@ impl<'b> Builder<'b> {
             buffer.shape_until_scroll(self.fonts, false);
             let mut line_offsets = vec![0];
             for line in &buffer.lines {
-                line_offsets.push(line_offsets.last().unwrap() + line.text().len() + 1);
+                line_offsets.push(
+                    line_offsets.last().unwrap() + line.text().len() + line.ending().as_str().len(),
+                );
             }
             let mut last_height = 0.;
             for (index, line) in buffer.layout_runs().enumerate() {

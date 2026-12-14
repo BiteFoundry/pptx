@@ -59,6 +59,7 @@ pub enum SceneOp {
     PushTransform(SceneAffine),
     PopTransform,
     PushClip([f32; 4]),
+    PushClipPath(Vec<PathCmd>),
     PopClip,
     FillPath {
         path: Vec<PathCmd>,
@@ -107,12 +108,30 @@ pub struct TextOverflowInfo {
     pub content_height_pt: f32,
     pub overflow_pt: f32,
 }
+#[derive(Clone, Debug)]
+pub struct PlaceholderGuide {
+    pub kind: String,
+    pub idx: Option<u32>,
+    pub rect_pt: [f32; 4],
+}
+
+#[derive(Clone, Debug)]
+pub struct TableCellHit {
+    pub shape_id: u32,
+    pub row: usize,
+    pub col: usize,
+    pub rect_pt: [f32; 4],
+    pub transform: SceneAffine,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SlideScene {
     pub slide_id: u32,
     pub width_pt: f32,
     pub height_pt: f32,
     pub ops: Vec<SceneOp>,
+    pub placeholder_guides: Vec<PlaceholderGuide>,
+    pub table_cells: Vec<TableCellHit>,
     pub links: Vec<LinkRegion>,
     pub hit_bounds: Vec<ShapeHitBounds>,
     pub overflows: Vec<TextOverflowInfo>,
@@ -178,6 +197,41 @@ impl SlideScene {
             lists: HashMap::new(),
             clicks: HashMap::new(),
         };
+        b.background();
+        for decoration in deck.master_layout_shapes(slide_id)? {
+            b.shape(
+                &decoration.shape,
+                Affine2D::identity(),
+                &decoration.owner_part,
+            );
+        }
+        // Shape IDs are local to a part. Keep only drawing ops from decorations.
+        b.scene.hit_bounds.clear();
+        b.scene.links.clear();
+        b.scene.table_cells.clear();
+        b.scene.overflows.clear();
+        if let Some(layout) = deck
+            .layouts()
+            .iter()
+            .find(|l| Some(&l.part_path) == inherit.layout_part.as_ref())
+        {
+            for slot in &layout.placeholders {
+                if inherit
+                    .placeholders
+                    .iter()
+                    .any(|p| p.layout.as_ref() == Some(&slot.placeholder))
+                {
+                    continue;
+                }
+                if let Some(t) = slot.effective_xfrm.or(slot.raw_xfrm) {
+                    b.scene.placeholder_guides.push(PlaceholderGuide {
+                        kind: slot.placeholder.kind.clone(),
+                        idx: slot.placeholder.idx,
+                        rect_pt: [t.off_x, t.off_y, t.ext_cx, t.ext_cy].map(pt),
+                    });
+                }
+            }
+        }
         // The engine exposes run links and placeholder styles, but leaves
         // shape actions and ordinary text-box list overrides in the slide XML.
         if xml.contains("hlinkClick") || xml.contains("lstStyle") {
@@ -228,9 +282,8 @@ impl SlideScene {
                 }
             }
         }
-        b.background();
         for shape in shapes {
-            b.shape(shape, Affine2D::identity());
+            b.shape(shape, Affine2D::identity(), &inherit.part_path);
         }
         Ok(b.scene)
     }
@@ -355,12 +408,7 @@ impl Builder<'_> {
                     })
                     .map(|r| resolve_part(source, &r.target))
                     .unwrap_or_default();
-                self.scene.ops.push(SceneOp::DrawImage {
-                    media_part,
-                    rect_pt,
-                    src_crop: *crop,
-                    opacity: 1.,
-                });
+                self.image(path, media_part, rect_pt, *crop);
                 return;
             }
             _ => {
@@ -376,6 +424,28 @@ impl Builder<'_> {
             fill,
             even_odd: false,
         });
+    }
+
+    fn image(
+        &mut self,
+        path: Vec<PathCmd>,
+        media_part: String,
+        rect_pt: [f32; 4],
+        src_crop: Option<CropRect>,
+    ) {
+        let clip = !path.is_empty() && path != geom::rect(rect_pt);
+        if clip {
+            self.scene.ops.push(SceneOp::PushClipPath(path));
+        }
+        self.scene.ops.push(SceneOp::DrawImage {
+            media_part,
+            rect_pt,
+            src_crop,
+            opacity: 1.,
+        });
+        if clip {
+            self.scene.ops.push(SceneOp::PopClip);
+        }
     }
 
     pub(super) fn stroke(&mut self, path: Vec<PathCmd>, color: Color, width_pt: f32) {
@@ -453,10 +523,14 @@ impl Builder<'_> {
         }
     }
 
-    fn shape(&mut self, node: &ShapeNode, parent: Affine2D) {
+    fn shape(&mut self, node: &ShapeNode, parent: Affine2D, owner: &str) {
         let x = node
             .raw_xfrm
+            .or(node.effective_xfrm)
             .or_else(|| {
+                if owner != self.inherit.part_path {
+                    return None;
+                }
                 self.inherit
                     .placeholders
                     .iter()
@@ -496,7 +570,7 @@ impl Builder<'_> {
             };
             self.scene.ops.push(SceneOp::PushTransform(matrix(group)));
             for child in children {
-                self.shape(child, group.then(&parent));
+                self.shape(child, group.then(&parent), owner);
             }
             self.scene.ops.push(SceneOp::PopTransform);
             return;
@@ -516,7 +590,7 @@ impl Builder<'_> {
                 ..
             } => {
                 let p = path(geom, "rect");
-                self.fill(p.clone(), r, fill, &self.inherit.part_path, None);
+                self.fill(p.clone(), r, fill, owner, None);
                 if let Some(l) = line {
                     self.line(p, l);
                 }
@@ -537,12 +611,7 @@ impl Builder<'_> {
                 } else {
                     part_path.clone()
                 };
-                self.scene.ops.push(SceneOp::DrawImage {
-                    media_part,
-                    rect_pt: r,
-                    src_crop: *crop,
-                    opacity: 1.,
-                });
+                self.image(path(geom, "rect"), media_part, r, *crop);
                 if let Some(l) = line {
                     self.line(path(geom, "rect"), l);
                 }
@@ -551,7 +620,9 @@ impl Builder<'_> {
                 path(geom, "line"),
                 line.as_deref().unwrap_or(&LineSpec::default()),
             ),
-            ShapeKind::GraphicFrame(GraphicFrameKind::Table(t)) => self.table(t, id, transform),
+            ShapeKind::GraphicFrame(GraphicFrameKind::Table(t)) => {
+                self.table(t, id, transform, owner)
+            }
             ShapeKind::GraphicFrame(frame) => {
                 self.scene.ops.push(SceneOp::PushClip(r));
                 if let GraphicFrameKind::Chart(c) = frame {
@@ -572,7 +643,7 @@ impl Builder<'_> {
         self.scene.ops.push(SceneOp::PopTransform);
     }
 
-    fn table(&mut self, t: &TableData, id: u32, transform: SceneAffine) {
+    fn table(&mut self, t: &TableData, id: u32, transform: SceneAffine, owner: &str) {
         let mut y = 0.;
         for (i, row) in t.rows.iter().enumerate() {
             let mut x = 0.;
@@ -589,8 +660,15 @@ impl Builder<'_> {
                         .map(|r| pt(r.height_emu))
                         .sum();
                     let r = [x, y, w, h];
+                    self.scene.table_cells.push(TableCellHit {
+                        shape_id: id,
+                        row: i,
+                        col: j,
+                        rect_pt: r,
+                        transform,
+                    });
                     let style = resolve_cell_style(&self.styles, t, i, j);
-                    self.fill(geom::rect(r), r, &style.fill, &self.inherit.part_path, None);
+                    self.fill(geom::rect(r), r, &style.fill, owner, None);
                     for (key, a, b, c, d) in [
                         ("lnL", x, y, x, y + h),
                         ("lnR", x + w, y, x + w, y + h),

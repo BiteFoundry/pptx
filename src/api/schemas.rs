@@ -35,7 +35,7 @@ const fn spec(
 
 pub const SPECS: &[Spec] = &[
     spec(Read, "info", "Inspect presentation size, layout count and protection.", "", ""),
-    spec(Read, "outline", "List slides in order with IDs, titles and layout parts.", "", ""),
+    spec(Read, "outline", "List slides in order with IDs, titles and layout parts.", "offset?", ""),
     spec(Read, "get", "Read slide content by slide_id. Resume with next_offset and next_char_offset as offset and char_offset for large slide JSON fragments.", "slide-id? offset? char-offset?", ""),
     spec(Read, "find", "Find text in this deck.", "query case-sensitive? slide-id? offset? limit?", ""),
     spec(Read, "audit", "Check accessibility, placeholders, slide bounds, notes and contrast.", "", ""),
@@ -50,11 +50,11 @@ pub const SPECS: &[Spec] = &[
     spec(Write, "new", "Create a blank presentation with slide 256.", "", ""),
     spec(Write, "edit", "Apply internal edits atomically. Non-empty slide deletion requires confirm=true. Excludes print, export, index and sanitize.", "edits confirm?", ""),
     spec(Write, "slide", "Manage slides by slide_id. Indices start at zero. Deleting content requires confirm=true.", "slide-id? index? layout-part? hidden? fill? transition? confirm?", "add duplicate delete reorder hidden background layout transition"),
-    spec(Write, "shape", "Edit shapes by ID. Transform coordinates are EMUs. Colors are hex RGB.", "slide-id shape-id? shape-ids? index? name? preset? text? fill? color? size-pt? bold? alt-desc? alt-title? xfrm? picture-path? start-id? end-id?", "add update move z-order delete group ungroup picture connector"),
+    spec(Write, "shape", "Edit shapes by ID. Transform coordinates are EMUs. Colors are hex RGB.", "slide-id shape-id? shape-ids? index? name? preset? text? fill? color? size-pt? bold? alt-desc? alt-title? xfrm? picture-path? start-id? end-id? start-site? end-site?", "add update move z-order delete group ungroup picture connector"),
     spec(Write, "text", "Set shape text, replace deck-wide, or link a run by zero-based paragraph and run.", "slide-id? shape-id? text? color? size-pt? bold? find? replace? url? target-slide-id? paragraph? run?", "set replace hyperlink"),
     spec(Write, "group", "Group shapes or ungroup one.", "slide-id shape-ids? shape-id?", "group ungroup"),
     spec(Write, "align", "Align or distribute selected shapes.", "slide-id shape-ids", "left center right top middle bottom distribute-h distribute-v h v"),
-    spec(Write, "connector", "Connect shapes by ID.", "slide-id start-id end-id start-site? end-site? shape-id? xfrm?", ""),
+    spec(Write, "connector", "Connect shapes by ID.", "slide-id start-id end-id start-site? end-site? shape-id? xfrm? color?", ""),
     spec(Write, "picture", "Insert or replace a picture.", "slide-id picture-path shape-id? xfrm? alt-desc?", ""),
     spec(Write, "table", "Set string rows or edit a grid by zero-based index or row/col. Merge uses row_span and col_span.", "slide-id rows? shape-id? xfrm? index? row? col? row-span? col-span? text?", "set insert-row delete-row insert-col delete-col merge unmerge set-cell"),
     spec(Write, "chart", "Omit shape_id to create. Series update the embedded workbook. Scatter uses x_values.", "slide-id shape-id? xfrm? title? style? kind? grouping? series?", "upsert delete"),
@@ -118,14 +118,15 @@ fn object(fields: impl Iterator<Item = &'static str>, actions: &str) -> Value {
             | "flip_h" | "flip_v" | "advance_on_click" => {
                 json!({"type":"boolean"})
             }
-            "row" | "col" | "row_span" | "col_span" | "start_site" | "end_site" | "dpi"
-            | "limit" | "slide_id" | "shape_id" | "start_id" | "end_id" | "target_slide_id"
-            | "index" | "paragraph" | "run" | "offset" | "char_offset" | "style"
-            | "duration_ms" | "advance_ms" => {
+            "row" | "col" | "row_span" | "col_span" | "start_site" | "end_site" | "limit"
+            | "slide_id" | "shape_id" | "start_id" | "end_id" | "target_slide_id" | "index"
+            | "paragraph" | "run" | "offset" | "char_offset" | "style" | "duration_ms"
+            | "advance_ms" => {
                 json!({"type":"integer","minimum":0,"maximum":u32::MAX})
             }
             "off_x" | "off_y" | "rot_60k" => json!({"type":"integer"}),
             "ext_cx" | "ext_cy" => json!({"type":"integer","minimum":0}),
+            "dpi" => json!({"type":"integer","minimum":1,"maximum":600}),
             "size_pt" => json!({"type":"number","minimum":1,"maximum":4000}),
             "xfrm" => object(
                 "off-x? off-y? ext-cx? ext-cy? rot-60k? flip-h? flip-v?".split_whitespace(),
@@ -192,6 +193,10 @@ pub fn tools() -> Vec<McpToolDef> {
             let name = format!("pptx_{}", s.name);
             match s.method {
                 Read => McpToolDef::read_only(name, s.description, schema),
+                Write if matches!(s.name, "sanitize" | "print" | "slide" | "edit") => {
+                    McpToolDef::destructive(name, s.description, schema)
+                        .with_requires_confirm(matches!(s.name, "sanitize" | "print"))
+                }
                 Write => McpToolDef::write(name, s.description, schema),
             }
         })

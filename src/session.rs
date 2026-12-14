@@ -222,7 +222,7 @@ impl DeckSession {
         };
         // Serialize the compare-and-replace step across concurrent HTTP and MCP requests.
         static COMMIT: Mutex<()> = Mutex::new(());
-        let _guard = COMMIT.lock().unwrap();
+        let _guard = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
         if in_place {
             if self.has_external_change()? {
                 return Err(OpsError::Conflict(

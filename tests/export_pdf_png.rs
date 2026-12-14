@@ -40,6 +40,66 @@ const SCRIPT: &str = r"# Quarterly report
 ";
 
 #[test]
+fn markdown_inline_styles_and_comments() -> Result<()> {
+    let base = PptxDeck::blank()?;
+    let markdown="# **한글**(괄호)\n<!-- an\nignored heading -->\n<div>**굵게**, *기울임* `code` [링크](https://example.org/) <b>진하게</b> <i>이탤릭</i><span>끝</span></div><!-- hidden -->\n- [x] 완료 <!-- unclosed\n- [ ] 다음";
+    let deck = apply(&base, &import_markdown_edits(&base, markdown)?)?;
+    let nodes = deck.shapes(deck.slides()[1].slide_id)?;
+    let bodies: Vec<_> = nodes
+        .iter()
+        .filter_map(|s| match &s.kind {
+            ShapeKind::Shape { text: Some(t), .. } => Some(t),
+            _ => None,
+        })
+        .collect();
+    let title = &bodies[0].paragraphs[0].runs;
+    assert_eq!(title[0].text, "한글");
+    assert_eq!(title[0].style.bold, Some(true));
+    assert_eq!(title[1].text, "(괄호)");
+    let paragraphs = &bodies[1].paragraphs;
+    let runs = &paragraphs[0].runs;
+    let run = |s: &str| runs.iter().find(|r| r.text == s).unwrap();
+    assert_eq!(run("굵게").style.bold, Some(true));
+    assert_eq!(run("진하게").style.bold, Some(true));
+    assert_eq!(run("기울임").style.italic, Some(true));
+    assert_eq!(run("이탤릭").style.italic, Some(true));
+    assert_eq!(run("code").style.latin.as_deref(), Some("Consolas"));
+    assert_eq!(
+        run("링크").hyperlink,
+        Some(HyperlinkAction::External("https://example.org/".into()))
+    );
+    let text: Vec<String> = paragraphs
+        .iter()
+        .map(|p| p.runs.iter().map(|r| r.text.as_str()).collect())
+        .collect();
+    assert_eq!(
+        text,
+        ["굵게, 기울임 code 링크 진하게 이탤릭끝", "☑ 완료", "☐ 다음"]
+    );
+    Ok(())
+}
+
+#[test]
+fn png_rejects_unsafe_dpi_before_output() -> Result<()> {
+    let base = PptxDeck::blank()?;
+    let dir = tempfile::tempdir()?;
+    let dst = dir.path().join("out.png");
+    for dpi in [0, 601, u32::MAX] {
+        assert!(export_pngs(
+            &base,
+            &dst,
+            &ExportOptions {
+                dpi,
+                ..Default::default()
+            }
+        )
+        .is_err());
+        assert!(!dst.exists());
+    }
+    Ok(())
+}
+
+#[test]
 fn markdown_script_round_trip() -> Result<()> {
     let base = PptxDeck::blank()?;
     let deck = apply(&base, &import_markdown_edits(&base, SCRIPT)?)?;
@@ -405,7 +465,7 @@ fn studio_export_keyboard_and_paint() -> Result<()> {
         key(&mut app, Char(ch), KeyModifiers::NONE);
     }
     key(&mut app, Char('s'), KeyModifiers::CONTROL);
-    assert!(app.print_temps.is_empty());
+    assert!(matches!(app.ui.edit_mode, EditMode::Normal));
     assert!(fs::read(&path)?.starts_with(b"%PDF-"));
     app.perform_action(ActionId::ExportMarkdown);
     let md = dir.path().join("deck.md");

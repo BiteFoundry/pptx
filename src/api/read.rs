@@ -256,9 +256,37 @@ pub fn run(path: &Path, name: &str, a: &Value, max: usize) -> Result<Value> {
     match name {
         "info" => return Ok(json!(deck.summary())),
         "outline" => {
-            return Ok(
-                json!({"slides":deck.slides(),"layouts":deck.layouts().iter().map(|l|json!({"name":l.name,"part":l.part_path})).collect::<Vec<_>>()}),
-            )
+            let slides = deck.slides().get(offset..).unwrap_or_default();
+            let full = json!({"slides":slides,"layouts":deck.layouts().iter().map(|l|json!({"name":l.name,"part":l.part_path})).collect::<Vec<_>>()});
+            if full.to_string().chars().count() <= max {
+                return Ok(full);
+            }
+            let mut page = json!({"slides":[],"truncated":true});
+            let mut used = page.to_string().len();
+            for (i, slide) in slides.iter().enumerate() {
+                let item = json!(slide);
+                used += item.to_string().chars().count() + usize::from(i > 0);
+                if used > max {
+                    if i == 0 {
+                        let compact =
+                            json!({"slides":[{"slide_id":slide.slide_id}],"truncated":true});
+                        if compact.to_string().len() <= max {
+                            return Ok(compact);
+                        }
+                    }
+                    break;
+                }
+                page["slides"].as_array_mut().unwrap().push(item);
+            }
+            let count = page["slides"].as_array().unwrap().len();
+            if count > 0 && count < slides.len() {
+                let next = offset + count;
+                page["next_offset"] = json!(next);
+                if page.to_string().chars().count() > max {
+                    page.as_object_mut().unwrap().remove("next_offset");
+                }
+            }
+            return Ok(page);
         }
         "list-layouts" => return Ok(json!({"masters":deck.masters(),"layouts":deck.layouts()})),
         "list-themes" => return themes(deck),
