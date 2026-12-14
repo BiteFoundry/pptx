@@ -1,0 +1,45 @@
+{
+  "name": "@bitefoundry/pptx",
+  "version": "0.1.0",
+  "mcpName": "io.github.BiteFoundry/pptx",
+  "description": "ISO/IEC 29500 (.pptx/.pptm) terminal presentation workspace with CLI, HTTP API and MCP",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BiteFoundry/pptx.git"
+  },
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "pptx": "bin/pptx.js"
+  },
+  "files": [
+    "bin/pptx.js",
+    "scripts/postinstall.mjs",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "pptx",
+    "pptm",
+    "presentation",
+    "ooxml",
+    "iso-29500",
+    "cli",
+    "mcp"
+  ],
+  "scripts": {
+    "postinstall": "node scripts/postinstall.mjs",
+    "build:npm": "node scripts/build-npm.mjs",
+    "sync-version": "node scripts/sync-version.mjs"
+  },
+  "optionalDependencies": {
+    "@bitefoundry/pptx-win32-x64": "0.1.0",
+    "@bitefoundry/pptx-win32-arm64": "0.1.0",
+    "@bitefoundry/pptx-darwin-x64": "0.1.0",
+    "@bitefoundry/pptx-darwin-arm64": "0.1.0",
+    "@bitefoundry/pptx-linux-x64": "0.1.0",
+    "@bitefoundry/pptx-linux-arm64": "0.1.0"
+  }
+}

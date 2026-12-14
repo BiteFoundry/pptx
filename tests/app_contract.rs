@@ -1,0 +1,771 @@
+use axum::{body::Body, http::Request, Router};
+use bitefoundry_mcp::{
+    tool_catalog, validate_schema_additional_properties, DEFAULT_MAX_OUTPUT_CHARS,
+};
+use bitefoundry_pptx::{
+    blank, xml_util::REL_VBA_PROJECT, EditOptions, PptxDeck, PptxEdit, WorkingParts,
+};
+use bitefoundry_xlsx::{CellCoord, CellValue, XlsxWorkbook};
+use clap::CommandFactory;
+use http_body_util::BodyExt;
+use pptx_cli::{
+    api,
+    audit::SlideAudit,
+    cli::Cli,
+    ops::{OpsError, PathScope},
+    serve,
+    session::{DeckSession, SaveOptions},
+};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::{Command, Stdio},
+};
+use tempfile::tempdir;
+use tower::ServiceExt;
+
+const BIN: &str = env!("CARGO_BIN_EXE_pptx");
+const KR: &[u8] = include_bytes!("fixtures/deck_kr.pptx");
+fn cli(root: &Path, name: &str, args: Value) -> Value {
+    let out = Command::new(BIN)
+        .arg(name)
+        .arg("--root")
+        .arg(root)
+        .args(["--json", "--args", &args.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{name}: {} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+fn call(root: &Path, name: &str, args: Value) -> Value {
+    api::execute(
+        &PathScope::new(Some(root)).unwrap(),
+        name,
+        &args,
+        DEFAULT_MAX_OUTPUT_CHARS,
+    )
+    .unwrap()
+    .structured_content
+    .unwrap()
+}
+fn blank_dir() -> tempfile::TempDir {
+    let d = tempdir().unwrap();
+    call(d.path(), "new", json!({"path":"a.pptx"}));
+    d
+}
+
+#[test]
+fn cli_commands_and_korean_fixture() {
+    Cli::command().debug_assert();
+    for args in [vec![], vec!["open", "anything.pptx"]] {
+        let o = Command::new(BIN).args(args).output().unwrap();
+        assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).contains("v0.2.0"));
+    }
+    let d = tempdir().unwrap();
+    let root = d.path();
+    fs::write(root.join("kr.pptx"), KR).unwrap();
+    let request = |name| cli(root, name, json!({"path":"kr.pptx"}));
+    assert_eq!(request("info")["slide_count"], 2);
+    assert_eq!(request("outline")["slides"][1]["slide_id"], 257);
+    assert!(request("get").to_string().contains("다음 분기 계획"));
+    assert_eq!(request("audit")["checks_run"].as_array().unwrap().len(), 6);
+    cli(
+        root,
+        "text",
+        json!({"path":"kr.pptx","action":"replace","find":"Q4","replace":"Q1","output_path":"copy.pptx"}),
+    );
+    assert!(cli(root, "get", json!({"path":"copy.pptx","slide_id":256}))
+        .to_string()
+        .contains("Q1"));
+    assert_eq!(fs::read(root.join("kr.pptx")).unwrap(), KR);
+
+    let o = Command::new(BIN)
+        .current_dir(root)
+        .args(["new", "a.pptx", "--json"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let run = |name, mut args: Value| {
+        args["path"] = json!("a.pptx");
+        cli(root, name, args)
+    };
+    run("slide", json!({"action":"add"}));
+    run(
+        "shape",
+        json!({"action":"add","slide_id":256,"text":"hello"}),
+    );
+    run(
+        "text",
+        json!({"action":"set","slide_id":256,"shape_id":2,"text":"{{who}}"}),
+    );
+    run("fill", json!({"values":[{"key":"who","value":"발표"}]}));
+    run(
+        "notes",
+        json!({"action":"set","slide_id":256,"text":"speaker"}),
+    );
+    run(
+        "chart",
+        json!({"action":"upsert","slide_id":256,"series":[{"name":"A","categories":["x"],"values":[3]}]}),
+    );
+    run(
+        "edit",
+        json!({"edits":[{"op":"slide","action":"reorder","slide_id":256,"index":1},{"op":"shape","action":"move","slide_id":256,"shape_id":2,"xfrm":{"off_x":400}}]}),
+    );
+    let page = run("get", json!({"slide_id":256}));
+    let s = &page["slides"][0];
+    assert_eq!(s["index"], 1);
+    assert_eq!(s["notes"], "speaker");
+    assert_eq!(s["shapes"][0]["text"], "발표");
+    assert_eq!(s["shapes"][0]["xfrm"]["off_x"], 400);
+    assert_eq!(s["shapes"][1]["kind"], "chart");
+}
+
+#[test]
+fn get_reassembles_multibyte_fragments() {
+    let d = blank_dir();
+    let scope = PathScope::new(Some(d.path())).unwrap();
+    fs::write(d.path().join("a.pptx"), KR).unwrap();
+    let mut a = json!({"path":"a.pptx","slide_id":256});
+    let want = call(d.path(), "get", a.clone());
+    let mut encoded = String::new();
+    loop {
+        let result = api::execute(&scope, "get", &a, 164).unwrap();
+        assert!(result.text.chars().count() <= 164);
+        let page = result.structured_content.unwrap();
+        encoded.push_str(page["fragment"].as_str().unwrap());
+        if page["next_offset"].is_null() {
+            break;
+        }
+        a["offset"] = page["next_offset"].clone();
+        assert!(page["next_char_offset"].as_u64() > a["char_offset"].as_u64());
+        a["char_offset"] = page["next_char_offset"].clone();
+    }
+    assert_eq!(
+        serde_json::from_str::<Value>(&encoded).unwrap(),
+        want["slides"][0]
+    );
+    let first = call(d.path(), "get", json!({"path":"a.pptx"}));
+    let budget = first["slides"][0].to_string().chars().count() + 40;
+    let paged = api::execute(&scope, "get", &json!({"path":"a.pptx"}), budget)
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert_eq!(paged["next_offset"], 1);
+    assert_eq!(paged["slides"], want["slides"]);
+}
+
+#[test]
+fn chart_cache_and_embedded_sheet_change_together() {
+    let d = blank_dir();
+    let root = d.path();
+    let chart = |mut a: Value| {
+        a["path"] = json!("a.pptx");
+        a["slide_id"] = json!(256);
+        a["action"] = json!("upsert");
+        call(root, "chart", a)
+    };
+    let read = || {
+        let deck = PptxDeck::open(root.join("a.pptx")).unwrap();
+        let c = deck.charts(256).unwrap().remove(0);
+        let bytes = deck
+            .package()
+            .read_part(c.workbook_part.as_ref().unwrap())
+            .unwrap();
+        let wb = XlsxWorkbook::from_bytes(bytes.clone(), Default::default()).unwrap();
+        let cell = |addr: &str| {
+            wb.get_cell("Sheet1", CellCoord::from_a1(addr).unwrap())
+                .unwrap()
+                .value
+        };
+        assert_eq!(cell("A1"), CellValue::Empty);
+        assert_eq!(cell("B1"), CellValue::Text(c.series[0].name.clone()));
+        assert_eq!(
+            cell("B2"),
+            CellValue::Number(c.series[0].values[0].unwrap())
+        );
+        if !c.series[0].categories.is_empty() {
+            assert_eq!(
+                cell("A2"),
+                CellValue::Text(c.series[0].categories[0].clone())
+            )
+        }
+        (bytes, c, cell("C2"), cell("B3"), cell("A2"))
+    };
+    chart(
+        json!({"kind":"line","series":[{"name":"A","categories":["봄","여름"],"values":[2.5,4]},{"name":"B","categories":["봄","여름"],"values":[6,7]}]}),
+    );
+    let (initial, c, second, tail, _) = read();
+    assert_eq!(second, CellValue::Number(6.));
+    assert_eq!(tail, CellValue::Number(4.));
+    // Independent workbook content must survive a series update.
+    let wb = XlsxWorkbook::from_bytes(initial.clone(), Default::default()).unwrap();
+    let marker = CellCoord::from_a1("Z9").unwrap();
+    let edit = bitefoundry_xlsx::XlsxEdit::Set {
+        sheet_id: 1,
+        coord: marker,
+        value: bitefoundry_xlsx::EditValue::Text("keep".into()),
+    };
+    let (marked, _) = wb.apply_edits_bytes(&[edit], Default::default()).unwrap();
+    let path = root.join("a.pptx");
+    let deck = PptxDeck::open(&path).unwrap();
+    let mut patch = bitefoundry_pptx::PackagePatch::default();
+    patch.replace(c.workbook_part.as_ref().unwrap(), marked);
+    fs::write(path, deck.save_patched_to_bytes(&patch).unwrap()).unwrap();
+    let id = c.shape_id;
+    chart(
+        json!({"shape_id":id,"title":"Sales","series":[{"name":"C","categories":["winter"],"values":[42]}]}),
+    );
+    let (changed, c, second, tail, _) = read();
+    assert_ne!(changed, initial);
+    let wb = XlsxWorkbook::from_bytes(changed.clone(), Default::default()).unwrap();
+    assert_eq!(
+        wb.get_cell("Sheet1", marker).unwrap().value,
+        CellValue::Text("keep".into())
+    );
+    assert_eq!(c.series[0].values, [Some(42.)]);
+    assert_eq!(second, CellValue::Empty);
+    assert_eq!(tail, CellValue::Empty);
+    chart(json!({"shape_id":id,"title":"Renamed"}));
+    let (title, c, ..) = read();
+    assert_eq!(c.title.as_deref(), Some("Renamed"));
+    assert_eq!(title, changed);
+    chart(json!({"shape_id":id,"kind":"bar","style":4,"grouping":"clustered"}));
+    assert_eq!(read().0, changed);
+    chart(
+        json!({"shape_id":id,"kind":"scatter","series":[{"name":"y","x_values":[1.5],"values":[9]}]}),
+    );
+    let (_, c, _, _, x) = read();
+    assert_eq!(x, CellValue::Number(c.series[0].x_values[0].unwrap()));
+    call(
+        root,
+        "chart",
+        json!({"path":"a.pptx","action":"delete","slide_id":256,"shape_id":id}),
+    );
+    assert!(PptxDeck::open(root.join("a.pptx"))
+        .unwrap()
+        .charts(256)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn session_history_and_external_replacement() {
+    let mut s = DeckSession::blank().unwrap();
+    for i in 0..201 {
+        assert!(s
+            .apply_edits(
+                &[PptxEdit::SetSlideHidden {
+                    slide_id: 256,
+                    hidden: i % 2 == 0
+                }],
+                &Default::default()
+            )
+            .unwrap());
+    }
+    for i in 0..200 {
+        assert!(s.undo().unwrap());
+        assert_eq!(s.deck().slides()[0].hidden, i % 2 == 1)
+    }
+    assert!(!s.undo().unwrap());
+    for _ in 0..200 {
+        assert!(s.redo().unwrap())
+    }
+    assert!(!s.redo().unwrap());
+    let d = tempdir().unwrap();
+    let path = d.path().join("s.pptx");
+    s.save_as(&path, SaveOptions::default()).unwrap();
+    assert!(!s.has_external_change().unwrap());
+    s.save(Default::default()).unwrap();
+    let original = fs::read(&path).unwrap();
+    let mut other = original.clone();
+    other[4] ^= 1;
+    let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+    fs::write(&path, other).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    assert!(s.has_external_change().unwrap());
+    assert!(matches!(
+        s.save(Default::default()),
+        Err(OpsError::Conflict(_))
+    ));
+    fs::write(&path, KR).unwrap();
+    s.reload().unwrap();
+    assert_eq!(s.deck().slides().len(), 2);
+    assert!(!s.undo().unwrap());
+}
+
+#[test]
+fn signed_source_and_hard_link_stay_intact_and_macro_loss_is_explicit() {
+    let d = tempdir().unwrap();
+    let src = d.path().join("signed.pptm");
+    let link = d.path().join("link.pptm");
+    let deck = PptxDeck::blank().unwrap();
+    let mut w = WorkingParts::new(deck.package());
+    w.ensure_rel(deck.main_part(), REL_VBA_PROJECT, "vbaProject.bin", false)
+        .unwrap();
+    w.ensure_ct_override(deck.main_part(), blank::PPTM_CT)
+        .unwrap();
+    w.ensure_ct_default("bin", "application/vnd.ms-office.vbaProject")
+        .unwrap();
+    w.stage("ppt/vbaProject.bin", vec![1, 2, 3]);
+    w.ensure_rel(
+        "",
+        "http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/origin",
+        "_xmlsignatures/origin.sigs",
+        false,
+    )
+    .unwrap();
+    w.stage("_xmlsignatures/origin.sigs", vec![]);
+    w.ensure_ct_override(
+        "_xmlsignatures/origin.sigs",
+        "application/vnd.openxmlformats-package.digital-signature-origin",
+    )
+    .unwrap();
+    let bytes = deck
+        .save_patched_to_bytes(&w.into_patch_and_replay(false).unwrap().0)
+        .unwrap();
+    fs::write(&src, &bytes).unwrap();
+    fs::hard_link(&src, &link).unwrap();
+    let mut s = DeckSession::open(&src).unwrap();
+    let opts = SaveOptions {
+        strip_signatures: true,
+        ..Default::default()
+    };
+    assert!(s.deck().is_digitally_signed());
+    assert!(s.save(opts).is_err());
+    s.apply_edits(
+        &[PptxEdit::SetSlideHidden {
+            slide_id: 256,
+            hidden: true,
+        }],
+        &EditOptions {
+            strip_signatures: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(s.undo().unwrap() && s.deck().is_digitally_signed());
+    assert!(s.redo().unwrap() && !s.deck().is_digitally_signed());
+    for target in [&link, &src] {
+        assert!(s
+            .save_as(target, opts)
+            .unwrap_err()
+            .to_string()
+            .contains("different file"))
+    }
+    s.save_as(d.path().join("unsigned.pptm"), opts).unwrap();
+    assert!(s.deck().has_vba_macros() && !s.deck().is_digitally_signed());
+    let out = d.path().join("out.pptx");
+    assert!(s.save_as(&out, Default::default()).is_err());
+    assert!(!out.exists());
+    s.save_as(
+        &out,
+        SaveOptions {
+            allow_macro_loss: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!PptxDeck::open(out).unwrap().has_vba_macros());
+    assert_eq!(fs::read(src).unwrap(), bytes);
+}
+
+#[test]
+fn audit_six_structural_checks_and_wcag_thresholds() {
+    let d = blank_dir();
+    let root = d.path();
+    let kr = PptxDeck::from_bytes(KR.to_vec(), Default::default()).unwrap();
+    let part = kr
+        .package()
+        .entry_names()
+        .iter()
+        .find(|p| p.starts_with("ppt/media/"))
+        .unwrap()
+        .clone();
+    fs::write(root.join("art"), kr.package().read_part(&part).unwrap()).unwrap();
+    call(
+        root,
+        "edit",
+        json!({"path":"a.pptx","edits":[
+        {"op":"slide","action":"add"},
+        {"op":"slide","action":"add"},
+        {"op":"slide","slide_id":258,"action":"hidden","hidden":true},
+        {"op":"slide","action":"background","slide_id":256,"fill":"FFFFFF"},
+        {"op":"shape","slide_id":256,"action":"add","color":"888888","size_pt":17.9,"text":"{{name}}","xfrm":{"off_x":-2}},
+        {"op":"shape","slide_id":256,"action":"add","fill":"FFFFFF","color":"888888","size_pt":18,"text":"large"},
+        {"op":"shape","slide_id":256,"action":"add","fill":"FFFFFF","color":"888888","size_pt":14,"bold":true,"text":"bold"},
+        {"op":"shape","slide_id":256,"action":"picture","picture_path":"art","xfrm":{"off_x":-100,"ext_cx":12200000,"ext_cy":6860000}},
+        {"op":"notes","slide_id":256,"action":"set","text":"<TODO>"}
+        ]}),
+    );
+    let report = SlideAudit::run(&PptxDeck::open(root.join("a.pptx")).unwrap()).unwrap();
+    let checks = [
+        "missing_alt",
+        "unreplaced_token",
+        "empty_slide",
+        "missing_notes",
+        "shape_off_slide",
+        "low_contrast",
+    ];
+    assert_eq!(report.checks_run, checks);
+    assert!(!report.checks_run.iter().any(|c| c == "text_overflow"));
+    for check in checks {
+        assert!(
+            report.findings.iter().any(|f| f.check == check),
+            "{report:?}"
+        )
+    }
+    assert_eq!(report.summary.info, 1);
+    assert_eq!(report.findings.len(), 7, "{report:?}");
+    assert!(report.findings.iter().all(|f| f.slide_id != 258));
+    let contrast = report
+        .findings
+        .iter()
+        .find(|f| f.check == "low_contrast")
+        .unwrap();
+    assert_eq!(contrast.shape_id, Some(2));
+    assert!((contrast.contrast_ratio.unwrap() - 3.5448862152994005).abs() < 1e-12);
+}
+
+#[test]
+fn edit_actions_use_current_state_and_rollback_on_error() {
+    let d = blank_dir();
+    let root = d.path();
+    let apply = |edits: Value| call(root, "edit", json!({"path":"a.pptx","edits":edits}));
+    let scope = PathScope::new(Some(root)).unwrap();
+    let bytes = fs::read(root.join("a.pptx")).unwrap();
+    let edits = json!([{"op":"shape","action":"add","slide_id":256,"text":"keep"},{"op":"slide","action":"delete","slide_id":256}]);
+    let result = api::execute(
+        &scope,
+        "edit",
+        &json!({"path":"a.pptx","edits":edits}),
+        32000,
+    );
+    assert!(result.unwrap_err().to_string().contains("confirm"));
+    assert_eq!(bytes, fs::read(root.join("a.pptx")).unwrap());
+    apply(json!([
+    {"op":"slide","action":"add"},
+    {"op":"slide","action":"delete","slide_id":257},
+    {"op":"shape","action":"add","slide_id":256,"text":"one"},
+    {"op":"shape","action":"update","slide_id":256,"shape_id":2,"name":"Label"},
+    {"op":"shape","action":"add","slide_id":256,"text":"two","xfrm":{"off_x":3200000}},
+    {"op":"shape","action":"z-order","slide_id":256,"shape_id":3,"index":0},
+    {"op":"shape","action":"group","slide_id":256,"shape_ids":[2,3]},
+    {"op":"shape","action":"ungroup","slide_id":256,"shape_id":4},
+    {"op":"shape","action":"connector","slide_id":256,"start_id":2,"end_id":3},
+    {"op":"shape","action":"delete","slide_id":256,"shape_id":4},
+    {"op":"text","action":"hyperlink","slide_id":256,"shape_id":2,"url":"https://example.org"},
+    {"op":"notes","action":"set","slide_id":256,"text":"note"},
+    {"op":"notes","action":"clear","slide_id":256},
+    {"op":"slide","action":"layout","slide_id":256,"layout_part":"ppt/slideLayouts/slideLayout1.xml"},
+    {"op":"slide","action":"transition","slide_id":256,"transition":{"kind":"fade","duration_ms":200}},
+    {"op":"slide","action":"duplicate","slide_id":256},
+    {"op":"slide","action":"delete","slide_id":256,"confirm":true}
+    ]));
+    let copy = call(root, "get", json!({"path":"a.pptx"}));
+    assert_eq!(copy["slides"][0]["slide_id"], 257);
+    assert!(copy.to_string().contains("Label"));
+}
+
+fn rpc(name: &str, args: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})
+}
+fn stdio(root: &Path, ro: bool, msg: &Value) -> Value {
+    let mut cmd = Command::new(BIN);
+    cmd.arg("mcp").arg("--root").arg(root);
+    if ro {
+        cmd.arg("--read-only");
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{msg}").unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    serde_json::from_slice(&o.stdout).unwrap()
+}
+async fn http(app: &Router, path: &str, body: Option<Value>) -> (u16, Value) {
+    let req = Request::builder()
+        .method(if body.is_some() { "POST" } else { "GET" })
+        .uri(path)
+        .header("host", "127.0.0.1:8080")
+        .header("content-type", "application/json")
+        .body(Body::from(body.map(|v| v.to_string()).unwrap_or_default()))
+        .unwrap();
+    let r = app.clone().oneshot(req).await.unwrap();
+    let status = r.status().as_u16();
+    let bytes = r.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+async fn mcp_both(root: &Path, app: &Router, ro: bool, msg: Value) -> Value {
+    let (status, reply) = http(app, "/mcp", Some(msg.clone())).await;
+    assert_eq!(status, 200, "{reply}");
+    let std = stdio(root, ro, &msg);
+    assert_eq!(
+        std["result"]["isError"], reply["result"]["isError"],
+        "{std} {reply}"
+    );
+    if std["result"]["isError"] != true {
+        assert_eq!(std, reply)
+    }
+    reply
+}
+
+#[tokio::test]
+async fn read_only_http_streamable_and_stdio() {
+    let d = blank_dir();
+    let root = d.path();
+    let app = serve::router(PathScope::new(Some(root)).unwrap(), true);
+    let list = mcp_both(
+        root,
+        &app,
+        true,
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+    )
+    .await;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 4);
+    for t in api::TOOLS.iter() {
+        let route = format!("/api/{}", t.name.strip_prefix("pptx_").unwrap());
+        let args = json!({"path":"a.pptx"});
+        let reply = mcp_both(root, &app, true, rpc(&t.name, args.clone())).await;
+        if t.is_read_only() {
+            assert!(tools.iter().any(|v| v["name"] == t.name));
+            let (status, result) = http(&app, &format!("{route}?path=a.pptx"), None).await;
+            assert_eq!(status, 200);
+            assert_eq!(reply["result"]["structuredContent"], result);
+        } else {
+            assert_eq!(http(&app, &route, Some(args)).await.0, 403);
+            assert_eq!(reply["result"]["isError"], true);
+            assert!(reply.to_string().contains("read-only"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn scoped_paths_nested_keys_and_confirmation_across_transports() {
+    let d = blank_dir();
+    let root = d.path();
+    let app = serve::router(PathScope::new(Some(root)).unwrap(), false);
+    let outside = tempdir().unwrap();
+    let raw = outside.path().join("new/f.pptx");
+    let invalid = [
+        ("new", json!({"path":raw}), 403),
+        ("get", json!({"path":"../file.pptx"}), 403),
+        (
+            "slide",
+            json!({"path":"a.pptx","action":"add","output_path":raw}),
+            403,
+        ),
+        (
+            "shape",
+            json!({"path":"a.pptx","action":"picture","slide_id":256,"picture_path":raw}),
+            403,
+        ),
+        (
+            "shape",
+            json!({"path":"a.pptx","action":"add","slide_id":256,"xfrm":{"what":0}}),
+            400,
+        ),
+        (
+            "edit",
+            json!({"path":"a.pptx","edits":[{"op":"slide","action":"add","output_path":"surprise.pptx"}]}),
+            400,
+        ),
+        (
+            "edit",
+            json!({"path":"a.pptx","edits":[{"op":"chart","action":"upsert","slide_id":256,"series":[{"name":"n","values":[],"bad":true}]}]}),
+            400,
+        ),
+    ];
+    for (name, args, code) in invalid {
+        let (status, error) = http(&app, &format!("/api/{name}"), Some(args.clone())).await;
+        assert_eq!(status, code, "{error}");
+        let reply = mcp_both(root, &app, false, rpc(&format!("pptx_{name}"), args)).await;
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        for err in [error, reply] {
+            assert!(!err
+                .to_string()
+                .contains(outside.path().file_name().unwrap().to_str().unwrap()))
+        }
+    }
+    let add = json!({"path":"a.pptx","action":"add","slide_id":256,"text":"keep"});
+    assert_eq!(http(&app, "/api/shape", Some(add)).await.0, 200);
+    let mut delete = json!({"path":"a.pptx","slide_id":256,"action":"delete"});
+    let batch = json!({"path":"a.pptx","edits":[{"op":"slide","slide_id":256,"action":"delete"}]});
+    for (name, args) in [("slide", delete.clone()), ("edit", batch.clone())] {
+        let (status, error) = http(&app, &format!("/api/{name}"), Some(args.clone())).await;
+        assert_eq!(status, 400);
+        assert!(error.to_string().contains("confirm"));
+        let reply = mcp_both(root, &app, false, rpc(&format!("pptx_{name}"), args)).await;
+        assert_eq!(reply["result"]["isError"], true);
+        assert!(reply.to_string().contains("confirm"));
+    }
+    delete["confirm"] = json!(true);
+    let saved = stdio(root, false, &rpc("pptx_slide", delete));
+    assert_eq!(
+        saved["result"]["structuredContent"]["slide_count"], 0,
+        "{saved}"
+    );
+    assert!(!raw.exists());
+}
+
+#[test]
+fn strict_schemas_and_token_budgets() {
+    fn strict(v: &Value) {
+        if v["type"] == "object" {
+            validate_schema_additional_properties(v).unwrap()
+        }
+        match v {
+            Value::Object(o) => o.values().for_each(strict),
+            Value::Array(a) => a.iter().for_each(strict),
+            _ => {}
+        }
+    }
+    for tool in api::TOOLS.iter() {
+        strict(&tool.input_schema)
+    }
+    for (ro, count, max) in [(false, 12, 10000), (true, 4, 3500)] {
+        let tools = tool_catalog(&api::TOOLS, ro);
+        assert_eq!(tools.len(), count);
+        let catalog = json!({"tools":tools}).to_string();
+        assert!(catalog.len() <= max * 4);
+        if let Ok(py) = std::env::var("PPTX_TEST_TIKTOKEN_PYTHON") {
+            let mut child=Command::new(py).args(["-c","import sys,tiktoken; print(len(tiktoken.get_encoding('o200k_base').encode(sys.stdin.buffer.read().decode('utf8'))))"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(catalog.as_bytes())
+                .unwrap();
+            let o = child.wait_with_output().unwrap();
+            assert!(o.status.success());
+            let tokens = String::from_utf8(o.stdout)
+                .unwrap()
+                .trim()
+                .parse::<usize>()
+                .unwrap();
+            println!("catalog {count}: {tokens} o200k_base tokens");
+            assert!(tokens <= max)
+        }
+    }
+}
+
+#[test]
+fn links_outside_root_are_rejected_even_for_missing_outputs() {
+    let root = blank_dir();
+    let outside = blank_dir();
+    let link = root.path().join("redirect");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+    #[cfg(windows)]
+    {
+        // Directory junctions exercise reparse points without requiring elevation.
+        let status=Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command","New-Item -ItemType Junction -Path $env:PPTX_LINK -Target $env:PPTX_DEST | Out-Null; if (!$?) { exit 1 }"])
+ .env("PPTX_LINK",&link).env("PPTX_DEST",outside.path()).status().unwrap();
+        assert!(status.success());
+    }
+    let scope = PathScope::new(Some(root.path())).unwrap();
+    assert!(scope
+        .resolve("missing/f.pptx")
+        .unwrap()
+        .starts_with(root.path().canonicalize().unwrap()));
+    for raw in [
+        "redirect/a.pptx",
+        "redirect/sub/new.pptx",
+        "redirect/../a.pptx",
+    ] {
+        assert!(
+            matches!(scope.resolve(raw), Err(OpsError::Forbidden(_))),
+            "{raw}"
+        );
+    }
+    let result = api::execute(&scope, "new", &json!({"path":"redirect/copy.pptx"}), 32000);
+    assert!(matches!(result, Err(OpsError::Forbidden(_))));
+    assert!(!outside.path().join("copy.pptx").exists());
+}
+
+#[tokio::test]
+async fn confirmed_batch_and_budgeted_reads_cross_transports() {
+    let d = blank_dir();
+    let root = d.path();
+    fs::write(root.join("a.pptx"), KR).unwrap();
+    let app = serve::router_with_budget(PathScope::new(Some(root)).unwrap(), false, 200);
+    let args = json!({"path":"a.pptx","slide_id":256});
+    let (_, rest) = http(&app, "/api/get", Some(args.clone())).await;
+    let (status, r) = http(&app, "/mcp", Some(rpc("pptx_get", args))).await;
+    assert_eq!(status, 200);
+    assert_eq!(r["result"]["structuredContent"], rest);
+    assert!(rest["next_char_offset"].is_number() && rest.to_string().chars().count() <= 200);
+    let batch = json!({"path":"a.pptx","confirm":true,"edits":[{"op":"slide","action":"delete","slide_id":256}]});
+    let (_, r) = http(&app, "/mcp", Some(rpc("pptx_edit", batch))).await;
+    assert_eq!(r["result"]["structuredContent"]["slide_count"], 1, "{r}");
+    assert_eq!(
+        PptxDeck::open(root.join("a.pptx")).unwrap().slides()[0].slide_id,
+        257
+    );
+}
+
+#[test]
+fn audit_finds_table_tokens_and_missing_alt() {
+    use bitefoundry_pptx::{
+        FillSpec, TableCell, TableData, TableRow, TextBody, TextParagraph, TextRun,
+    };
+    let mut session = DeckSession::blank().unwrap();
+    let text = TextBody {
+        paragraphs: vec![TextParagraph {
+            runs: ["TO", "DO: complete"]
+                .map(|t| TextRun {
+                    text: t.into(),
+                    ..Default::default()
+                })
+                .into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let cell = TableCell {
+        grid_span: 1,
+        row_span: 1,
+        h_merge: false,
+        v_merge: false,
+        text,
+        fill: FillSpec::None,
+        borders: Default::default(),
+    };
+    let table = TableData {
+        rows: vec![TableRow {
+            height_emu: 500000,
+            cells: vec![cell],
+        }],
+        cols_emu: vec![3000000],
+        ..Default::default()
+    };
+    session
+        .apply_edits(
+            &[PptxEdit::SetTable {
+                slide_id: 256,
+                shape_id: None,
+                xfrm: None,
+                table,
+            }],
+            &Default::default(),
+        )
+        .unwrap();
+    let report = SlideAudit::run(session.deck()).unwrap();
+    let names: Vec<_> = report.findings.iter().map(|f| f.check).collect();
+    assert_eq!(names, ["missing_alt", "unreplaced_token", "missing_notes"]);
+}
