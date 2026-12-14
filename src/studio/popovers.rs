@@ -1,12 +1,16 @@
 //! Precision geometry in both workspaces and quick formatting on the pixel canvas.
 use super::{
-    canvas_edit::{select, selection, transform},
+    canvas_edit::{apply, selection, transform},
     chrome::{self, Chrome, Slot},
     ActionId, EditMode, StudioApp, StudioFrameView, StudioHit,
 };
 use anyhow::{ensure, Context, Result};
 use bitefoundry_pptx::{FillSpec, PptxEdit, ShapeKind, ShapeNode, Transform2D};
 use ratatui::crossterm::event::{Event, KeyCode, KeyModifiers, MouseButton, MouseEventKind};
+
+thread_local! {
+    static SELECT_ALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 const LABEL: &str = "X Y W H (pt) °";
 
@@ -57,6 +61,39 @@ impl std::str::FromStr for TransformDraft {
 }
 
 impl TransformDraft {
+    pub(super) fn fields(&self) -> [String; 5] {
+        [self.x_pt, self.y_pt, self.w_pt, self.h_pt, self.rot_deg].map(|v| format!("{v:.1}"))
+    }
+
+    fn edited(x: Transform2D, draft: &str) -> Result<Transform2D> {
+        let old = Self::from(&x).fields();
+        let fields = draft
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|v| !v.is_empty())
+            .collect::<Vec<_>>();
+        ensure!(fields.len() == 5, "Enter X Y W H and rotation");
+        let mut result = x;
+        for (i, field) in fields.iter().enumerate() {
+            if *field == old[i] {
+                continue;
+            }
+            let n = field.parse::<f64>()?;
+            ensure!(
+                n.is_finite() && (!matches!(i, 2 | 3) || n > 0.),
+                "Use finite coordinates and positive dimensions"
+            );
+            let emu = (n * 12700.).round() as i64;
+            match i {
+                0 => result.off_x = emu,
+                1 => result.off_y = emu,
+                2 => result.ext_cx = emu.max(1),
+                3 => result.ext_cy = emu.max(1),
+                _ => result.rot_60k = ((n % 360.) * 60000.).round() as i32,
+            }
+        }
+        Ok(result)
+    }
+
     pub fn apply(self, mut x: Transform2D) -> Transform2D {
         x.off_x = (self.x_pt * 12700.).round() as i64;
         x.off_y = (self.y_pt * 12700.).round() as i64;
@@ -76,7 +113,8 @@ fn selected(app: &StudioApp) -> Result<ShapeNode> {
 pub(super) fn open(app: &mut StudioApp) -> Result<()> {
     let s = selected(app)?;
     let d = TransformDraft::from(&transform(&s).context("Missing shape bounds")?);
-    let draft = format!("{} {} {} {} {}", d.x_pt, d.y_pt, d.w_pt, d.h_pt, d.rot_deg);
+    let draft = d.fields().join(" ");
+    SELECT_ALL.set(false);
     app.begin_input(
         EditMode::InlineText {
             shape_id: Some(s.id),
@@ -98,7 +136,11 @@ fn submit(app: &mut StudioApp, style: Option<usize>) -> Result<()> {
     let ids = selection(app);
     let mut shape = selected(app)?;
     let x = transform(&shape).context("Missing shape bounds")?;
-    let xfrm = app.draft.parse::<TransformDraft>()?.apply(x);
+    let xfrm = if style.is_none() {
+        TransformDraft::edited(x, &app.draft)?
+    } else {
+        x
+    };
     let mut edits = vec![];
     if let (Some(i), ShapeKind::Shape { fill, line, .. }) = (style, &mut shape.kind) {
         if i == 0 {
@@ -127,13 +169,18 @@ fn submit(app: &mut StudioApp, style: Option<usize>) -> Result<()> {
             xfrm,
         });
     }
-    if !edits.is_empty() {
-        app.apply_deck_edits(&edits, None)?;
+    apply(app, &edits, ids)?;
+    if style.is_none() {
+        app.cancel_inline_edit();
     }
-    app.cancel_inline_edit();
-    app.ui.selected_shape_id = Some(shape.id);
-    select(app, ids);
     Ok(())
+}
+
+fn replace_selection(app: &mut StudioApp) {
+    if SELECT_ALL.replace(false) {
+        app.draft.clear();
+        app.editor.caret = 0;
+    }
 }
 
 pub(super) fn handle(app: &mut StudioApp, event: &Event) -> Result<bool> {
@@ -142,22 +189,37 @@ pub(super) fn handle(app: &mut StudioApp, event: &Event) -> Result<bool> {
             KeyCode::Esc => app.cancel_inline_edit(),
             KeyCode::Enter => submit(app, None)?,
             KeyCode::Char('a' | 'A') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                app.draft.clear();
-                app.editor.caret = 0;
+                SELECT_ALL.set(true);
             }
             _ => {
+                if matches!(
+                    k.code,
+                    KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete
+                ) && !k
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                {
+                    replace_selection(app);
+                } else {
+                    SELECT_ALL.set(false);
+                }
                 app.editor.edit(&mut app.draft, *k, false);
             }
         },
-        Event::Paste(text) => app.editor.paste(&mut app.draft, text, false),
+        Event::Paste(text) => {
+            replace_selection(app);
+            app.editor.paste(&mut app.draft, text, false);
+        }
         Event::Mouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left) => {
             match app.hits.hit(m.column, m.row) {
                 Some(StudioHit::ModalItem(i)) => submit(app, Some(i))?,
                 Some(StudioHit::Action(a @ (ActionId::BringToFront | ActionId::SendToBack))) => {
-                    submit(app, None)?;
-                    app.perform_action(a);
+                    super::canvas_edit::perform_action(app, a)?;
                 }
-                _ => app.cancel_inline_edit(),
+                _ => {
+                    app.cancel_inline_edit();
+                    return Ok(false);
+                }
             }
         }
         _ => {}
@@ -198,16 +260,40 @@ impl StyleMenu {
     }
 }
 
-pub(super) fn paint(view: &StudioFrameView<'_>, slot: &mut Slot<'_, '_>) {
+pub(super) fn paint(view: &StudioFrameView<'_>, slot: &mut Slot<'_, '_>) -> Option<(u16, u16)> {
     let mut area = slot.area;
-    chrome::rows(&mut area, 2);
+    let mut strip = chrome::rows(&mut area, 2);
+    let mut cursor = None;
+    slot.tile(view, strip, |bar| {
+        let p = bar.ctx.palette;
+        bar.ctx.surf.clear(p.surface_elevated);
+        let width = 18.min(strip.width / 3);
+        bar.center(
+            chrome::columns(&mut strip, width),
+            LABEL,
+            p.accent,
+            bitefoundry_pixel_ui::UiFontRole::Secondary,
+        );
+        bar.ctx
+            .surf
+            .fill_rounded_rect(bar.px(strip), 5., p.chrome_bg);
+        let field = strip.inner(ratatui::layout::Margin::new(1, 0));
+        let mut editor = bitefoundry_tui_chrome::Editor::new(false);
+        editor.caret = view.editor.caret;
+        cursor = bar
+            .ctx
+            .input_strip(&mut editor, view.draft, field, bar.area, view.cell_px, true);
+        if let Some((x, y)) = cursor {
+            let [l, t, _, h] = bar.px(ratatui::layout::Rect::new(x, y, 1, strip.height));
+            bar.ctx.surf.fill_rect([l, t + 3., 2., h - 6.], p.accent);
+        }
+        if SELECT_ALL.get() {
+            bar.ctx.surf.fill_rect(bar.px(field), [54, 140, 255, 72]);
+        }
+    });
     let row = chrome::rows(&mut area, 2);
-    let Some(id) = view.ui.selected_shape_id else {
-        return;
-    };
-    let Ok(shapes) = view.deck.shapes(view.ui.selected_slide_id) else {
-        return;
-    };
+    let id = view.ui.selected_shape_id?;
+    let shapes = view.deck.shapes(view.ui.selected_slide_id).ok()?;
     if let Some(ShapeNode {
         kind: ShapeKind::Shape { fill, line, .. },
         ..
@@ -219,4 +305,62 @@ pub(super) fn paint(view: &StudioFrameView<'_>, slot: &mut Slot<'_, '_>) {
         };
         slot.tile(view, row, |bar| menu.paint(bar, view.ui.ko));
     }
+    cursor
+}
+
+#[test]
+fn style_clicks_leave_geometry_open_and_only_changed_coordinates_round_trip() -> Result<()> {
+    use ratatui::crossterm::event::KeyEvent;
+    let mut app = StudioApp::blank(false, false)?;
+    app.perform_action(ActionId::InsertRect);
+    let slide_id = app.ui.selected_slide_id;
+    let shape_id = app.ui.selected_shape_id.unwrap();
+    let x = Transform2D {
+        off_x: 456789,
+        off_y: 234567,
+        ext_cx: 1876543,
+        ext_cy: 2345689,
+        rot_60k: 123456,
+        ..Default::default()
+    };
+    apply(
+        &mut app,
+        &[PptxEdit::MoveResizeRotateShape {
+            slide_id,
+            shape_id,
+            xfrm: x,
+        }],
+        [shape_id].into(),
+    )?;
+    open(&mut app)?;
+    let draft = app.draft.clone();
+    handle(
+        &mut app,
+        &Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+    )?;
+    assert_eq!(app.draft, draft);
+    submit(&mut app, Some(0))?;
+    submit(&mut app, Some(1))?;
+    assert!(active(&app.frame_view()));
+    assert_eq!(transform(&selected(&app)?), Some(x));
+    let area = ratatui::layout::Rect::new(0, 0, 140, 40);
+    let mut compositor = super::StudioCompositor::default();
+    let cursor = app
+        .paint_pixel_regions(
+            &mut compositor,
+            bitefoundry_media::TerminalImageProtocol::Kitty,
+            (8, 16),
+            area,
+        )
+        .unwrap();
+    assert!(cursor.is_some());
+    let mut fields = TransformDraft::from(&x).fields();
+    fields[0] = "2.5".into();
+    handle(&mut app, &Event::Paste(fields.join(" ")))?;
+    submit(&mut app, None)?;
+    assert_eq!(
+        transform(&selected(&app)?),
+        Some(Transform2D { off_x: 31750, ..x })
+    );
+    Ok(())
 }
