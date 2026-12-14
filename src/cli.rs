@@ -9,15 +9,61 @@ use crate::{
 };
 use anyhow::{bail, Result};
 use bitefoundry_mcp::DEFAULT_MAX_OUTPUT_CHARS;
-use clap::{Arg, ArgAction, ArgMatches, Command, CommandFactory};
+use clap::{Arg, ArgAction, ArgMatches, Args, Command, CommandFactory, FromArgMatches, ValueEnum};
 use serde_json::{json, Value};
 use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum ProtocolArg {
+    #[default]
+    Auto,
+    Kitty,
+    Sixel,
+    Iterm2,
+    Halfblock,
+}
+
+impl ProtocolArg {
+    pub fn to_preference(self) -> bitefoundry_media::ImageProtocolPreference {
+        use bitefoundry_media::ImageProtocolPreference as Pref;
+        match self {
+            Self::Auto => Pref::Auto,
+            Self::Kitty => Pref::Kitty,
+            Self::Sixel => Pref::Sixel,
+            Self::Iterm2 => Pref::Iterm2,
+            Self::Halfblock => Pref::Halfblock,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Args)]
+pub struct UiFlags {
+    /// Terminal image protocol for Slide Studio
+    #[arg(long, value_enum, default_value_t = ProtocolArg::Auto)]
+    pub protocol: ProtocolArg,
+    /// Start in text view
+    #[arg(long)]
+    pub text_ui: bool,
+    /// Use Korean menus and input
+    #[arg(long)]
+    pub ko: bool,
+}
+
+fn interactive(cmd: Command) -> Command {
+    UiFlags::augment_args(
+        cmd.arg(
+            Arg::new("file")
+                .value_name("FILE")
+                .help("Presentation to open in Slide Studio"),
+        ),
+    )
+}
 
 pub struct Cli;
 impl CommandFactory for Cli {
     fn command() -> Command {
         let flag = |k: &'static str| Arg::new(k).long(k).action(ArgAction::SetTrue).global(true);
-        let mut cmd = Command::new("pptx")
+        let mut cmd = interactive(Command::new("pptx"))
             .version(env!("CARGO_PKG_VERSION"))
             .about(env!("CARGO_PKG_DESCRIPTION"))
             .arg(flag("json").help("Print compact JSON"))
@@ -34,11 +80,7 @@ impl CommandFactory for Cli {
                     .global(true)
                     .value_parser(clap::value_parser!(usize)),
             )
-            .subcommand(
-                Command::new("open")
-                    .arg(Arg::new("file"))
-                    .about("Interactive Slide Studio preview"),
-            )
+            .subcommand(interactive(Command::new("open").about("Open Slide Studio")))
             .subcommand(Command::new("mcp").about("Run stdio MCP"))
             .subcommand(
                 Command::new("serve")
@@ -91,6 +133,9 @@ impl CommandFactory for Cli {
 }
 
 pub async fn run(cli: ArgMatches) -> Result<()> {
+    if cli.subcommand().is_some() && cli.contains_id("file") {
+        bail!("use a file or a subcommand")
+    }
     let root = cli.get_one::<PathBuf>("root").map(PathBuf::as_path);
     let ro = cli.get_flag("read-only");
     let max = *cli
@@ -98,8 +143,22 @@ pub async fn run(cli: ArgMatches) -> Result<()> {
         .unwrap_or(&DEFAULT_MAX_OUTPUT_CHARS);
     let (name, m) = match cli.subcommand() {
         None | Some(("open", _)) => {
-            println!("Interactive HiDPI Slide Studio arrives in v0.2.0. Run pptx --help for presentation commands.");
-            return Ok(());
+            let args = cli.subcommand_matches("open").unwrap_or(&cli);
+            let flags = UiFlags::from_arg_matches(args)?;
+            let scope = PathScope::new(root)?;
+            let file = args
+                .get_one::<String>("file")
+                .map(|path| scope.resolve(path))
+                .transpose()?;
+            if ro || root.is_some() {
+                return crate::studio::run_scoped(file.as_deref(), flags, scope, ro);
+            }
+            return crate::studio::run_studio(
+                file.as_deref(),
+                flags.protocol,
+                flags.text_ui,
+                flags.ko,
+            );
         }
         Some(("mcp", _)) => return mcp::run(ro, root, max).await,
         Some(("serve", s)) => {
