@@ -1,0 +1,528 @@
+use bitefoundry_pptx::{
+    xml_util::{NS_DML, REL_IMAGE, REL_TABLE_STYLES},
+    *,
+};
+use cosmic_text::{
+    skrifa::{raw::TableProvider, FontRef},
+    FontSystem, SwashCache,
+};
+use pptx_cli::{audit::SlideAudit, ops::chart_workbook, render::*};
+use std::{collections::HashSet, sync::Arc};
+
+const SLIDE: &str = "ppt/slides/slide1.xml";
+fn patch(deck: &PptxDeck, patch: &PackagePatch) -> PptxDeck {
+    PptxDeck::from_bytes(
+        deck.package().save_patched_to_bytes(patch).unwrap(),
+        Default::default(),
+    )
+    .unwrap()
+}
+
+fn synthetic(content: &str, configure: impl FnOnce(&mut WorkingParts<'_>)) -> PptxDeck {
+    let d = PptxDeck::blank().unwrap();
+    let mut parts = WorkingParts::new(d.package());
+    let xml = parts
+        .read_utf8(SLIDE)
+        .unwrap()
+        .replace("</p:spTree>", &format!("{content}</p:spTree>"));
+    parts.stage(SLIDE, xml);
+    configure(&mut parts);
+    patch(&d, &parts.into_patch_and_replay(false).unwrap().0)
+}
+
+fn render(d: &PptxDeck, fonts: &mut FontSystem) -> Vec<u8> {
+    render_slide_rgba(
+        d,
+        256,
+        960,
+        540,
+        fonts,
+        &mut SwashCache::new(),
+        &mut MediaCache::new(),
+    )
+    .unwrap()
+}
+
+fn pixel(data: &[u8], x: usize, y: usize) -> [u8; 4] {
+    let start = 4 * (y * 960 + x);
+    data[start..start + 4].try_into().unwrap()
+}
+
+fn runs(scene: &SlideScene) -> impl Iterator<Item = &ShapedTextRun> {
+    scene.ops.iter().flat_map(|op| match op {
+        SceneOp::DrawText { runs, .. } => runs.as_slice(),
+        _ => &[],
+    })
+}
+
+#[test]
+fn korean_glyphs_bounds_and_links() {
+    let d = PptxDeck::open("tests/fixtures/deck_kr.pptx").unwrap();
+    let mut fonts = FontSystem::new();
+    let mut media = MediaCache::new();
+    let mut swash = SwashCache::new();
+    for slide in d.slides() {
+        let id = slide.slide_id;
+        let scene = SlideScene::build(&d, id, &mut fonts).unwrap();
+        assert_eq!(scene.hit_bounds.len(), if id == 256 { 2 } else { 1 });
+        assert!(scene.hit_bounds[0].is_text);
+        let run = runs(&scene)
+            .find(|r| r.text.contains(['매', '다']))
+            .unwrap();
+        assert!(run.glyphs.iter().any(|g| g.glyph_id != 0), "{run:?}");
+        let rgba = render_slide_rgba(&d, id, 960, 540, &mut fonts, &mut swash, &mut media).unwrap();
+        assert_eq!(rgba.len(), 960 * 540 * 4);
+        let colors: HashSet<_> = rgba[..960 * 140 * 4].as_chunks::<4>().0.iter().collect();
+        assert!(colors.len() > 8);
+    }
+    // The original fixture has no link relationships.
+    let action = HyperlinkAction::External("https://example.org/".into());
+    let edit = PptxEdit::SetHyperlink {
+        slide_id: 256,
+        shape_id: 100000,
+        paragraph: 0,
+        run: 0,
+        action: Some(action.clone()),
+    };
+    let linked = patch(&d, &d.apply_edits(&[edit], &Default::default()).unwrap().0);
+    let scene = build_slide_scene(&linked, 256, &mut fonts).unwrap();
+    assert!(!scene.links.is_empty());
+    assert!(scene.links.iter().all(|l| l.target == action
+        && l.rect_pt[2] > 0.
+        && l.transform == scene.hit_bounds[0].transform));
+}
+
+#[test]
+fn os_font_embedding_permission() {
+    let fonts = FontSystem::new();
+    if let Some(face) = fonts.db().faces().next() {
+        fonts
+            .db()
+            .with_face_data(face.id, |bytes, i| {
+                let f = FontRef::from_index(bytes, i).unwrap();
+                let allowed = f.os2().is_ok_and(|os| os.fs_type() & 0x0302 == 0);
+                assert_eq!(font_is_pdf_embeddable(bytes, i), allowed);
+            })
+            .unwrap();
+    }
+    assert!(!font_is_pdf_embeddable(&[], 0));
+}
+
+fn shape(id: u32, geom: &str, props: &str) -> String {
+    format!(
+        r#"<p:sp><p:nvSpPr><p:cNvPr id="{id}" name="item"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+    <p:spPr><a:xfrm><a:off x="{}" y="127000"/><a:ext cx="1016000" cy="762000"/></a:xfrm>
+    <a:prstGeom prst="{geom}"/>{props}</p:spPr></p:sp>"#,
+        (id - 2) * 1270000
+    )
+}
+
+#[test]
+fn groups_gradients_connectors_and_merged_table() {
+    let stops = r#"<a:gsLst><a:gs pos="0"><a:srgbClr val="FF0000"/></a:gs><a:gs pos="100000"><a:srgbClr val="0000FF"/></a:gs></a:gsLst>"#;
+    let mut xml = shape(
+        2,
+        "roundRect",
+        &format!(r#"<a:gradFill>{stops}<a:lin ang="0"/></a:gradFill>"#),
+    );
+    let star = shape(
+        3,
+        "star5",
+        &format!(r#"<a:gradFill>{stops}<a:path path="circle"/></a:gradFill>"#),
+    );
+    let arrow = shape(
+        4,
+        "rightArrow",
+        r#"<a:solidFill><a:schemeClr val="accent1"/></a:solidFill>"#,
+    );
+    xml += &format!(
+        r#"
+    <p:grpSp><p:nvGrpSpPr><p:cNvPr id="5" name="outer"/></p:nvGrpSpPr>
+    <p:grpSpPr><a:xfrm rot="5400000" flipH="1"><a:off x="2540000" y="1270000"/><a:ext cx="3810000" cy="1270000"/>
+    <a:chOff x="0" y="0"/><a:chExt cx="3810000" cy="1270000"/></a:xfrm></p:grpSpPr>
+    <p:grpSp><p:nvGrpSpPr><p:cNvPr id="6" name="inner"/></p:nvGrpSpPr>
+    <p:grpSpPr><a:xfrm flipV="1"><a:off x="0" y="0"/><a:ext cx="3810000" cy="1270000"/>
+    <a:chOff x="0" y="0"/><a:chExt cx="3810000" cy="1270000"/></a:xfrm></p:grpSpPr>
+    {star}{arrow}</p:grpSp></p:grpSp>
+    <p:cxnSp><p:nvCxnSpPr><p:cNvPr id="7" name="connector"/></p:nvCxnSpPr>
+    <p:spPr><a:xfrm><a:off x="127000" y="1905000"/><a:ext cx="1270000" cy="1270000"/></a:xfrm>
+    <a:prstGeom prst="bentConnector3"/><a:ln w="25400"><a:solidFill><a:srgbClr val="000000"/></a:solidFill>
+    <a:headEnd type="diamond"/><a:tailEnd type="triangle"/></a:ln></p:spPr></p:cxnSp>
+    <p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="8" name="table"/></p:nvGraphicFramePr>
+    <p:xfrm><a:off x="127000" y="3810000"/><a:ext cx="2540000" cy="762000"/></p:xfrm>
+    <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table">
+    <a:tbl><a:tblPr firstRow="1"><a:tableStyleId>test</a:tableStyleId></a:tblPr>
+    <a:tblGrid><a:gridCol w="1270000"/><a:gridCol w="1270000"/></a:tblGrid>
+    <a:tr h="762000"><a:tc gridSpan="2"><a:txBody><a:p><a:r><a:t>Merged</a:t></a:r></a:p></a:txBody></a:tc>
+    <a:tc hMerge="1"/></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#
+    );
+    let d = synthetic(&xml, |p| {
+        p.ensure_rel(
+            "ppt/presentation.xml",
+            REL_TABLE_STYLES,
+            "tableStyles.xml",
+            false,
+        )
+        .unwrap();
+        p.stage("ppt/tableStyles.xml",format!(r#"<a:tblStyleLst xmlns:a="{NS_DML}"><a:tblStyle styleId="test">
+        <a:wholeTbl><a:tcStyle><a:fill><a:solidFill><a:srgbClr val="FFAABB"/></a:solidFill></a:fill></a:tcStyle></a:wholeTbl>
+        <a:firstRow><a:tcTxStyle b="1"/><a:tcStyle><a:fill><a:solidFill><a:srgbClr val="00CC99"/></a:solidFill></a:fill></a:tcStyle></a:firstRow>
+        </a:tblStyle></a:tblStyleLst>"#));
+    });
+    let mut fonts = FontSystem::new();
+    let scene = SlideScene::build(&d, 256, &mut fonts).unwrap();
+    assert_eq!(
+        scene
+            .hit_bounds
+            .iter()
+            .map(|v| v.shape_id)
+            .collect::<Vec<_>>(),
+        [2, 5, 6, 3, 4, 7, 8]
+    );
+    let [a, b, c, e, x, y] = scene.hit_bounds[3].transform;
+    for (v, expected) in [a, b, c, e, x, y]
+        .into_iter()
+        .zip([0., -1., 1., 0., 310., 200.])
+    {
+        assert!((v - expected).abs() < 0.01, "{v} vs {expected}");
+    }
+    assert!(runs(&scene).any(|r| r.text == "Merged" && r.bold));
+    assert!(scene.ops.iter().any(|op| matches!(
+        op,
+        SceneOp::FillPath {
+            fill: SceneFill::RadialGradient { .. },
+            ..
+        }
+    )));
+    assert_eq!(
+        scene
+            .ops
+            .iter()
+            .filter(|op| matches!(
+                op,
+                SceneOp::FillPath {
+                    fill: SceneFill::Solid([0, 0, 0, 255]),
+                    ..
+                }
+            ))
+            .count(),
+        2
+    );
+    let rgba = render(&d, &mut fonts);
+    assert!(pixel(&rgba, 15, 40)[0] > pixel(&rgba, 65, 40)[0]);
+    assert_ne!(pixel(&rgba, 340, 160), [255; 4]);
+    assert_eq!(pixel(&rgba, 190, 340), [0, 204, 153, 255]);
+}
+
+#[test]
+fn image_crop_decode_limits_and_cache_epochs() {
+    let mut png = tiny_skia::Pixmap::new(8, 4).unwrap();
+    for (i, pixel) in png.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        pixel.copy_from_slice(if i % 8 < 4 {
+            &[255, 0, 0, 255]
+        } else {
+            &[0, 0, 255, 255]
+        });
+    }
+    let mut xml = String::new();
+    for i in 0..4 {
+        xml += &format!(
+            r#"<p:pic><p:nvPicPr><p:cNvPr id="{}" name="image"/></p:nvPicPr>
+            <p:blipFill><a:blip r:embed="image{i}"/><a:srcRect l="50000"/></p:blipFill>
+            <p:spPr><a:xfrm><a:off x="{}" y="0"/><a:ext cx="1270000" cy="1270000"/></a:xfrm></p:spPr></p:pic>"#,
+            i + 2,
+            i * 1270000
+        );
+    }
+    let d = synthetic(&xml, |w| {
+        let mut xml = w.read_utf8(SLIDE).unwrap();
+        let big = tiny_skia::Pixmap::new(8193, 1)
+            .unwrap()
+            .encode_png()
+            .unwrap();
+        for (i, bytes) in [
+            png.encode_png().unwrap(),
+            big,
+            b"broken".to_vec(),
+            b"<svg/>".to_vec(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = w
+                .ensure_rel(SLIDE, REL_IMAGE, &format!("../media/img{i}.png"), false)
+                .unwrap();
+            w.stage(&format!("ppt/media/img{i}.png"), bytes);
+            xml = xml.replace(&format!("image{i}"), &id);
+        }
+        w.stage(SLIDE, xml);
+    });
+    let mut cache = MediaCache::new();
+    let key = "ppt/media/img0.png";
+    let first = cache.get(&d, 1, key).clone();
+    assert_eq!(first.pixmap.unwrap().width(), 8);
+    assert!(Arc::ptr_eq(
+        &first.raw_bytes,
+        &cache.get(&d, 1, key).raw_bytes
+    ));
+    assert!(!Arc::ptr_eq(
+        &first.raw_bytes,
+        &cache.get(&d, 2, key).raw_bytes
+    ));
+    for i in 1..4 {
+        assert!(cache
+            .get(&d, 1, &format!("ppt/media/img{i}.png"))
+            .pixmap
+            .is_none());
+    }
+    let current = cache.get(&d, 2, key).raw_bytes.clone();
+    for epoch in 3..=66 {
+        cache.get(&d, epoch, key);
+    }
+    assert!(!Arc::ptr_eq(&current, &cache.get(&d, 2, key).raw_bytes));
+    let pixels = render(&d, &mut FontSystem::new());
+    assert_eq!(pixel(&pixels, 25, 30), [0, 0, 255, 255]);
+    for x in [120, 220, 320] {
+        assert_eq!(pixel(&pixels, x, 30), [233, 238, 244, 255]);
+    }
+}
+
+#[test]
+fn chart_families_are_vector_scenes() {
+    use ChartGrouping::*;
+    use ChartKind::*;
+    let deck = PptxDeck::blank().unwrap();
+    let mut edits = vec![];
+    for (i, (kind, grouping)) in [
+        (Col, Clustered),
+        (Bar, Stacked),
+        (Line, Standard),
+        (Area, PercentStacked),
+        (Pie, Standard),
+        (Doughnut, Standard),
+        (Scatter, Standard),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let series: Vec<_> = ["East", "West"]
+            .into_iter()
+            .map(|s| ChartSeriesData {
+                name: s.into(),
+                categories: vec!["Jan".into(), "Feb".into(), "Mar".into()],
+                values: if s == "East" {
+                    vec![Some(2.), Some(8.), Some(4.)]
+                } else {
+                    vec![Some(6.), Some(3.), Some(5.)]
+                },
+                x_values: vec![Some(0.), Some(2.), Some(7.)],
+                color: None,
+            })
+            .collect();
+        edits.push(PptxEdit::UpsertChart {
+            slide_id: 256,
+            shape_id: None,
+            xfrm: Some(Transform2D {
+                off_x: (i % 4) as i64 * 240 * 12700,
+                off_y: (i / 4) as i64 * 240 * 12700,
+                ext_cx: 240 * 12700,
+                ext_cy: 220 * 12700,
+                ..Default::default()
+            }),
+            payload: ChartEditPayload {
+                kind: Some(kind),
+                grouping: Some(grouping),
+                title: Some(format!("{kind:?}")),
+                workbook_bytes: Some(chart_workbook(&deck, None, kind, &series).unwrap()),
+                series: Some(series),
+                ..Default::default()
+            },
+        });
+    }
+    let d = patch(
+        &deck,
+        &deck.apply_edits(&edits, &Default::default()).unwrap().0,
+    );
+    let mut fonts = FontSystem::new();
+    let scene = SlideScene::build(&d, 256, &mut fonts).unwrap();
+    assert_eq!(scene.hit_bounds.len(), 7);
+    assert!(!scene
+        .ops
+        .iter()
+        .any(|op| matches!(op, SceneOp::DrawImage { .. })));
+    let pixels = render(&d, &mut fonts);
+    for (i, name) in ["Col", "Bar", "Line", "Area", "Pie", "Doughnut", "Scatter"]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(runs(&scene).any(|r| r.text == name), "{name}");
+        let (x, y) = (i % 4 * 240, i / 4 * 240);
+        assert!(
+            (y + 30..y + 180).any(|v| (x..x + 240).any(|u| {
+                let [r, g, b, _] = pixel(&pixels, u, v);
+                r < g && b.saturating_sub(r) > 85
+            })),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn exact_autofit_and_numbering() {
+    let mut xml = String::new();
+    for (i, fit) in [
+        "<a:noAutofit/>",
+        r#"<a:normAutofit fontScale="50000" lnSpcReduction="20000"/>"#,
+        "<a:spAutoFit/>",
+        r#"<a:normAutofit fontScale="50000"/>"#,
+        r#"<a:normAutofit fontScale="50000" lnSpcReduction="20000"/>"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        xml += &format!(
+            r#"<p:sp><p:nvSpPr><p:cNvPr id="{}" name="fit"/></p:nvSpPr>
+        <p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="5080000" cy="{}"/></a:xfrm></p:spPr>
+        <p:txBody><a:bodyPr tIns="0" bIns="0">{fit}</a:bodyPr><a:p><a:r><a:rPr sz="4000"/><a:t>Size</a:t></a:r></a:p></p:txBody></p:sp>"#,
+            i + 2,
+            if i >= 3 { 12700 } else { 381000 }
+        );
+    }
+    xml += r#"<p:sp><p:nvSpPr><p:cNvPr id="7" name="list"><a:hlinkClick action="ppaction://hlinkshowjump?jump=nextslide"/></p:cNvPr></p:nvSpPr>
+        <p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="5080000" cy="5080000"/></a:xfrm></p:spPr>
+        <p:txBody><a:bodyPr anchor="ctr"/><a:lstStyle><a:lvl1pPr><a:buChar char="-"/></a:lvl1pPr>
+        <a:lvl2pPr><a:buChar char="*"/></a:lvl2pPr></a:lstStyle><a:p><a:pPr><a:buAutoNum type="romanUcPeriod" startAt="4"/></a:pPr><a:r><a:t>item</a:t></a:r></a:p>
+        <a:p><a:pPr lvl="1"/><a:r><a:t>child</a:t></a:r></a:p>
+        <a:p><a:pPr><a:buAutoNum type="romanUcPeriod"/></a:pPr><a:r><a:t>item</a:t></a:r></a:p>
+        <a:p><a:pPr><a:buNone/></a:pPr><a:r><a:t>plain</a:t></a:r></a:p></p:txBody></p:sp>"#;
+    let d = synthetic(&xml, |_| {});
+    let s = SlideScene::build(&d, 256, &mut FontSystem::new()).unwrap();
+    assert_eq!(
+        runs(&s).take(5).map(|r| r.size_pt).collect::<Vec<_>>(),
+        [40., 20., 40., 20., 20.]
+    );
+    assert_eq!(
+        s.overflows.iter().map(|o| o.shape_id).collect::<Vec<_>>(),
+        [2, 5, 6]
+    );
+    assert!(
+        (s.overflows[0].content_height_pt / 2. - s.overflows[1].content_height_pt).abs() < 0.01
+    );
+    assert!(
+        (s.overflows[1].content_height_pt * 0.8 - s.overflows[2].content_height_pt).abs() < 0.01
+    );
+    assert!(
+        matches!(&s.links[0].target,HyperlinkAction::Builtin(target) if target.ends_with("nextslide"))
+    );
+    let list: String = runs(&s).skip(5).map(|r| r.text.as_str()).collect();
+    assert_eq!(list, "IV. item* childV. itemplain");
+    let audit = SlideAudit::run(&d).unwrap();
+    assert_eq!(
+        audit
+            .findings
+            .iter()
+            .filter(|f| f.check == "text_overflow")
+            .map(|f| f.shape_id)
+            .collect::<Vec<_>>(),
+        [Some(2), Some(5), Some(6)]
+    );
+}
+
+#[test]
+fn backgrounds_and_transformed_clipping() {
+    use bitefoundry_pixel_ui::PixelSurface;
+    let deck = synthetic("", |p| {
+        let mut pix = tiny_skia::Pixmap::new(2, 2).unwrap();
+        pix.fill(tiny_skia::Color::from_rgba8(20, 60, 125, 255));
+        p.stage("ppt/media/bg.png", pix.encode_png().unwrap());
+        let rel_id = p
+            .ensure_rel(SLIDE, REL_IMAGE, "../media/bg.png", false)
+            .unwrap();
+        shapes::set_slide_background(p, SLIDE, &FillSpec::Blip { rel_id, crop: None }).unwrap();
+    });
+    let mut fonts = FontSystem::new();
+    let pixels = render(&deck, &mut fonts);
+    assert_eq!(pixel(&pixels, 400, 320), [20, 60, 125, 255]);
+    let edit = PptxEdit::SetSlideBackground {
+        slide_id: 256,
+        fill: FillSpec::Gradient {
+            stops: vec![
+                (0, ColorSpec::Srgb([255, 0, 0], vec![])),
+                (100000, ColorSpec::Srgb([0, 0, 255], vec![])),
+            ],
+            angle_60k: Some(0),
+            path: None,
+        },
+    };
+    let d = patch(
+        &deck,
+        &deck.apply_edits(&[edit], &Default::default()).unwrap().0,
+    );
+    let mut scene = SlideScene::build(&d, 256, &mut fonts).unwrap();
+    scene.ops.extend([
+        SceneOp::PushClip([0., 0., 180., 100.]),
+        SceneOp::PushTransform([0., 1., -1., 0., 140., 20.]),
+        SceneOp::PushClip([0., 0., 120., 60.]),
+        SceneOp::FillPath {
+            path: geom_paths::preset_geom_path("rect", &[], 180., 180.),
+            fill: SceneFill::Solid([0, 255, 0, 255]),
+            even_odd: false,
+        },
+        SceneOp::PopClip,
+        SceneOp::PopTransform,
+        SceneOp::PopClip,
+    ]);
+    let mut data = vec![0; 960 * 540 * 4];
+    render_scene_to_surface(
+        &scene,
+        &d,
+        1,
+        &mut MediaCache::new(),
+        &mut fonts,
+        &mut SwashCache::new(),
+        &mut PixelSurface::new(&mut data, 960, 540),
+        [60., 30., 480., 270.],
+    );
+    assert_eq!(pixel(&data, 20, 20), [0; 4]);
+    assert_eq!(pixel(&data, 120, 60), [0, 255, 0, 255]);
+    assert_eq!(pixel(&data, 120, 90)[1], 0);
+    assert!(pixel(&data, 80, 80)[0] > pixel(&data, 500, 80)[0]);
+}
+
+#[test]
+fn custom_paths_and_presets() {
+    use geom_paths::*;
+    let path=custom_geom_paths(&[r#"<a:path w="10" h="20"><a:moveTo><a:pt x="1" y="2"/></a:moveTo><a:lnTo><a:pt x="3" y="4"/></a:lnTo><a:quadBezTo><a:pt x="5" y="6"/><a:pt x="7" y="8"/></a:quadBezTo><a:close/></a:path>"#.into()],100.,100.);
+    assert_eq!(
+        path,
+        [
+            PathCmd::MoveTo(10., 10.),
+            PathCmd::LineTo(30., 20.),
+            PathCmd::QuadTo(50., 30., 70., 40.),
+            PathCmd::Close
+        ]
+    );
+    for name in [
+        "ellipse",
+        "triangle",
+        "rtTriangle",
+        "diamond",
+        "parallelogram",
+        "trapezoid",
+        "pentagon",
+        "hexagon",
+        "octagon",
+        "chevron",
+        "homePlate",
+        "plus",
+        "star5",
+        "leftRightArrow",
+        "upDownArrow",
+        "curvedConnector5",
+        "wedgeRoundRectCallout",
+    ] {
+        let path = preset_geom_path(name, &[], 120., 70.);
+        assert_ne!(path, preset_geom_path("rect", &[], 120., 70.));
+        assert!(to_tiny_skia_path(&path).is_some());
+    }
+}
