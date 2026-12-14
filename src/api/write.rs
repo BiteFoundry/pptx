@@ -1,12 +1,15 @@
 use crate::{
     audit::plain,
+    export::{self, ExportOptions},
+    index,
     ops::{self, bad, PathScope, Result},
     session::{DeckSession, SaveOptions},
 };
 use bitefoundry_pptx::{
-    ChartEditPayload, ChartGrouping, ChartKind, ChartSeriesData, ColorSpec, EditOptions, FillSpec,
-    HyperlinkAction, PptxDeck, PptxEdit, ShapeGeom, ShapeKind, ShapeNode, TextBody, TextParagraph,
-    TextRun, TextStyle, Transform2D,
+    tables, ChartEditPayload, ChartGrouping, ChartKind, ChartSeriesData, ColorSpec, CommentAnchor,
+    EditOptions, FillSpec, HyperlinkAction, PptxDeck, PptxEdit, SectionInfo, ShapeGeom, ShapeKind,
+    ShapeNode, TableCell, TableData, TableRow, TextBody, TextParagraph, TextRun, TextStyle,
+    Transform2D,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -138,42 +141,42 @@ fn shape(scope: &PathScope, deck: &PptxDeck, action: &str, a: &Value) -> Result<
             }
         }
         _ => {
-            let mut s = if action == "update" {
-                existing()?
-            } else {
-                let kind = if action == "connector" {
-                    let connection = |k: &str| a[k].as_u64().map(|id| (id as u32, 0));
-                    ShapeKind::Connector {
-                        geom: None,
-                        line: Some(Box::new(bitefoundry_pptx::LineSpec {
-                            fill: fill(a["color"].as_str().unwrap_or("000000"))?,
-                            width_emu: Some(12700),
-                            ..Default::default()
-                        })),
-                        start_cxn: connection("start_id"),
-                        end_cxn: connection("end_id"),
-                    }
+            let mut s =
+                if action == "update" || (action == "connector" && a.get("shape_id").is_some()) {
+                    existing()?
                 } else {
-                    ShapeKind::Shape {
-                        geom: None,
-                        fill: FillSpec::None,
-                        line: None,
-                        shadow: None,
-                        text: None,
+                    let kind = if action == "connector" {
+                        ShapeKind::Connector {
+                            geom: None,
+                            line: Some(Box::new(bitefoundry_pptx::LineSpec {
+                                fill: fill(a["color"].as_str().unwrap_or("000000"))?,
+                                width_emu: Some(12700),
+                                ..Default::default()
+                            })),
+                            start_cxn: None,
+                            end_cxn: None,
+                        }
+                    } else {
+                        ShapeKind::Shape {
+                            geom: None,
+                            fill: FillSpec::None,
+                            line: None,
+                            shadow: None,
+                            text: None,
+                        }
+                    };
+                    ShapeNode {
+                        id: 0,
+                        name: "Shape".into(),
+                        alt_desc: None,
+                        alt_title: None,
+                        placeholder: None,
+                        raw_xfrm: Some(xfrm()?),
+                        effective_xfrm: None,
+                        xml_span: Default::default(),
+                        kind,
                     }
                 };
-                ShapeNode {
-                    id: 0,
-                    name: "Shape".into(),
-                    alt_desc: None,
-                    alt_title: None,
-                    placeholder: None,
-                    raw_xfrm: Some(xfrm()?),
-                    effective_xfrm: None,
-                    xml_span: Default::default(),
-                    kind,
-                }
-            };
             if let Some(v) = a["name"].as_str() {
                 s.name = v.into()
             }
@@ -206,10 +209,25 @@ fn shape(scope: &PathScope, deck: &PptxDeck, action: &str, a: &Value) -> Result<
                     *text = Some(Box::new(body(a)?))
                 }
             }
+            if action == "connector" {
+                let ShapeKind::Connector {
+                    start_cxn, end_cxn, ..
+                } = &mut s.kind
+                else {
+                    return Err(bad("expected a connector"));
+                };
+                let connection = |key: &str, site: &str| {
+                    a[key]
+                        .as_u64()
+                        .map(|id| (id as u32, a[site].as_u64().unwrap_or(0) as u32))
+                };
+                *start_cxn = connection("start_id", "start_site");
+                *end_cxn = connection("end_id", "end_site");
+            }
             let shape = Box::new(s);
             match action {
                 "add" => AddShape { slide_id, shape },
-                "connector" => AddConnector { slide_id, shape },
+                "connector" if a.get("shape_id").is_none() => AddConnector { slide_id, shape },
                 _ if matches!(shape.kind, ShapeKind::Connector { .. }) => {
                     UpdateConnector { slide_id, shape }
                 }
@@ -227,7 +245,7 @@ fn chart(deck: &PptxDeck, action: &str, a: &Value) -> Result<PptxEdit> {
             shape_id: get(a, "shape_id")?,
         });
     }
-    let shape_id = get(a, "shape_id")?;
+    let shape_id: Option<u32> = get(a, "shape_id")?;
     let kind = a["kind"].as_str().map(|k| match k {
         "bar" => ChartKind::Bar,
         "line" => ChartKind::Line,
@@ -293,6 +311,138 @@ fn chart(deck: &PptxDeck, action: &str, a: &Value) -> Result<PptxEdit> {
         shape_id,
         xfrm,
         payload,
+    })
+}
+
+fn align(deck: &PptxDeck, a: &Value) -> Result<Vec<PptxEdit>> {
+    let slide_id = get(a, "slide_id")?;
+    let action = a["action"].as_str().unwrap();
+    let horizontal = matches!(action, "left" | "center" | "right" | "distribute-h" | "h");
+    let mut ids = get::<Vec<u32>>(a, "shape_ids")?;
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.len() < 2 {
+        return Err(bad("select at least two shapes"));
+    }
+    let shapes = deck.shapes(slide_id)?;
+    let mut items = Vec::new();
+    for id in ids {
+        let t = shapes
+            .iter()
+            .find(|s| s.id == id)
+            .and_then(|s| s.raw_xfrm.or(s.effective_xfrm))
+            .ok_or_else(|| bad(format!("missing top-level shape bounds for {id}")))?;
+        let (start, size) = if horizontal {
+            (t.off_x, t.ext_cx)
+        } else {
+            (t.off_y, t.ext_cy)
+        };
+        items.push((i128::from(start), i128::from(size), id, t));
+    }
+    items.sort_by_key(|s| s.0);
+    let first = items[0].0;
+    let last = items.iter().map(|s| s.0 + s.1).max().unwrap();
+    let gaps = (items.len() - 1) as i128;
+    let space = last - first - items.iter().map(|s| s.1).sum::<i128>();
+    let mut cursor = first;
+    let mut edits = vec![];
+    for (i, (_, size, shape_id, mut xfrm)) in items.into_iter().enumerate() {
+        let position = match action {
+            "left" | "top" => first,
+            "center" | "middle" => first + (last - first - size) / 2,
+            "right" | "bottom" => last - size,
+            _ => cursor + space * i as i128 / gaps,
+        };
+        cursor += size;
+        let position = i64::try_from(position).map_err(bad)?;
+        if horizontal {
+            xfrm.off_x = position
+        } else {
+            xfrm.off_y = position
+        }
+        edits.push(PptxEdit::MoveResizeRotateShape {
+            slide_id,
+            shape_id,
+            xfrm,
+        });
+    }
+    Ok(edits)
+}
+
+fn table(deck: &PptxDeck, action: &str, a: &Value) -> Result<PptxEdit> {
+    let slide_id = get(a, "slide_id")?;
+    let shape_id: Option<u32> = get(a, "shape_id")?;
+    let xfrm = if shape_id.is_none() {
+        Some(transform(a, None)?)
+    } else {
+        None
+    };
+    let table = if matches!(action, "" | "set") {
+        let rows: Vec<Vec<String>> = get(a, "rows")?;
+        let cols = rows.first().map_or(0, Vec::len);
+        if cols == 0 || rows.iter().any(|r| r.len() != cols) {
+            return Err(bad("expected a non-empty rectangular table"));
+        }
+        let width = xfrm.map_or(3_000_000, |t| t.ext_cx) / cols as i64;
+        let height = xfrm.map_or(1_000_000, |t| t.ext_cy) / rows.len() as i64;
+        let mut table = TableData {
+            cols_emu: vec![width; cols],
+            ..Default::default()
+        };
+        for row in rows {
+            let mut cells = vec![];
+            for text in row {
+                cells.push(TableCell {
+                    text: body(&json!({"text":text}))?,
+                    ..Default::default()
+                });
+            }
+            table.rows.push(TableRow {
+                height_emu: height,
+                cells,
+            });
+        }
+        table
+    } else {
+        let mut t = deck
+            .tables(slide_id)?
+            .into_iter()
+            .find(|(id, _)| Some(*id) == shape_id)
+            .ok_or_else(|| bad("table shape_id not found"))?
+            .1;
+        let row = || get::<usize>(a, "row");
+        let col = || get::<usize>(a, "col");
+        let index = || get(a, "index");
+        match action {
+            "insert-row" => tables::insert_row(&mut t, index()?, 500_000)?,
+            "delete-row" => tables::delete_row(&mut t, index()?)?,
+            "insert-col" => tables::insert_col(&mut t, index()?, 1_000_000)?,
+            "delete-col" => tables::delete_col(&mut t, index()?)?,
+            "merge" => tables::merge_cells(
+                &mut t,
+                row()?,
+                col()?,
+                get(a, "row_span")?,
+                get(a, "col_span")?,
+            )?,
+            "unmerge" => tables::unmerge_cells(&mut t, row()?, col()?)?,
+            "set-cell" => {
+                let col = col()?;
+                t.rows
+                    .get_mut(row()?)
+                    .and_then(|r| r.cells.get_mut(col))
+                    .ok_or_else(|| bad("cell out of bounds"))?
+                    .text = body(a)?;
+            }
+            _ => return Err(bad("unknown table action")),
+        }
+        t
+    };
+    Ok(PptxEdit::SetTable {
+        slide_id,
+        shape_id,
+        xfrm,
+        table,
     })
 }
 
@@ -364,9 +514,51 @@ fn plan(
             slide_id: slide()?,
             layout_part: get(a, "layout_part")?,
         },
-        ("slide", "transition") => SetTransition {
+        ("slide", "transition") | ("transition", _) => SetTransition {
             slide_id: slide()?,
             transition: get(a, "transition")?,
+        },
+        ("group", _) => return shape(scope, deck, action, a),
+        ("connector" | "picture", _) => return shape(scope, deck, name, a),
+        ("table", _) => return table(deck, action, a),
+        ("comment", "add") => AddComment {
+            slide_id: slide()?,
+            author: get(a, "author")?,
+            text: get(a, "text")?,
+            anchor: get::<Option<u32>>(a, "shape_id")?
+                .map_or(CommentAnchor::Slide, CommentAnchor::Shape),
+        },
+        ("comment", "reply") => ReplyComment {
+            slide_id: slide()?,
+            id: get(a, "id")?,
+            author: get(a, "author")?,
+            text: get(a, "text")?,
+        },
+        ("comment", "resolve") => ResolveComment {
+            slide_id: slide()?,
+            id: get(a, "id")?,
+            resolved: a["resolved"].as_bool().unwrap_or(true),
+        },
+        ("comment", "delete") => DeleteComment {
+            slide_id: slide()?,
+            id: get(a, "id")?,
+        },
+        ("section", "upsert") => UpsertSection(SectionInfo {
+            id: get(a, "id")?,
+            name: get(a, "name")?,
+            slide_ids: get(a, "slide_ids")?,
+        }),
+        ("section", "delete") => DeleteSection { id: get(a, "id")? },
+        ("theme", _) => ApplyTheme {
+            master_part: get(a, "master_part")?,
+            theme_xml: get(a, "theme_xml")?,
+        },
+        ("sanitize", _) => Sanitize {
+            doc_props: a["doc_props"] == true,
+            thumbnail: a["thumbnail"] == true,
+            comments: a["comments"] == true,
+            notes: a["notes"] == true,
+            hidden_slides: a["hidden_slides"] == true,
         },
         ("shape", _) => return shape(scope, deck, action, a),
         ("chart", _) => return chart(deck, action, a),
@@ -375,11 +567,11 @@ fn plan(
             shape_id: shape_id()?,
             text: body(a)?,
         },
-        ("text", "replace") => ReplaceText {
+        ("text", "replace") | ("replace", _) => ReplaceText {
             find: get(a, "find")?,
             replace: get(a, "replace")?,
         },
-        ("text", "hyperlink") => {
+        ("text", "hyperlink") | ("hyperlink", _) => {
             let action = match (get(a, "url")?, get(a, "target_slide_id")?) {
                 (Some(url), None) => Some(HyperlinkAction::External(url)),
                 (None, Some(target_slide_id)) => Some(HyperlinkAction::SlideJump {
@@ -415,34 +607,74 @@ fn plan(
 }
 
 pub fn run(scope: &PathScope, path: &Path, name: &str, a: &Value) -> Result<Value> {
-    let pending = |op: &str| {
-        !matches!(
-            op,
-            "new" | "edit" | "slide" | "shape" | "text" | "notes" | "chart" | "fill"
-        )
-    };
-    if pending(name)
-        || a["edits"].as_array().is_some_and(|edits| {
-            edits
-                .iter()
-                .any(|item| pending(item["op"].as_str().unwrap()))
-        })
-    {
-        return Err(bad("pending Wave 3 implementation"));
+    if matches!(name, "sanitize" | "print") && a["confirm"] != true {
+        return Err(bad(format!("{name} requires confirm: true")));
     }
-    let mut session = if name == "new" {
+    if name == "index" {
+        if !path.is_dir() {
+            return Err(bad("index path must be a directory"));
+        }
+        let mut db = index::open_index_rw(&index::default_db_path())?;
+        return Ok(json!(index::index_root(&mut db, path)?));
+    }
+    let mut session = if name == "new" || (name == "import-markdown" && !path.try_exists()?) {
         DeckSession::blank()?
     } else {
         DeckSession::open(path)?
     };
+    if matches!(name, "export" | "print") {
+        let options = ExportOptions {
+            dpi: a["dpi"].as_u64().map_or(150, |n| n as u32),
+            layout: get::<Option<_>>(a, "layout")?.unwrap_or_default(),
+            slide_ids: get(a, "slide_ids")?,
+            overwrite: a["overwrite"] == true,
+        };
+        let deck = session.deck();
+        if name == "print" {
+            let _pdf = export::print_deck_pdf(deck, &options)?;
+            return Ok(json!({"printed":true}));
+        }
+        let out = a["output_path"]
+            .as_str()
+            .map(|s| scope.resolve(s))
+            .transpose()?;
+        let dest = || out.as_deref().ok_or_else(|| bad("missing output_path"));
+        return match a["format"].as_str() {
+            Some("pdf") => Ok(json!(export::export_pdf(deck, dest()?, &options)?)),
+            Some("png") => Ok(json!(export::export_pngs(deck, dest()?, &options)?)),
+            _ => Ok(json!(export::export_markdown(
+                deck,
+                out.as_deref(),
+                &options
+            )?)),
+        };
+    }
     let opts = EditOptions {
         strip_signatures: a["strip_signatures"] == true,
         strip_macros: a["strip_macros"] == true,
         force_unprotect: a["force_unprotect"] == true,
     };
     let mut apply = |op: &str, item: &Value| -> Result<()> {
-        let edit = plan(scope, session.deck(), op, item, a["confirm"] == true)?;
-        session.apply_edits(&[edit], &opts)?;
+        let deck = session.deck();
+        let mut edits = match op {
+            "align" => align(deck, item)?,
+            "import-markdown" => {
+                let markdown = match (item["markdown"].as_str(), item["markdown_path"].as_str()) {
+                    (Some(text), None) => text.to_owned(),
+                    (None, Some(raw)) => fs::read_to_string(scope.resolve(raw)?)?,
+                    _ => return Err(bad("choose markdown or markdown_path")),
+                };
+                export::import_markdown_edits(deck, &markdown)?
+            }
+            _ => vec![plan(scope, deck, op, item, a["confirm"] == true)?],
+        };
+        if matches!(op, "picture" | "table")
+            && item.get("shape_id").is_some()
+            && item.get("xfrm").is_some()
+        {
+            edits.push(shape(scope, deck, "move", item)?);
+        }
+        session.apply_edits(&edits, &opts)?;
         Ok(())
     };
     if name == "edit" {

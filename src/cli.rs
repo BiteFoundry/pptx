@@ -93,13 +93,17 @@ impl CommandFactory for Cli {
                             .value_parser(clap::value_parser!(u16)),
                     ),
             );
+        let read_only = std::env::args_os().any(|arg| arg == "--read-only");
         for (i, s) in SPECS.iter().enumerate() {
-            let mut sub = Command::new(s.name).about(s.description).arg(
-                Arg::new("args")
-                    .long("args")
-                    .value_name("JSON")
-                    .help("Tool arguments as one JSON object"),
-            );
+            let mut sub = Command::new(s.name)
+                .hide(read_only && s.method == Method::Write)
+                .about(s.description)
+                .arg(
+                    Arg::new("args")
+                        .long("args")
+                        .value_name("JSON")
+                        .help("Tool arguments as one JSON object"),
+                );
             for field in fields(s) {
                 let k = field.trim_end_matches('?');
                 let mut arg = Arg::new(k);
@@ -196,11 +200,7 @@ pub async fn run(cli: ArgMatches) -> Result<()> {
             if args.get(&key).is_some() {
                 bail!("duplicate argument {key}")
             }
-            args[&key] = if api::TOOLS[i].input_schema["properties"][&key]["type"] == "string" {
-                json!(raw)
-            } else {
-                serde_json::from_str(raw)?
-            };
+            args[&key] = api::parse_field(&api::TOOLS[i].input_schema, &key, raw)?;
         }
     }
     let out = api::execute(&PathScope::new(root)?, name, &args, max)?;

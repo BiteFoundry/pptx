@@ -105,15 +105,12 @@ async fn http_get(
 ) -> Reply {
     let Query(pairs) = query.map_err(|e| ApiError::bad_request(e.body_text()))?;
     let mut args = serde_json::Map::new();
+    let tool = api::TOOLS
+        .iter()
+        .find(|tool| tool.name.strip_prefix("pptx_") == route.as_str().strip_prefix("/api/"))
+        .unwrap();
     for (k, v) in pairs {
-        let value = if matches!(k.as_str(), "offset" | "slide_id" | "char_offset") {
-            Value::from(
-                v.parse::<usize>()
-                    .map_err(|_| ApiError::bad_request("invalid integer"))?,
-            )
-        } else {
-            Value::String(v)
-        };
+        let value = api::parse_field(&tool.input_schema, &k, &v).map_err(ApiError::from)?;
         if args.insert(k, value).is_some() {
             return Err(ApiError::bad_request("duplicate parameter"));
         }

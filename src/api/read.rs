@@ -1,9 +1,13 @@
 use crate::{
     audit::{plain, SlideAudit},
+    index,
     ops::{bad, OpsError, Result},
     session::DeckSession,
 };
-use bitefoundry_pptx::{GraphicFrameKind, ShapeKind, ShapeNode};
+use bitefoundry_pptx::{
+    media::sniff_image, CommentEntry, CommentFormat, GraphicFrameKind, PptxDeck, ShapeKind,
+    ShapeNode, SlideInfo, Theme, WorkingParts,
+};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -37,9 +41,215 @@ fn shape(s: &ShapeNode) -> Value {
     v
 }
 
+fn comment(c: &CommentEntry, slide_id: u32) -> Value {
+    let mut v = json!(c);
+    v["slide_id"] = json!(slide_id);
+    v["format"] = json!(match c.format {
+        CommentFormat::Legacy => "legacy",
+        CommentFormat::Modern365 => "modern365",
+    });
+    v["replies"] = Value::Array(
+        c.replies
+            .iter()
+            .map(|reply| comment(reply, slide_id))
+            .collect(),
+    );
+    v
+}
+
+fn media(deck: &PptxDeck) -> Result<Value> {
+    let parts = WorkingParts::new(deck.package());
+    let mut references = std::collections::BTreeMap::<String, Vec<u32>>::new();
+    for slide in deck.slides() {
+        for rel in parts
+            .read_rels(&slide.part_path)?
+            .into_iter()
+            .filter(|r| !r.is_external())
+        {
+            let mut path: Vec<_> = slide.part_path.split('/').collect();
+            path.pop();
+            if rel.target.starts_with('/') {
+                path.clear()
+            }
+            for part in rel.target.split('/') {
+                match part {
+                    "" | "." => {}
+                    ".." => {
+                        path.pop();
+                    }
+                    name => path.push(name),
+                }
+            }
+            let ids = references.entry(path.join("/")).or_default();
+            if ids.last() != Some(&slide.slide_id) {
+                ids.push(slide.slide_id)
+            }
+        }
+    }
+    let mut media = vec![];
+    for part in deck
+        .package()
+        .entry_names()
+        .iter()
+        .filter(|p| p.starts_with("ppt/media/"))
+    {
+        let image = sniff_image(&parts.read(part)?);
+        media.push(json!({"part_path":part,"mime":image.map(|i|i.mime),"width":image.map(|i|i.width),
+            "height":image.map(|i|i.height),"slide_ids":references.remove(part).unwrap_or_default()}));
+    }
+    Ok(json!({"media":media}))
+}
+
+fn themes(deck: &PptxDeck) -> Result<Value> {
+    let mut themes = vec![];
+    for master in deck.masters() {
+        let Some(part) = &master.theme_part else {
+            continue;
+        };
+        let theme = Theme::parse(&deck.package().read_part_xml_utf8(part).map_err(bad)?)?;
+        let colors: Value = theme
+            .colors
+            .into_iter()
+            .map(|(key, c)| (key, json!(format!("{:02X}{:02X}{:02X}", c.r, c.g, c.b))))
+            .collect();
+        themes.push(json!({"master_part":master.part_path,"theme_part":part,"name":theme.name,"colors":colors,"fonts":theme.fonts}));
+    }
+    Ok(json!({"themes":themes}))
+}
+
+// Lowercasing can change UTF-8 lengths. Keep byte spans in the original text.
+fn spans(text: &str, query: &str, sensitive: bool) -> Vec<(usize, usize)> {
+    if sensitive || text.is_ascii() {
+        let haystack = if sensitive {
+            text.to_owned()
+        } else {
+            text.to_ascii_lowercase()
+        };
+        return haystack
+            .match_indices(query)
+            .map(|(i, m)| (i, i + m.len()))
+            .collect();
+    }
+    let mut folded = String::new();
+    let mut offsets = Vec::new();
+    for (i, c) in text.char_indices() {
+        folded.extend(c.to_lowercase());
+        offsets.resize(folded.len(), i);
+    }
+    offsets.push(text.len());
+    folded
+        .match_indices(query)
+        .map(|(i, m)| {
+            let last = offsets[i + m.len() - 1];
+            (
+                offsets[i],
+                last + text[last..].chars().next().unwrap().len_utf8(),
+            )
+        })
+        .collect()
+}
+
+fn find(
+    deck: &PptxDeck,
+    slides: &[&SlideInfo],
+    a: &Value,
+    offset: usize,
+    limit: usize,
+) -> Result<Value> {
+    let sensitive = a["case_sensitive"] == true;
+    let query = a["query"].as_str().unwrap();
+    if query.is_empty() {
+        return Err(bad("empty query"));
+    }
+    let needle = if sensitive {
+        query.into()
+    } else {
+        query
+            .chars()
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
+    let mut hits = vec![];
+    let mut total = 0;
+    for slide in slides {
+        for source in index::sources(deck, slide.slide_id)? {
+            for (start, end) in spans(&source.text, &needle, sensitive) {
+                if total >= offset && hits.len() < limit {
+                    hits.push(json!({"slide_id":slide.slide_id,"slide_index":slide.index,"shape_id":source.shape_id,
+                    "source_kind":source.kind,"start_byte":start,"end_byte":end,"text":&source.text[start..end],
+                    "snippet":bitefoundry_sqlite::build_contextual_snippet(&source.text,query,160)}));
+                }
+                total += 1;
+            }
+        }
+    }
+    let next = offset + hits.len();
+    Ok(json!({"hits":hits,"total":total,"next_offset":(limit>0 && next<total).then_some(next)}))
+}
+
+fn preview(
+    deck: &PptxDeck,
+    slide: &SlideInfo,
+    dpi: u64,
+    offset: usize,
+    limit: usize,
+    max: usize,
+) -> Result<Value> {
+    let shapes = deck.shapes(slide.slide_id)?;
+    let excerpt = |s: &str| s.chars().take(160).collect::<String>();
+    let size = &deck.summary().slide_size;
+    let pixels = |emu: i64| {
+        (emu as f64 * dpi as f64 / bitefoundry_pptx::media::EMU_PER_INCH as f64).round() as u64
+    };
+    let mut page = json!({"dpi":dpi,"width_px":pixels(size.cx_emu),"height_px":pixels(size.cy_emu),"slide_id":slide.slide_id,"index":slide.index,"title":slide.title.as_deref().map(excerpt),
+        "hidden":slide.hidden,"slide_size":deck.summary().slide_size,"shape_count":shapes.len(),"shapes":[],"next_offset":null});
+    let mut used = page.to_string().chars().count() + 16;
+    for (i, s) in shapes.iter().enumerate().skip(offset).take(limit) {
+        let (kind, text) = match &s.kind {
+            ShapeKind::Shape { text, .. } => ("shape", text.as_deref().map(|t| excerpt(&plain(t)))),
+            ShapeKind::Group { .. } => ("group", None),
+            ShapeKind::Picture { .. } => ("picture", None),
+            ShapeKind::Connector { .. } => ("connector", None),
+            ShapeKind::GraphicFrame(GraphicFrameKind::Table(t)) => (
+                "table",
+                t.rows
+                    .first()
+                    .and_then(|r| r.cells.first())
+                    .map(|c| excerpt(&plain(&c.text))),
+            ),
+            ShapeKind::GraphicFrame(GraphicFrameKind::Chart(c)) => {
+                ("chart", c.title.as_deref().map(excerpt))
+            }
+            _ => ("graphic", None),
+        };
+        let item = json!({"shape_id":s.id,"name":excerpt(&s.name),"kind":kind,"bounds":s.effective_xfrm.or(s.raw_xfrm),"text":text});
+        used += item.to_string().chars().count() + 1;
+        if used > max {
+            if offset == i {
+                return Err(bad("raise --max-output-chars for a shape"));
+            }
+            break;
+        }
+        page["shapes"].as_array_mut().unwrap().push(item);
+        page["next_offset"] = json!((i + 1 < shapes.len()).then_some(i + 1));
+    }
+    Ok(page)
+}
+
 pub fn run(path: &Path, name: &str, a: &Value, max: usize) -> Result<Value> {
-    if !matches!(name, "info" | "outline" | "get" | "audit") {
-        return Err(bad("pending Wave 3 implementation"));
+    let offset = a["offset"].as_u64().unwrap_or(0) as usize;
+    let limit = a["limit"].as_u64().unwrap_or(50) as usize;
+    if name == "search" {
+        let Some(db) = index::open_index_ro(&index::default_db_path())? else {
+            return Ok(json!(index::SearchPage::default()));
+        };
+        return Ok(json!(index::search(
+            &db,
+            path,
+            a["query"].as_str().unwrap(),
+            offset,
+            limit
+        )?));
     }
     let session = DeckSession::open(path)?;
     let deck = session.deck();
@@ -50,6 +260,12 @@ pub fn run(path: &Path, name: &str, a: &Value, max: usize) -> Result<Value> {
                 json!({"slides":deck.slides(),"layouts":deck.layouts().iter().map(|l|json!({"name":l.name,"part":l.part_path})).collect::<Vec<_>>()}),
             )
         }
+        "list-layouts" => return Ok(json!({"masters":deck.masters(),"layouts":deck.layouts()})),
+        "list-themes" => return themes(deck),
+        "list-sections" => {
+            return Ok(json!({"sections":deck.sections(),"custom_shows":deck.custom_shows()}))
+        }
+        "list-media" => return media(deck),
         "audit" => return Ok(json!(SlideAudit::run(deck)?)),
         _ => {}
     }
@@ -62,7 +278,42 @@ pub fn run(path: &Path, name: &str, a: &Value, max: usize) -> Result<Value> {
     if filter.is_some() && slides.is_empty() {
         return Err(OpsError::NotFound("slide not found".into()));
     }
-    let offset = a["offset"].as_u64().unwrap_or(0) as usize;
+    match name {
+        "find" => return find(deck, &slides, a, offset, limit),
+        "slide-preview" => {
+            return preview(
+                deck,
+                slides[0],
+                a["dpi"].as_u64().unwrap_or(150),
+                offset,
+                limit,
+                max,
+            )
+        }
+        "list-charts" => {
+            let mut charts = vec![];
+            for slide in slides {
+                for chart in deck.charts(slide.slide_id)? {
+                    let mut v = json!(chart);
+                    v["slide_id"] = json!(slide.slide_id);
+                    charts.push(v);
+                }
+            }
+            return Ok(json!({"charts":charts}));
+        }
+        "list-comments" => {
+            let mut comments = vec![];
+            for slide in slides {
+                comments.extend(
+                    deck.comments(slide.slide_id)?
+                        .iter()
+                        .map(|c| comment(c, slide.slide_id)),
+                );
+            }
+            return Ok(json!({"comments":comments}));
+        }
+        _ => {}
+    }
     let mut page = json!({"slides":[],"next_offset":null});
     let mut used = 0;
     for (i, s) in slides.iter().enumerate().skip(offset) {
