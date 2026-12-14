@@ -1,7 +1,7 @@
 //! Full-screen playback. Pointer movement only changes the canvas overlay.
 use super::{SlideshowState, StudioApp, StudioFrameView, SLOT_CANVAS, SLOT_KITTY_BASES};
 use crate::render::{render_scene_to_surface, MediaCache, SlideScene};
-use bitefoundry_media::{render_halfblocks_rgba, PixelLayerTracker, TerminalImageProtocol};
+use bitefoundry_media::{PixelLayerTracker, TerminalImageProtocol};
 use bitefoundry_pixel_ui::{
     ui_font_px, PixelCompositor, PixelSurface, RegionSpec, StudioPalette, UiFontRole,
 };
@@ -10,7 +10,7 @@ use bitefoundry_tui_chrome::{fill_surface, is_actionable_key, truncate_width};
 use cosmic_text::{Attrs, Buffer, Color as Ink, FontSystem, Metrics, Shaping, SwashCache, Wrap};
 use ratatui::{
     crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind},
-    layout::Rect,
+    layout::{Margin, Rect},
     style::{Color, Style},
     text::{Line, Span},
     Frame,
@@ -33,13 +33,27 @@ pub fn advance_slide(app: &mut StudioApp, delta: isize) -> bool {
     };
     let slides = app.session.deck().slides();
     let index = show.slide_index;
+    if index >= slides.len() {
+        return false;
+    }
     let Some(skip) = delta.unsigned_abs().checked_sub(1) else {
         return false;
     };
     let next = if delta > 0 {
-        slides[index + 1..].iter().filter(|s| !s.hidden).nth(skip)
+        slides
+            .get(index + 1..)
+            .unwrap_or_default()
+            .iter()
+            .filter(|s| !s.hidden)
+            .nth(skip)
     } else {
-        slides[..index].iter().rev().filter(|s| !s.hidden).nth(skip)
+        slides
+            .get(..index)
+            .unwrap_or_default()
+            .iter()
+            .rev()
+            .filter(|s| !s.hidden)
+            .nth(skip)
     };
     let Some(target) = next else { return false };
     jump_to_slide_number(app, target.index + 1)
@@ -89,13 +103,23 @@ pub fn handle_slideshow_key(app: &mut StudioApp, key: KeyEvent) -> SlideshowOutc
         Char(d @ '0'..='9') => {
             if show.jump_digits.len() < 4 {
                 show.jump_digits.push(d);
+                return overlay_changed(show);
             }
             Handled
+        }
+        Backspace if !show.jump_digits.is_empty() => {
+            show.jump_digits.pop();
+            overlay_changed(show)
         }
         Enter if !show.jump_digits.is_empty() => {
             let n = show.jump_digits.parse().unwrap_or_default();
             show.jump_digits.clear();
-            moved(jump_to_slide_number(app, n))
+            show.overlay_dirty = true;
+            if jump_to_slide_number(app, n) {
+                RedrawBase
+            } else {
+                RedrawOverlay
+            }
         }
         Char(' ') | Right | Down | PageDown | Enter => moved(advance_slide(app, 1)),
         Left | Up | PageUp | Backspace => moved(advance_slide(app, -1)),
@@ -122,16 +146,64 @@ pub fn handle_slideshow_key(app: &mut StudioApp, key: KeyEvent) -> SlideshowOutc
             show.laser_trail.clear();
             overlay_changed(show)
         }
-        Char('p' | 'P') => {
+        Char('p' | 'P' | 'h' | 'H') => {
             show.presenter_hud = !show.presenter_hud;
             overlay_changed(show)
         }
-        Esc | Char('q') => {
+        Esc | Char('q' | 'Q') => {
             app.exit_slideshow();
             Exited
         }
         _ => Ignored,
     }
+}
+
+fn jump_link(app: &mut StudioApp, mouse: MouseEvent, area: Rect) -> Option<usize> {
+    let id = app.current_slide_id()?;
+    let viewport = app.viewport;
+    let cell = app.ui.last_cell_px;
+    let text = app.text_ui || app.protocol == TerminalImageProtocol::Halfblock;
+    let scene = app.ensure_scene(id).ok()?;
+    let [x, y] = if text {
+        let slide = super::text_ui::stage(area, scene.width_pt, scene.height_pt, cell)
+            .inner(Margin::new(1, 1));
+        if !slide.contains((mouse.column, mouse.row).into()) {
+            return None;
+        }
+        [
+            (f32::from(mouse.column - slide.x) + 0.5) * scene.width_pt / f32::from(slide.width),
+            (f32::from(mouse.row - slide.y) + 0.5) * scene.height_pt / f32::from(slide.height),
+        ]
+    } else {
+        let px = [
+            (mouse.column as f32 + 0.5) * cell.0 as f32,
+            (mouse.row as f32 + 0.5) * cell.1 as f32,
+        ];
+        viewport.px_to_norm(px)?;
+        viewport.px_to_pt(px)
+    };
+    let target = scene.links.iter().rev().find_map(|link| {
+        let bitefoundry_pptx::HyperlinkAction::SlideJump {
+            target_slide_id, ..
+        } = link.target
+        else {
+            return None;
+        };
+        let [a, b, c, d, tx, ty] = link.transform;
+        let mut point = tiny_skia::Point::from_xy(x, y);
+        tiny_skia::Transform::from_row(a, b, c, d, tx, ty)
+            .invert()?
+            .map_point(&mut point);
+        let [left, top, w, h] = link.rect_pt;
+        ((left..=left + w).contains(&point.x) && (top..=top + h).contains(&point.y))
+            .then_some(target_slide_id)
+    })?;
+    app.session
+        .deck()
+        .slides()
+        .iter()
+        .position(|s| s.slide_id == target)
+        .map(|i| i + 1)
 }
 
 pub fn handle_slideshow_mouse(
@@ -151,7 +223,14 @@ pub fn handle_slideshow_mouse(
         return Ignored;
     }
     match mouse.kind {
-        Down(MouseButton::Left) if !show.laser_on => moved(advance_slide(app, 1)),
+        Down(MouseButton::Left) if !show.laser_on => {
+            if !show.blackout && !show.whiteout {
+                if let Some(n) = jump_link(app, mouse, area) {
+                    return moved(jump_to_slide_number(app, n));
+                }
+            }
+            moved(advance_slide(app, 1))
+        }
         Down(MouseButton::Right) => moved(advance_slide(app, -1)),
         Moved | Drag(_) | Down(MouseButton::Left)
             if show.laser_on && !show.blackout && !show.whiteout =>
@@ -214,6 +293,9 @@ fn blank_color(view: &StudioFrameView<'_>) -> Option<[u8; 4]> {
 // Surface coordinates are local. The half-block surface has one pixel per column.
 fn fitted(surf: &PixelSurface<'_>, w: f32, h: f32) -> [f32; 4] {
     let (width, height) = (surf.width() as f32, surf.height() as f32);
+    if !(w > 0. && h > 0.) {
+        return [0.; 4];
+    }
     let scale = (width / w).min(height / h);
     let (w, h) = (w * scale, h * scale);
     [(width - w) / 2., (height - h) / 2., w, h]
@@ -264,28 +346,43 @@ fn hud(view: &StudioFrameView<'_>, show: &SlideshowState) -> (&'static str, Stri
     let slides = view.deck.slides();
     let next = slides
         .iter()
-        .skip(show.slide_index + 1)
+        .skip(show.slide_index.saturating_add(1))
         .find(|s| !s.hidden)
-        .map(|s| s.title.as_deref().unwrap_or("(Untitled)"))
+        .map(|s| {
+            s.title.as_deref().unwrap_or(if view.ui.ko {
+                "(제목 없음)"
+            } else {
+                "(Untitled)"
+            })
+        })
         .unwrap_or("—");
     let elapsed = show.started_at.elapsed().as_secs();
-    let (warning, label) = if view.ui.ko {
-        ("동일 화면", "다음")
+    let (warning, label, slide) = if view.ui.ko {
+        ("동일 화면", "다음", "슬라이드")
     } else {
-        ("Same screen", "Next")
+        ("Same screen", "Next", "Slide")
     };
     let title = truncate_width(&sanitize_terminal_inline(next), 24);
     let notes = truncate_width(&sanitize_terminal_inline(&view.active_notes), 64);
     (
         warning,
         format!(
-            " Slide {}/{}  {:02}:{:02}  {label} · {title}   {notes}",
-            show.slide_index + 1,
+            " {slide} {}/{}  {:02}:{:02}  {label} · {title}   {notes}",
+            show.slide_index.saturating_add(1),
             slides.len(),
             elapsed / 60,
             elapsed % 60
         ),
     )
+}
+
+fn badge(show: &SlideshowState, ko: bool) -> String {
+    let prompt = if ko {
+        "슬라이드 이동"
+    } else {
+        "Go to slide"
+    };
+    format!(" {prompt}: {}_ ", show.jump_digits)
 }
 
 /// Paint on a fresh canvas overlay after reset_overlays, even for the final clear frame.
@@ -304,25 +401,44 @@ pub fn paint_slideshow_overlay(
     let size = &view.deck.summary().slide_size;
     let rect = fitted(surf, size.cx_emu as f32, size.cy_emu as f32);
     let laser = paint_laser(show, surf, rect);
-    if !show.presenter_hud {
+    if !show.presenter_hud && show.jump_digits.is_empty() {
         return laser;
     }
     let (warning, info) = hud(view, show);
     let px = ui_font_px(view.cell_px, UiFontRole::Secondary, surf.height() as i32).max(1) as f32;
     let height = (px * 2.).min(surf.height() as f32);
     let top = surf.height() as f32 - height;
-    surf.fill_rect([0., top, surf.width() as f32, height], [12, 16, 24, 225]);
+    if show.presenter_hud {
+        surf.fill_rect([0., top, surf.width() as f32, height], [12, 16, 24, 225]);
+    }
     let mut line = Buffer::new_empty(Metrics::new(px, height));
     line.set_wrap(Wrap::None);
     let mut left = px;
-    for (text, pill) in [(warning, true), (info.as_str(), false)] {
+    let jump = badge(show, view.ui.ko);
+    for (text, pill, right) in [
+        (warning, true, false),
+        (info.as_str(), false, false),
+        (jump.as_str(), true, true),
+    ] {
+        if (right && show.jump_digits.is_empty()) || (!right && !show.presenter_hud) {
+            continue;
+        }
         line.set_text(text, &Attrs::new(), Shaping::Advanced, None);
-        let x0 = left as i32;
+        let mut x0 = left as i32;
         if pill {
             line.shape_until_scroll(fonts, false);
             let width = line.layout_runs().next().map_or(0., |r| r.line_w);
+            if right {
+                left = (surf.width() as f32 - width - px).max(0.);
+                x0 = left as i32;
+            }
             surf.fill_rounded_rect(
-                [left * 0.5, top + height * 0.12, width + px, height * 0.76],
+                [
+                    left - px * 0.5,
+                    top + height * 0.12,
+                    width + px,
+                    height * 0.76,
+                ],
                 px * 0.45,
                 [174, 61, 30, 255],
             );
@@ -358,9 +474,17 @@ pub fn render_slideshow_halfblock(
     frame: &mut Frame<'_>,
     view: &StudioFrameView<'_>,
     scene: &SlideScene,
-    media: &mut MediaCache,
-    fonts: &mut FontSystem,
-    swash: &mut SwashCache,
+    _media: &mut MediaCache,
+    _fonts: &mut FontSystem,
+    _swash: &mut SwashCache,
+) {
+    render_slideshow_text(frame, view, scene);
+}
+
+pub fn render_slideshow_text(
+    frame: &mut Frame<'_>,
+    view: &StudioFrameView<'_>,
+    scene: &SlideScene,
 ) {
     let area = frame.area();
     if area.is_empty() {
@@ -375,23 +499,32 @@ pub fn render_slideshow_halfblock(
         fill_surface(frame.buffer_mut(), area, Style::default().bg(bg));
         return;
     }
-    let (w, h) = (u32::from(area.width), u32::from(area.height) * 2);
-    let mut rgba = vec![0; w as usize * h as usize * 4];
-    let mut surf = PixelSurface::new(&mut rgba, w, h);
-    paint_slideshow_base(view, scene, media, fonts, swash, &mut surf);
-    if let Some(show) = &view.ui.slideshow {
-        let rect = fitted(&surf, scene.width_pt, scene.height_pt);
-        paint_laser(show, &mut surf, rect);
+    let Some(show) = &view.ui.slideshow else {
+        return;
+    };
+    let style = Style::default().bg(Color::Black).fg(Color::White);
+    fill_surface(frame.buffer_mut(), area, style);
+    super::text_ui::slide_card(
+        frame.buffer_mut(),
+        view,
+        &mut Default::default(),
+        area,
+        Some(scene),
+    );
+    let card = super::text_ui::stage(area, scene.width_pt, scene.height_pt, view.cell_px)
+        .inner(Margin::new(1, 1));
+    if !card.is_empty() {
+        for &([u, v], _) in &show.laser_trail {
+            let x = card.x + (u * (card.width - 1) as f32).round() as u16;
+            let y = card.y + (v * (card.height - 1) as f32).round() as u16;
+            frame.buffer_mut()[(x, y)]
+                .set_symbol("●")
+                .set_fg(Color::Red);
+        }
     }
-    let lines = render_halfblocks_rgba(&rgba, w, h, area.width, area.height, (0, 0, 0))
-        .expect("tightly packed half-block raster");
-    for (row, line) in area.rows().zip(lines) {
-        frame.buffer_mut().set_line(row.x, row.y, &line, row.width);
-    }
-    if let Some(show) = view.ui.slideshow.as_ref().filter(|s| s.presenter_hud) {
+    let row = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+    if show.presenter_hud {
         let (warning, info) = hud(view, show);
-        let row = Rect::new(area.x, area.bottom() - 1, area.width, 1);
-        let style = Style::default().bg(Color::Black).fg(Color::White);
         fill_surface(frame.buffer_mut(), row, style);
         frame.render_widget(
             Line::from(vec![
@@ -399,6 +532,22 @@ pub fn render_slideshow_halfblock(
                 Span::styled(info, style),
             ]),
             row,
+        );
+    } else {
+        let counter = format!(
+            " {} / {} ",
+            show.slide_index.saturating_add(1),
+            view.deck.slides().len()
+        );
+        frame.render_widget(Line::styled(counter, style).right_aligned(), row);
+    }
+    if !show.jump_digits.is_empty() {
+        let mut badge_row = row;
+        badge_row.y = badge_row.y.saturating_sub(1).max(area.y);
+        frame.render_widget(
+            Line::styled(badge(show, view.ui.ko), view.styles.brand_pill_style(false))
+                .right_aligned(),
+            badge_row,
         );
     }
 }
@@ -453,9 +602,10 @@ mod tests {
             assert_eq!(key(&mut app, Left), RedrawBase);
             assert_eq!(app.current_slide_index(), 1);
         }
-        for c in "00039".chars() {
-            assert_eq!(key(&mut app, Char(c)), Handled);
+        for c in "0003".chars() {
+            assert_eq!(key(&mut app, Char(c)), RedrawOverlay);
         }
+        assert_eq!(key(&mut app, Char('9')), Handled);
         assert_eq!(key(&mut app, Enter), RedrawBase);
         assert_eq!(app.current_slide_index(), 2);
         assert_eq!(
@@ -653,7 +803,12 @@ mod tests {
             Ok(term.backend().buffer().clone())
         };
         let buf = draw(&app)?;
-        assert!(buf.content.iter().all(|c| c.symbol() == "▀"));
+        let text: String = buf.content.iter().map(|c| c.symbol()).collect();
+        assert!(
+            text.contains("1 / 2") && text.replace(' ', "").contains("매출"),
+            "{text}"
+        );
+        assert!(!text.contains("동일 화면"));
         key(&mut app, Char('p'));
         for (ko, warning) in [(false, "Same screen"), (true, "동일 화면")] {
             app.ui.ko = ko;
@@ -669,7 +824,7 @@ mod tests {
             let compact = line.replace(' ', "");
             assert!(compact.contains(&warning.replace(' ', "")));
             assert!(
-                compact.contains("Slide1/2")
+                compact.contains(if ko { "슬라이드1/2" } else { "Slide1/2" })
                     && compact.contains("다음분기계획")
                     && compact.contains("메모")
             );
@@ -681,6 +836,82 @@ mod tests {
                 .iter()
                 .all(|c| c.bg == color && c.symbol() == " "));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn jumps_respect_transformed_links_and_bad_indices() -> anyhow::Result<()> {
+        for text in [false, true] {
+            let mut app = StudioApp::blank(false, text)?;
+            app.protocol = if text {
+                TerminalImageProtocol::Halfblock
+            } else {
+                TerminalImageProtocol::Kitty
+            };
+            app.perform_action(ActionId::NewSlide);
+            app.perform_action(ActionId::NewSlide);
+            let target_slide_id = app.session.deck().slides()[2].slide_id;
+            app.start_slideshow(false);
+            app.prepare_layout(Rect::new(3, 4, 120, 40), (8, 16));
+            app.ensure_scene(app.current_slide_id().unwrap())?;
+            let scene = &mut app.scene.as_mut().unwrap().2;
+            scene.links.push(crate::render::LinkRegion {
+                rect_pt: [0., 0., 100., 100.],
+                transform: [
+                    1.,
+                    0.,
+                    0.,
+                    1.,
+                    scene.width_pt / 2. - 50.,
+                    scene.height_pt / 2. - 50.,
+                ],
+                target: bitefoundry_pptx::HyperlinkAction::SlideJump {
+                    rel_id: "link".into(),
+                    target_slide_id,
+                },
+            });
+            assert_eq!(
+                mouse(&mut app, MouseEventKind::Down(MouseButton::Left)),
+                RedrawBase
+            );
+            assert_eq!(app.current_slide_id(), Some(target_slide_id));
+            app.ui.slideshow.as_mut().unwrap().slide_index = usize::MAX;
+            assert!(!advance_slide(&mut app, 1));
+            assert!(!advance_slide(&mut app, -1));
+            assert_eq!(key(&mut app, Char(if text { 'Q' } else { 'q' })), Exited);
+        }
+        let mut pixels = [0; 16];
+        let surface = PixelSurface::new(&mut pixels, 2, 2);
+        for (w, h) in [(0., 10.), (10., 0.)] {
+            assert_eq!(fitted(&surface, w, h), [0.; 4])
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn live_jump_badge_and_hud_shortcuts() -> anyhow::Result<()> {
+        let mut app = StudioApp::blank(false, true)?;
+        app.start_slideshow(false);
+        for (c, enabled) in [('h', true), ('H', false), ('p', true), ('P', false)] {
+            assert_eq!(key(&mut app, Char(c)), RedrawOverlay);
+            assert_eq!(app.ui.slideshow.as_ref().unwrap().presenter_hud, enabled);
+        }
+        for d in ['1', '2'] {
+            assert_eq!(key(&mut app, Char(d)), RedrawOverlay)
+        }
+        let mut term = Terminal::new(TestBackend::new(80, 24))?;
+        term.draw(|f| app.draw_text(f).unwrap())?;
+        let text: String = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("Go to slide: 12_"));
+        assert_eq!(key(&mut app, Backspace), RedrawOverlay);
+        assert_eq!(key(&mut app, Enter), RedrawBase);
+        assert!(app.ui.slideshow.as_ref().unwrap().jump_digits.is_empty());
         Ok(())
     }
 }
