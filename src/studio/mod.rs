@@ -888,7 +888,7 @@ impl StudioApp {
                 ),
                 SLOT_CANVAS => {
                     if let Some((_, _, scene)) = &self.scene {
-                        canvas_edit::paint_canvas_stage(
+                        cursor = canvas_edit::paint_canvas_stage(
                             &view,
                             scene,
                             &mut self.media,
@@ -913,7 +913,9 @@ impl StudioApp {
                             review_drawer::paint(&view, &mut ctx, hits, layout.right_drawer)
                         }
                         SLOT_TOP => chrome::paint_top(&view, &mut ctx, hits),
-                        SLOT_NOTES => cursor = notes_pane::paint_notes(&view, &mut ctx, hits),
+                        SLOT_NOTES => {
+                            cursor = notes_pane::paint_notes(&view, &mut ctx, hits).or(cursor)
+                        }
                         SLOT_STATUS => chrome::paint_status(&view, &mut ctx, hits),
                         _ => unreachable!(),
                     }

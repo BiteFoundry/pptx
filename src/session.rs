@@ -77,6 +77,17 @@ impl DeckSession {
         self.source.as_ref().map(|s| s.path.as_path())
     }
 
+    pub(crate) fn check_export_path(&self, output: &Path) -> Result<()> {
+        if let Some(source) = self.path() {
+            if output.try_exists()? && same_file::is_same_file(source, output)? {
+                return Err(OpsError::BadRequest(
+                    "Choose a different output path from the open deck".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn reload(&mut self) -> Result<()> {
         *self = Self::open(
             self.path()

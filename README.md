@@ -1,65 +1,93 @@
 # pptx
 
-A terminal workspace for ISO/IEC 29500 presentations (`.pptx` and `.pptm`).
-The same twelve operations run through the CLI, the HTTP API, stdio MCP and Streamable HTTP MCP.
-Version 0.1.0 works with files. Running `pptx` or `pptx open [file]` prints the planned v0.2.0 Slide Studio availability.
+Version 0.3.0 is a terminal presentation studio for ISO/IEC 29500 files (`.pptx` and `.pptm`).
+Edit slides interactively or use the same 37 operations from the CLI, HTTP and both MCP transports.
 
-## Quick start
+## Start Slide Studio
 
-Build with `cargo build --locked` and run the binary in `target/debug`. To install the local checkout, use `cargo install --locked --path .`.
+Install the local checkout with `cargo install --locked --path .`. Run `pptx` for a blank deck,
+`pptx review.pptx` to open a file, or `pptx open review.pptx --text-ui` for text view.
+Use `--ko` for Korean menus and input.
+
+| Task | Controls |
+| --- | --- |
+| Edit a slide | Select a shape and drag to move it. Use a corner or edge to resize and the top handle to rotate. Ctrl+Z undoes one gesture. |
+| Edit text | Double-click a shape or press F2. Use F8 to switch input language. Press Enter to commit or Esc to cancel. |
+| Edit notes | Shift+F2 opens notes. Enter starts a line and Ctrl+Enter commits. |
+| Present | F5 starts from the beginning and Shift+F5 starts at the current slide. Use arrows to navigate, L for the laser pointer, P for presenter information and Esc to exit. |
+| Switch views | F6 switches between pixel and text views. During playback it exits the show and switches views. |
+| Review | Open Comments or Audit on the Review tab. Ctrl+Shift+P opens the command palette. |
+| Save or export | Ctrl+S saves, F12 saves a copy and Ctrl+P opens Print. Tab cycles through print and export formats. |
+
+## Create, check and export
 
 ```sh
 pptx new review.pptx
 pptx shape review.pptx --slide-id 256 --action add --text 'Hello {{team}}' --size-pt 24
 pptx fill review.pptx --values '[{"key":"team","value":"Design"}]'
 pptx notes review.pptx --action set --slide-id 256 --text 'Ask about the prototype.'
-pptx get review.pptx --slide-id 256 --json
+pptx import-markdown review.pptx --markdown-path agenda.md
 pptx audit review.pptx --json
+pptx export review.pptx --format pdf --layout notes --output-path review.pdf
+pptx export review.pptx --format png --dpi 150 --output-path frames
+pptx export review.pptx --format markdown --output-path script.md
 ```
 
-Use `--help` on any command. The path is positional. Other arguments use kebab-case flags or a single `--args` JSON object with snake_case names. Booleans accept `--hidden` or `--hidden=false`. IDs identify objects across reordering. Indices, paragraph numbers and run numbers start at zero.
+Markdown headings start slides and blockquotes supply speaker notes. Import appends slides.
+Vector PDF layouts are `deck`, `notes`, `handout2`, `handout4` and `handout6`.
+PNG export stages the whole set before publishing `slide-001.png`, `slide-002.png` and so on.
+Use `--overwrite` to replace existing exports. A failed batch rolls back files already published.
+Markdown export includes slide text, tables, chart labels and notes.
 
-| Operation | Inputs and behavior |
-| --- | --- |
-| `info` | Slide size, counts, signature, protection and macro status |
-| `outline` | Slide order, IDs, titles, hidden state and available layouts |
-| `get` | Slide content, optionally filtered by `slide_id` |
-| `audit` | Missing alternative text, unresolved tokens, empty slides, missing notes, off-slide shapes and low text contrast |
-| `new` | Creates one blank slide with ID 256 at a new path |
-| `edit` | Applies an ordered `edits` array to one presentation and saves once |
-| `slide` | `add`, `duplicate`, `delete`, `reorder`, `hidden`, `background`, `layout`, `transition` |
-| `shape` | `add`, `update`, `move`, `z-order`, `delete`, `group`, `ungroup`, `picture`, `connector` |
-| `text` | `set` text on a shape, `replace` deck-wide or set a `hyperlink` by URL or target slide ID |
-| `notes` | `set` or `clear` speaker notes |
-| `chart` | `upsert` or `delete` a chart. Omit `shape_id` to create one |
-| `fill` | Replace `{{key}}` tokens with an array of key/value pairs |
+The seven audit checks cover missing alternative text, unresolved tokens, empty slides,
+missing notes, off-slide shapes, low text contrast and text overflow.
 
-Colors use hex RGB. `xfrm` accepts `off_x`, `off_y`, `ext_cx`, `ext_cy` in EMUs (914400 per inch), `rot_60k` in 60000ths of a degree, and `flip_h` or `flip_v`. Use `layout_part` from `outline` to choose a layout.
+## Quick Open and search
 
 ```sh
-pptx edit review.pptx --edits '[{"op":"slide","action":"add"},{"op":"notes","action":"set","slide_id":257,"text":"Forecast"}]'
-pptx chart review.pptx --action upsert --slide-id 257 --kind line --series '[{"name":"Units","categories":["Q1","Q2"],"values":[12,18]}]'
+pptx index .
+pptx search . --query prototype --json
+pptx open review.pptx --root .
 ```
 
-Series edits patch the embedded workbook in memory. Use `x_values` for scatter charts. Omit `series` for title, style, grouping or kind changes to preserve workbook bytes. Chart data and presentation edits commit together.
+Press Ctrl+O in a saved pixel view, type a filename or slide text, then press Enter to open the match.
+Quick Open combines fuzzy filename matching with SQLite FTS5 content search. Rerun `index` to refresh
+changed files. Set `PPTX_DATA_DIR` to choose the directory for `index.db`. Read-only search returns
+no matches if the database is absent and leaves it absent. Use `find` to search one deck directly.
 
-## Files and output
-
-- By default edits replace the input after checking its identity, timestamp, size and bytes. Supply `--output-path` for a new copy. Existing independent destinations are protected from overwrite.
-- A signed presentation requires `--strip-signatures` and a distinct output file. Hard links to the source do not qualify. Converting a macro-enabled deck to `.pptx` requires `--allow-macro-loss` or `--strip-macros`.
-- Deleting a slide with shapes, notes or comments requires `--confirm`. For batches, set `confirm` on the delete item or the batch. A failed batch leaves the original file untouched.
-- `--root DIR` scopes presentation, output and picture paths. Relative paths start in DIR. Use `--read-only` to restrict access to the four read operations.
-- `--max-output-chars` defaults to 32000. Pass a non-null `next_offset` back as `offset` for the next page of `get`. When one slide exceeds the budget, concatenate its `fragment` strings and parse the result as JSON. Pass both `offset` and `char_offset` from the corresponding next fields while `next_char_offset` is non-null.
-
-## Servers
+## Automation
 
 ```sh
+pptx new forecast.pptx
+pptx edit forecast.pptx --edits '[{"op":"slide","action":"add"},{"op":"notes","action":"set","slide_id":257,"text":"Forecast"}]'
+pptx chart forecast.pptx --action upsert --slide-id 257 --kind line --series '[{"name":"Units","categories":["Q1","Q2"],"values":[12,18]}]'
 pptx mcp --root . --read-only
 pptx serve --host 127.0.0.1 --port 0 --root .
 ```
 
-The HTTP server prints the assigned address and session token to stderr. Send the token in the `Authorization` header using the Bearer scheme. All operations accept JSON via `POST /api/<operation>`. Reads also accept GET query parameters, for example `GET /api/get?path=review.pptx&slide_id=256`. Both MCP transports expose `pptx_<operation>` tools. Streamable HTTP uses `POST /mcp`.
+Use `outline` to look up stable slide IDs. Indices start at zero. Each command accepts kebab-case
+flags or an `--args` JSON object with snake_case keys. Run `pptx <operation> --help` for fields.
+Shape offsets and dimensions use EMUs (914400 per inch). Rotation uses 60000ths of a degree.
+Updating chart series also updates the embedded workbook.
 
-## Development
+| Access | Operations |
+| --- | --- |
+| Read (13) | `info`, `outline`, `get`, `find`, `audit`, `list-layouts`, `list-themes`, `list-comments`, `list-charts`, `list-media`, `list-sections`, `slide-preview`, `search` |
+| Write (24) | `new`, `edit`, `slide`, `shape`, `text`, `group`, `align`, `connector`, `picture`, `table`, `chart`, `notes`, `comment`, `hyperlink`, `section`, `transition`, `theme`, `replace`, `fill`, `sanitize`, `import-markdown`, `export`, `print`, `index` |
 
-Run `cargo test --locked --all-targets`. Set `PPTX_TEST_TIKTOKEN_PYTHON` to an interpreter with tiktoken for exact `o200k_base` catalog measurements. The integration suite also checks the Korean fixture, part-level undo and redo, chart data, scoped access and both transports.
+The loopback server prints its address and bearer token to stderr. Send `Authorization: Bearer <token>`.
+All operations accept JSON at `POST /api/<operation>`. Reads also accept query parameters such as
+`GET /api/get?path=review.pptx&slide_id=256`. Streamable HTTP at `POST /mcp` and stdio via `pptx mcp`
+expose tools named `pptx_<operation>`.
+
+- `--root DIR` confines file arguments to DIR. `--read-only` exposes the 13 reads and blocks writes.
+- Printing, sanitizing and deleting a non-empty slide require `--confirm` or `"confirm": true`. An `edit` batch saves once.
+- Edits check for external changes before replacing the source. Reopen the changed file or use `--output-path` for a new copy. Signed decks require a distinct destination and `--strip-signatures`. Saving macro-enabled content as `.pptx` requires `--allow-macro-loss` or `--strip-macros`.
+- The output budget defaults to 32000 characters. Continue `get` with `next_offset` as `offset`. For split slides also pass `next_char_offset` as `char_offset` and concatenate the `fragment` strings before parsing.
+
+## Local verification
+
+Run `cargo test --locked --all-targets` and `cargo test --locked --doc`. Set `PPTX_TEST_TIKTOKEN_PYTHON`
+to an interpreter with tiktoken for exact `o200k_base` measurements. Run `cargo run --locked --example studio_capture`
+with `DEMO_THEME_MODE=dark` or `light` and `DEMO_PIXEL_DIR` set to an external directory for 1440×864 captures.
+See [AGENTS.md](AGENTS.md) for the full checks.

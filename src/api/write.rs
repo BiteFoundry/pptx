@@ -638,6 +638,9 @@ pub fn run(scope: &PathScope, path: &Path, name: &str, a: &Value) -> Result<Valu
             .as_str()
             .map(|s| scope.resolve(s))
             .transpose()?;
+        if let Some(path) = &out {
+            session.check_export_path(path)?;
+        }
         let dest = || out.as_deref().ok_or_else(|| bad("missing output_path"));
         return match a["format"].as_str() {
             Some("pdf") => Ok(json!(export::export_pdf(deck, dest()?, &options)?)),

@@ -1,14 +1,13 @@
-use axum::{body::Body, http::Request, Router};
+mod common;
 use bitefoundry_pptx::{
     xml_util::{NS_PML, REL_COMMENTS_LEGACY},
     PptxDeck, WorkingParts,
 };
-use http_body_util::BodyExt;
+use common::{Client, Transport};
 use pptx_cli::{
     api,
     index::{self, SearchMatchKind::*},
     ops::PathScope,
-    serve,
     session::DeckSession,
     studio::{review_drawer, ActionId, DrawerKind, StudioApp, StudioHit},
 };
@@ -21,15 +20,8 @@ use ratatui::{
     layout::Rect,
 };
 use serde_json::{json, Value};
-use std::{
-    fs,
-    io::Write,
-    path::Path,
-    process::{Command, Stdio},
-};
+use std::{fs, path::Path};
 use tempfile::tempdir;
-use tower::ServiceExt;
-const BIN: &str = env!("CARGO_BIN_EXE_pptx");
 const KR: &[u8] = include_bytes!("fixtures/deck_kr.pptx");
 
 fn call(root: &Path, op: &str, args: Value) -> Value {
@@ -162,7 +154,7 @@ fn index_rejects_redirected_files_and_prunes_links() -> anyhow::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::symlink(&moved, &original)?;
     #[cfg(windows)]
-    assert!(Command::new("cmd.exe")
+    assert!(std::process::Command::new("cmd.exe")
         .current_dir(root)
         .args(["/D", "/C", "mklink", "/J", "original", "moved"])
         .output()?
@@ -272,110 +264,6 @@ fn review_and_audit_drawers() -> anyhow::Result<()> {
     assert!(app.manip.selected_ids.contains(&100001));
     assert_eq!(app.current_slide_id(), Some(256));
     Ok(())
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Transport {
-    Cli,
-    Http,
-    StdioMcp,
-    Stream,
-}
-struct Client<'a> {
-    root: &'a Path,
-    app: Router,
-    transport: Transport,
-    read_only: bool,
-}
-
-impl<'a> Client<'a> {
-    fn new(root: &'a Path, transport: Transport, read_only: bool) -> Self {
-        Self {
-            root,
-            app: serve::router(PathScope::new(Some(root)).unwrap(), read_only),
-            transport,
-            read_only,
-        }
-    }
-    async fn request(&self, name: &str, mut args: Value, success: bool) -> Value {
-        use Transport::*;
-        if args.get("path").is_none() {
-            args["path"] = json!("a.pptx")
-        }
-        let mcp = matches!(self.transport, StdioMcp | Stream);
-        let body = if mcp {
-            json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":format!("pptx_{name}"),"arguments":args}})
-        } else {
-            args
-        };
-        let (ok, value): (bool, Value) = match self.transport {
-            Cli | StdioMcp => {
-                let mut cmd = Command::new(BIN);
-                cmd.arg("--root").arg(self.root);
-                if self.read_only {
-                    cmd.arg("--read-only");
-                }
-                let output = if mcp {
-                    let mut p = cmd
-                        .arg("mcp")
-                        .stdin(Stdio::piped())
-                        .stdout(Stdio::piped())
-                        .spawn()
-                        .unwrap();
-                    writeln!(p.stdin.take().unwrap(), "{body}").unwrap();
-                    p.wait_with_output().unwrap()
-                } else {
-                    cmd.args([name, "--json", "--args", &body.to_string()])
-                        .output()
-                        .unwrap()
-                };
-                (
-                    output.status.success(),
-                    serde_json::from_slice(&output.stdout)
-                        .unwrap_or_else(|_| panic!("{name} {output:?}")),
-                )
-            }
-            Http | Stream => {
-                let uri = if mcp {
-                    "/mcp".to_string()
-                } else {
-                    format!("/api/{name}")
-                };
-                let req = Request::post(uri)
-                    .header("host", "127.0.0.1:8080")
-                    .header("content-type", "application/json")
-                    .body(Body::from(body.to_string()))
-                    .unwrap();
-                let response = self.app.clone().oneshot(req).await.unwrap();
-                let ok = response.status().is_success();
-                let bytes = response.into_body().collect().await.unwrap().to_bytes();
-                (ok, serde_json::from_slice(&bytes).unwrap())
-            }
-        };
-        let passed =
-            ok && (!mcp || (value.get("error").is_none() && value["result"]["isError"] != true));
-        assert_eq!(
-            passed, success,
-            "{:?} {name} {body} -> {value}",
-            self.transport
-        );
-        if success && mcp {
-            value["result"]["structuredContent"].clone()
-        } else {
-            value
-        }
-    }
-    async fn run(&self, name: &str, args: Value) -> Value {
-        self.request(name, args, true).await
-    }
-    async fn reject(&self, name: &str, args: Value, reason: &str) {
-        let result = self.request(name, args, false).await;
-        assert!(
-            result.to_string().contains(reason),
-            "{:?} {name}: {result}",
-            self.transport
-        )
-    }
 }
 
 async fn exercise(root: &Path, transport: Transport) -> anyhow::Result<()> {
@@ -636,14 +524,7 @@ async fn exercise(root: &Path, transport: Transport) -> anyhow::Result<()> {
 // Isolate the data directory for HTTP handlers and the Studio process too.
 #[tokio::test]
 async fn four_transports_and_quick_open() -> anyhow::Result<()> {
-    if std::env::var_os("PPTX_INDEX_TEST_CHILD").is_none() {
-        let dir = tempdir()?;
-        let status = Command::new(std::env::current_exe()?)
-            .args(["--exact", "four_transports_and_quick_open", "--nocapture"])
-            .env("PPTX_INDEX_TEST_CHILD", "1")
-            .env("PPTX_DATA_DIR", dir.path())
-            .status()?;
-        assert!(status.success());
+    if !common::isolated_index("four_transports_and_quick_open")? {
         return Ok(());
     }
     let root = tempdir()?;

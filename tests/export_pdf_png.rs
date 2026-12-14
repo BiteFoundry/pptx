@@ -381,8 +381,8 @@ fn studio_export_keyboard_and_paint() -> Result<()> {
             modifiers: KeyModifiers::NONE,
         });
         assert_eq!(
-            export_dialog::handle_event(&mut app, &click),
-            Some(input::InputOutcome::Base)
+            input::handle_event(&mut app, click, area),
+            input::InputOutcome::Base
         );
         for code in [Tab, Down, Right] {
             key(&mut app, code, KeyModifiers::NONE);
@@ -409,7 +409,7 @@ fn studio_export_keyboard_and_paint() -> Result<()> {
     assert!(fs::read(&path)?.starts_with(b"%PDF-"));
     app.perform_action(ActionId::ExportMarkdown);
     let md = dir.path().join("deck.md");
-    export_dialog::handle_event(&mut app, &Event::Paste(md.display().to_string()));
+    input::handle_event(&mut app, Event::Paste(md.display().to_string()), area);
     key(&mut app, Enter, KeyModifiers::NONE);
     assert!(matches!(app.ui.edit_mode, EditMode::Normal));
     assert!(fs::read_to_string(md)?.contains("## Slide 1:"));

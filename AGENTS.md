@@ -1,8 +1,33 @@
 # Contributor guide
 
-- Keep `src/api/schemas.rs` as the common operation catalog for CLI, HTTP and MCP. Require strict root and nested schemas. Exercise all transports in `tests/app_contract.rs`.
-- Resolve file arguments with `ops::PathScope`. Keep save policy and part-delta history in `DeckSession`. Use the pinned presentation and workbook engines for package edits.
-- Check the shared kit before adding runtime or transport code. Keep the presentation workspace free of rendering and calculation dependencies for v0.1.0.
-- Describe the product as an ISO/IEC 29500 presentation workspace. Keep third-party brands out of titles and descriptions.
-- Pin workflow actions to full commit SHAs and minimize permissions. Change the version in Cargo.toml and run `node scripts/sync-version.mjs`.
-- Use Conventional Commits. Before committing, run formatting, checks and Clippy with warnings denied (both default and no default features), all-target and doc tests, cargo deny, cargo machete, the version check and the GLIBC self-test.
+Describe pptx v0.3.0 as an ISO/IEC 29500 terminal presentation studio for `.pptx` and `.pptm`.
+Keep third-party brands out of titles and descriptions.
+
+- Keep the 37 operations (13 reads and 24 writes) in `src/api/schemas.rs`. Require strict root and nested schemas. Exercise CLI, HTTP, stdio MCP and Streamable HTTP MCP in `tests/app_contract.rs`.
+- Resolve file arguments through `ops::PathScope`. Keep save policy, external change detection and part-delta history in `DeckSession`. Use the pinned presentation and workbook engines for package edits.
+- Check the shared kit before adding runtime or transport code. Keep the theme dependency unified and the runtime tree free of `resvg` and `ironcalc`.
+- Exercise direct edits, F5 playback, F6 view switches, review and PDF, PNG and Markdown exports in the integration suite. Use a private `PPTX_DATA_DIR` for SQLite FTS5 and Quick Open tests. Read-only operations must never create `index.db`.
+- Pin workflow actions to full commit SHAs and minimize permissions. Change the version in `Cargo.toml` and run `node scripts/sync-version.mjs`. Use Conventional Commits.
+
+## Before committing
+
+Set `PPTX_TEST_TIKTOKEN_PYTHON` to an interpreter with tiktoken to check the `o200k_base` budgets.
+The last command should produce no matches.
+
+```powershell
+cargo fmt --all -- --check
+cargo check --locked --all-targets
+cargo check --locked --no-default-features --all-targets
+cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --no-default-features --all-targets -- -D warnings
+cargo test --locked --all-targets
+cargo test --locked --doc
+cargo deny check
+cargo machete
+node scripts/sync-version.mjs --check
+node scripts/verify-glibc.mjs --self-test
+cargo tree -i bitefoundry-theme
+cargo tree -e normal --prefix none | Select-String -Pattern "resvg|ironcalc"
+```
+
+For visual review, set `DEMO_PIXEL_DIR` outside the repository and run `cargo run --locked --example studio_capture` once per `DEMO_THEME_MODE` (`dark` and `light`).
