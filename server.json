@@ -3,7 +3,7 @@
   "name": "io.github.BiteFoundry/pptx",
   "title": "pptx Presentation Workspace",
   "description": "ISO/IEC 29500 (.pptx/.pptm) terminal presentation workspace with CLI, HTTP API and MCP",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "repository": {
     "url": "https://github.com/BiteFoundry/pptx",
     "source": "github"
@@ -12,7 +12,7 @@
     {
       "registryType": "npm",
       "identifier": "@bitefoundry/pptx",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "transport": {
         "type": "stdio"
       },

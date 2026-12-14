@@ -17,6 +17,8 @@
 pub mod api;
 pub mod audit;
 pub mod cli;
+pub mod export;
+pub mod index;
 pub mod mcp;
 pub mod ops;
 pub mod render;

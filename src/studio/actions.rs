@@ -83,6 +83,10 @@ actions! {
         SaveAs, "Save as", "다른 이름으로 저장", "F12";
         Undo, "Undo", "실행 취소", "Ctrl+Z";
         Redo, "Redo", "다시 실행", "Ctrl+Y";
+        ExportPdf, "Export PDF", "PDF 내보내기", "";
+        ExportPng, "Export PNG", "PNG 내보내기", "";
+        ExportMarkdown, "Export Markdown", "마크다운 내보내기", "";
+        PrintDeck, "Print", "인쇄", "Ctrl+P";
         Quit, "Quit", "종료", "Ctrl+Q";
     }
     Home {
@@ -95,6 +99,23 @@ actions! {
         EditTitle, "Edit title", "제목 편집", "F2";
         EditBody, "Edit body", "본문 편집", "";
         EditNotes, "Edit notes", "노트 편집", "Shift+F2";
+        Copy, "Copy", "복사", "Ctrl+C";
+        Cut, "Cut", "잘라내기", "Ctrl+X";
+        Paste, "Paste", "붙여넣기", "Ctrl+V";
+        GroupShapes, "Group", "그룹화", "Ctrl+G";
+        UngroupShapes, "Ungroup", "그룹 해제", "Ctrl+Shift+G";
+        BringForward, "Bring forward", "앞으로", "";
+        SendBackward, "Send backward", "뒤로", "";
+        BringToFront, "Bring to front", "맨 앞으로", "";
+        SendToBack, "Send to back", "맨 뒤로", "";
+        AlignLeft, "Align left", "왼쪽 맞춤", "";
+        AlignCenter, "Align center", "가운데 맞춤", "";
+        AlignRight, "Align right", "오른쪽 맞춤", "";
+        AlignTop, "Align top", "위쪽 맞춤", "";
+        AlignMiddle, "Align middle", "중간 맞춤", "";
+        AlignBottom, "Align bottom", "아래쪽 맞춤", "";
+        DistributeH, "Distribute horizontally", "가로 간격 맞춤", "";
+        DistributeV, "Distribute vertically", "세로 간격 맞춤", "";
     }
     Insert {
         InsertTextBox, "Text box", "텍스트 상자", "";
@@ -116,10 +137,13 @@ actions! {
         TogglePresenterHud, "Presenter HUD", "발표자 정보", "H";
     }
     Review {
+        ToggleReviewDrawer, "Comments", "댓글", "";
+        ToggleAuditDrawer, "Audit", "검사", "";
         QuickAuditToast, "Quick audit", "빠른 검사", "";
         ToggleNotes, "Focus notes", "노트 포커스", "";
     }
     View {
+        ToggleFilesDrawer, "Files", "파일 목록", "";
         ToggleFilmstrip, "Filmstrip", "축소판", "";
         ToggleNotesPane, "Notes pane", "노트 창", "";
         ToggleTextUi, "Text view", "텍스트 보기", "F6";

@@ -7,7 +7,6 @@ use bitefoundry_pixel_ui::{
     DrawCtx,
     UiFontRole::{Primary, Secondary},
 };
-use bitefoundry_tui_chrome::Editor;
 use bitefoundry_tui_mouse::{visual_row_count, wrapped_click_to_byte_offset, HitMap};
 use ratatui::layout::{Margin, Rect};
 use unicode_width::UnicodeWidthStr;
@@ -113,19 +112,11 @@ pub fn paint_notes(
     let current = n + usize::from(at < text.len() && edge(n + 1, 0) == at);
     let first = (current + 1).saturating_sub(field.height.into());
     let mut cursor = None;
-    let mut editor = Editor::default();
     for dy in 0..field.height {
         let row = first + usize::from(dy);
         let (start, end) = (edge(row, 0), edge(row, field.width));
         let line = Rect::new(field.x, field.y + dy, field.width, 1);
-        bar.ctx.input_strip(
-            &mut editor,
-            &text[start..end],
-            line,
-            bar.area,
-            bar.cell,
-            false,
-        );
+        bar.label(line, &text[start..end], p.ink, Primary);
         if editing && row == current {
             let prefix = &text[start..at.max(start)];
             let col = (prefix.width() as u16).min(line.width - 1);

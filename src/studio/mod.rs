@@ -1,18 +1,26 @@
 //! Shared state for the pixel and text presentation workspaces.
 pub mod chrome;
+pub mod clipboard;
 pub mod filmstrip;
 pub mod notes_pane;
 
 pub mod actions;
+pub mod audit_drawer;
+pub mod canvas_edit;
+pub mod export_dialog;
 pub mod geom;
 pub mod input;
 pub mod layout;
+pub mod popovers;
+pub mod review_drawer;
 pub mod slideshow;
 pub mod text_ui;
 
 pub use actions::{ActionId, RibbonTabId};
 pub use geom::{
-    EditMode, SlideViewport, SlideshowState, StudioFrameView, StudioHit, StudioUiState,
+    DirectManipState, DragKind, DrawerKind, EditMode, ExportDialogState, InPlaceTextDraft,
+    ResizeHandle, RightDrawerState, SlideViewport, SlideshowState, SnapGuide, StudioFrameView,
+    StudioHit, StudioUiState,
 };
 pub use layout::StudioLayout;
 
@@ -60,7 +68,9 @@ pub const SLOT_LEFT: usize = 1;
 pub const SLOT_CANVAS: usize = 2;
 pub const SLOT_NOTES: usize = 3;
 pub const SLOT_STATUS: usize = 4;
-pub const SLOT_KITTY_BASES: [u32; 5] = [15000, 15200, 4300, 15400, 15600];
+pub const SLOT_RIGHT_DRAWER: usize = 5;
+pub const SLOT_KITTY_BASES: [u32; 6] = [15000, 15200, 4300, 15400, 15600, 15800];
+pub type StudioCompositor = PixelCompositor<{ SLOT_KITTY_BASES.len() }>;
 
 pub struct StudioFonts {
     pub fonts: cosmic_text::FontSystem,
@@ -87,6 +97,9 @@ pub struct StudioApp {
     pub deck_epoch: u64,
     pub dirty: bool,
     pub ui: StudioUiState,
+    pub right_drawer: Option<RightDrawerState>,
+    pub manip: DirectManipState,
+    pub print_temps: Vec<tempfile::TempPath>,
     pub text_ui: bool,
     pub quit: bool,
     pub toasts: ToastQueue,
@@ -122,6 +135,8 @@ macro_rules! frame_view {
             deck_title: $app.deck_title(),
             dirty: $app.dirty,
             ui: &$app.ui,
+            right_drawer: $app.right_drawer.as_ref(),
+            manip: &$app.manip,
             layout: $app.layout,
             viewport: $app.viewport,
             editor: &$app.editor,
@@ -148,6 +163,9 @@ impl StudioApp {
             session,
             deck_epoch: 0,
             dirty: false,
+            right_drawer: None,
+            manip: Default::default(),
+            print_temps: Vec::new(),
             ui: StudioUiState {
                 ko,
                 selected_slide_id,
@@ -232,6 +250,7 @@ impl StudioApp {
             }
             self.ui.selected_slide_id = slide.slide_id;
             self.ui.selected_shape_id = None;
+            self.manip = DirectManipState::default();
             if let Some(show) = &mut self.ui.slideshow {
                 show.slide_index = idx;
                 show.overlay_dirty = true;
@@ -283,6 +302,7 @@ impl StudioApp {
         self.dirty = save_offset != Some(0);
         self.ui.selected_slide_id = self.current_slide_id().unwrap_or(0);
         self.ui.selected_shape_id = None;
+        self.manip = DirectManipState::default();
         self.ui.filmstrip_scroll = self
             .ui
             .filmstrip_scroll
@@ -564,8 +584,31 @@ impl StudioApp {
                 ))
             }
             OpenHelp => self.ui.edit_mode = EditMode::Help,
+            ToggleFilesDrawer => self.toggle_drawer(DrawerKind::Files),
+            ToggleReviewDrawer => self.toggle_drawer(DrawerKind::Review),
+            ToggleAuditDrawer => self.toggle_drawer(DrawerKind::Audit),
+            ExportPdf | ExportPng | ExportMarkdown | PrintDeck => {
+                anyhow::ensure!(!self.read_only, "writes disabled by --read-only");
+                export_dialog::open(self, action);
+            }
+            Copy | Cut | Paste | GroupShapes | UngroupShapes | BringForward | SendBackward
+            | BringToFront | SendToBack | AlignLeft | AlignCenter | AlignRight | AlignTop
+            | AlignMiddle | AlignBottom | DistributeH | DistributeV => {
+                canvas_edit::perform_action(self, action)?
+            }
         }
         Ok(())
+    }
+
+    fn toggle_drawer(&mut self, kind: DrawerKind) {
+        let previous = self.right_drawer.take();
+        if previous.as_ref().is_none_or(|d| d.kind != kind) {
+            self.right_drawer = Some(RightDrawerState {
+                kind,
+                width: previous.and_then(|d| d.width),
+                ..Default::default()
+            });
+        }
     }
 
     fn saved(&mut self) {
@@ -725,23 +768,28 @@ impl StudioApp {
 impl StudioApp {
     fn prepare_layout(&mut self, area: Rect, cell: (u16, u16)) {
         self.ui.last_cell_px = cell;
-        self.layout = StudioLayout::compute(area, &self.ui);
+        self.layout = StudioLayout::with_drawer(area, &self.ui, self.right_drawer.as_ref());
         let size = &self.session.deck().summary().slide_size;
-        self.viewport = SlideViewport::compute(
-            self.layout.canvas,
-            cell,
-            size.cx_emu as f32 / 12700.,
-            size.cy_emu as f32 / 12700.,
-            self.ui.zoom,
-            self.ui.zoom_fit || self.ui.slideshow.is_some(),
-        );
+        let (w, h) = (size.cx_emu as f32 / 12700., size.cy_emu as f32 / 12700.);
+        self.viewport = if self.ui.slideshow.is_some() {
+            SlideViewport::fullscreen(area, cell, w, h)
+        } else {
+            SlideViewport::compute(
+                self.layout.canvas,
+                cell,
+                w,
+                h,
+                self.ui.zoom,
+                self.ui.zoom_fit,
+            )
+        };
         self.editor
             .set_width(self.layout.notes.width.saturating_sub(2));
     }
 
     pub fn paint_pixel_regions(
         &mut self,
-        compositor: &mut PixelCompositor<5>,
+        compositor: &mut StudioCompositor,
         proto: TerminalImageProtocol,
         cell: (u16, u16),
         area: Rect,
@@ -751,7 +799,7 @@ impl StudioApp {
 
     fn paint(
         &mut self,
-        compositor: &mut PixelCompositor<5>,
+        compositor: &mut StudioCompositor,
         proto: TerminalImageProtocol,
         cell: (u16, u16),
         area: Rect,
@@ -774,16 +822,17 @@ impl StudioApp {
                 layout.canvas,
                 layout.notes,
                 layout.status,
+                layout.right_drawer,
             ];
-            let specs = if show {
-                slideshow::slideshow_regions(area, p)
-            } else {
-                std::array::from_fn(|i| RegionSpec {
-                    rect: rects[i],
-                    background: p.chrome_bg,
-                    kitty_base: SLOT_KITTY_BASES[i],
-                })
-            };
+            let specs = std::array::from_fn(|i| RegionSpec {
+                rect: rects[i],
+                background: if show && i == SLOT_CANVAS {
+                    [0, 0, 0, 255]
+                } else {
+                    p.chrome_bg
+                },
+                kitty_base: SLOT_KITTY_BASES[i],
+            });
             if !compositor.layout(specs, cell) {
                 return None;
             }
@@ -821,7 +870,7 @@ impl StudioApp {
         // the z-order of a compact filmstrip over the notes pane.
         let mut scratch = HitMap::new();
         let hits = if full { &mut self.hits } else { &mut scratch };
-        for slot in 0..5 {
+        for slot in 0..SLOT_KITTY_BASES.len() {
             let region = compositor.region_mut(slot);
             if region.rect.is_empty() || (!full && slot != SLOT_NOTES) {
                 continue;
@@ -839,7 +888,7 @@ impl StudioApp {
                 ),
                 SLOT_CANVAS => {
                     if let Some((_, _, scene)) = &self.scene {
-                        chrome::paint_canvas_stage(
+                        canvas_edit::paint_canvas_stage(
                             &view,
                             scene,
                             &mut self.media,
@@ -860,6 +909,9 @@ impl StudioApp {
                         swash,
                     };
                     match slot {
+                        SLOT_RIGHT_DRAWER => {
+                            review_drawer::paint(&view, &mut ctx, hits, layout.right_drawer)
+                        }
                         SLOT_TOP => chrome::paint_top(&view, &mut ctx, hits),
                         SLOT_NOTES => cursor = notes_pane::paint_notes(&view, &mut ctx, hits),
                         SLOT_STATUS => chrome::paint_status(&view, &mut ctx, hits),
@@ -883,6 +935,22 @@ impl StudioApp {
                 })
                 .then_some(())?;
         }
+        if let Some(rect) = layout.right_drawer_overlay {
+            compositor
+                .composite_overlay(rect, |mut surf| {
+                    let mut slot = chrome::Slot {
+                        area: rect,
+                        surf: &mut surf,
+                        fonts,
+                        swash,
+                        hits,
+                    };
+                    slot.tile(&view, rect, |bar| {
+                        review_drawer::paint(&view, bar.ctx, bar.hits, rect)
+                    });
+                })
+                .then_some(())?;
+        }
         if !matches!(
             self.ui.edit_mode,
             EditMode::Normal | EditMode::InlineText { .. }
@@ -897,7 +965,11 @@ impl StudioApp {
                         hits,
                     };
                     slot.tile(&view, area, |bar| {
-                        cursor = chrome::paint_modal_overlay(&view, bar.ctx, bar.hits);
+                        cursor = if let EditMode::Export(state) = &view.ui.edit_mode {
+                            export_dialog::paint(&view, state, bar.ctx, bar.hits)
+                        } else {
+                            chrome::paint_modal_overlay(&view, bar.ctx, bar.hits)
+                        };
                     });
                 })
                 .then_some(())?;
@@ -917,7 +989,7 @@ impl StudioApp {
         let height = u32::from(area.height) * u32::from(cell.1);
         let stride = width as usize * 4;
         let mut out = vec![0; stride.checked_mul(height as usize)?];
-        for slot in 0..5 {
+        for slot in 0..SLOT_KITTY_BASES.len() {
             let region = compositor.region(slot);
             let rect = region.rect;
             if rect.is_empty() {
@@ -968,7 +1040,7 @@ fn show_status(view: &mut StudioFrameView<'_>, toasts: &ToastQueue) {
 
 #[derive(Default)]
 struct Display {
-    compositor: PixelCompositor<5>,
+    compositor: StudioCompositor,
     tracker: PixelLayerTracker,
     caps: bitefoundry_media::TerminalGraphicsCaps,
     text: Option<Terminal<CrosstermBackend<io::Stdout>>>,
@@ -1330,6 +1402,51 @@ mod tests {
     use super::{ActionId::*, *};
 
     #[test]
+    fn drawer_and_export_actions_survive_resize_and_slideshow() -> Result<()> {
+        let mut app = StudioApp::blank(false, false)?;
+        let wide = Rect::new(0, 0, 160, 40);
+        let narrow = Rect::new(0, 0, 80, 24);
+        let cell = (6, 12);
+        app.perform_action(ToggleFilesDrawer);
+        app.right_drawer.as_mut().unwrap().width = Some(32);
+        app.render_pixel_rgba(wide, cell).unwrap();
+        assert_eq!(app.layout.right_drawer.width, 32);
+        app.perform_action(ToggleReviewDrawer);
+        app.render_pixel_rgba(narrow, cell).unwrap();
+        let overlay = app.layout.right_drawer_overlay.unwrap();
+        assert_eq!(overlay.width, 32);
+        assert_eq!(
+            app.hits.hit(overlay.x, overlay.y),
+            Some(StudioHit::Action(ToggleReviewDrawer))
+        );
+        app.perform_action(ToggleAuditDrawer);
+        app.start_slideshow(false);
+        app.render_pixel_rgba(wide, cell).unwrap();
+        assert_eq!(app.layout.right_drawer, Rect::ZERO);
+        assert!(app.layout.right_drawer_overlay.is_none());
+        app.exit_slideshow();
+        app.render_pixel_rgba(wide, cell).unwrap();
+        assert_eq!(app.layout.right_drawer.width, 32);
+        app.perform_action(ToggleAuditDrawer);
+        assert!(app.right_drawer.is_none());
+
+        for (index, action) in [ExportPdf, ExportPng, ExportMarkdown, PrintDeck]
+            .into_iter()
+            .enumerate()
+        {
+            app.perform_action(action);
+            let EditMode::Export(state) = &app.ui.edit_mode else {
+                panic!("missing export dialog")
+            };
+            assert_eq!((state.format_idx, state.dpi), (index, 150));
+            app.render_pixel_rgba(narrow, cell).unwrap();
+            app.cancel_inline_edit();
+        }
+        assert!(app.print_temps.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn tmux_kitty_damage_and_cleanup() -> Result<()> {
         let mut app = StudioApp::blank(false, false)?;
         let mut display = Display::default();
@@ -1355,7 +1472,13 @@ mod tests {
         app.cancel_inline_edit();
         app.start_slideshow(false);
         display.draw(&mut app, area, InputOutcome::Base, &mut out)?;
-        for slot in [SLOT_TOP, SLOT_LEFT, SLOT_NOTES, SLOT_STATUS] {
+        for slot in [
+            SLOT_TOP,
+            SLOT_LEFT,
+            SLOT_NOTES,
+            SLOT_STATUS,
+            SLOT_RIGHT_DRAWER,
+        ] {
             assert_eq!(display.compositor.region(slot).rect, Rect::ZERO);
             assert_eq!(display.compositor.placed_bands(slot), 0);
         }
@@ -1548,7 +1671,7 @@ mod tests {
         let EditMode::Palette(palette) = &app.ui.edit_mode else {
             panic!("palette expected")
         };
-        assert_eq!(palette.entries.len(), 40);
+        assert_eq!(palette.entries.len(), 64);
         let tabs = RibbonTabId::ALL.into_iter().flat_map(actions::tab_actions);
         for (index, a) in tabs.enumerate() {
             assert_eq!(actions::meta(a.id), &actions::ACTIONS[index]);

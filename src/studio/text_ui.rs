@@ -459,6 +459,7 @@ fn modal(frame: &mut Frame<'_>, view: &StudioFrameView<'_>, hits: &mut Hits) {
         EditMode::InlineText { label, .. } => (label.as_str(), 12),
         EditMode::OpenPath => (ActionId::OpenDeck.label(ko), 3),
         EditMode::SaveAs => (ActionId::SaveAs.label(ko), 3),
+        EditMode::Export(state) => (super::export_dialog::title(state, ko), 3),
         EditMode::Help => (ActionId::OpenHelp.label(ko), 24),
         EditMode::Normal => unreachable!(),
     };
@@ -518,6 +519,20 @@ pub fn draw_text_ui(
     canvas(buf, view, hits, layout.canvas);
     status(buf, view, hits);
     notes(frame, view, hits, layout.notes);
+    if let Some(drawer) = view.right_drawer {
+        let rect = layout.right_drawer_overlay.unwrap_or(layout.right_drawer);
+        fill_surface(frame.buffer_mut(), rect, view.styles.canvas_style());
+        if !rect.is_empty() {
+            let action = super::review_drawer::action(drawer.kind);
+            paint_row(
+                frame.buffer_mut(),
+                rect,
+                action.label(view.ui.ko),
+                view.styles.primary_style(),
+            );
+            hits.push(rect, Action(action));
+        }
+    }
     modal(frame, view, hits);
 }
 

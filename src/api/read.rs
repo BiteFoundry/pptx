@@ -38,6 +38,9 @@ fn shape(s: &ShapeNode) -> Value {
 }
 
 pub fn run(path: &Path, name: &str, a: &Value, max: usize) -> Result<Value> {
+    if !matches!(name, "info" | "outline" | "get" | "audit") {
+        return Err(bad("pending Wave 3 implementation"));
+    }
     let session = DeckSession::open(path)?;
     let deck = session.deck();
     match name {
