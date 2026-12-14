@@ -65,8 +65,31 @@ pub use bitefoundry_tui_mouse::encode_osc52 as osc52_sequence;
 
 #[derive(Clone, Debug)]
 pub enum InternalClip {
-    Shapes(Vec<ShapeNode>),
+    Shapes(ShapeClip),
     Slide(u32),
+}
+
+#[derive(Clone, Debug)]
+pub struct ShapeClip {
+    nodes: Vec<ShapeNode>,
+    media: std::collections::BTreeMap<String, Vec<u8>>,
+}
+
+impl ShapeClip {
+    fn capture(deck: &PptxDeck, nodes: Vec<ShapeNode>) -> Result<Self> {
+        let mut media = std::collections::BTreeMap::new();
+        let mut stack: Vec<_> = nodes.iter().collect();
+        while let Some(node) = stack.pop() {
+            match &node.kind {
+                ShapeKind::Group { children, .. } => stack.extend(children),
+                ShapeKind::Picture { part_path, .. } if !media.contains_key(part_path) => {
+                    media.insert(part_path.clone(), deck.package().read_part(part_path)?);
+                }
+                _ => {}
+            }
+        }
+        Ok(Self { nodes, media })
+    }
 }
 
 #[derive(Default)]
@@ -80,6 +103,11 @@ pub struct StudioClipboard<C = OsClipboard> {
 thread_local! {
     // Outlive selections, deck edits and F6 on the Studio event loop.
     static CLIP: RefCell<StudioClipboard> = RefCell::default();
+}
+
+#[allow(dead_code)] // Called by replace_session in the Studio wiring slice.
+pub(super) fn clear_clipboard() {
+    CLIP.with_borrow_mut(|clip| *clip = StudioClipboard::default());
 }
 
 fn description(s: &ShapeNode) -> String {
@@ -117,10 +145,10 @@ fn add_edit(slide_id: u32, mut node: ShapeNode) -> PptxEdit {
 pub fn paste_shapes_edits(
     deck: &PptxDeck,
     slide_id: u32,
-    shapes: &[ShapeNode],
+    shapes: &ShapeClip,
 ) -> Result<Vec<PptxEdit>> {
     fn add(
-        deck: &PptxDeck,
+        clip: &ShapeClip,
         slide_id: u32,
         node: &ShapeNode,
         next: &mut u32,
@@ -129,7 +157,7 @@ pub fn paste_shapes_edits(
         if let ShapeKind::Group { children, .. } = &node.kind {
             let shape_ids = children
                 .iter()
-                .map(|s| add(deck, slide_id, s, next, edits))
+                .map(|s| add(clip, slide_id, s, next, edits))
                 .collect::<Result<_>>()?;
             edits.push(PptxEdit::GroupShapes {
                 slide_id,
@@ -148,7 +176,11 @@ pub fn paste_shapes_edits(
         {
             edits.push(PptxEdit::AddPicture {
                 slide_id,
-                bytes: deck.package().read_part(part_path)?,
+                bytes: clip
+                    .media
+                    .get(part_path)
+                    .context("Missing copied picture")?
+                    .clone(),
                 xfrm: transform(node).context("Missing picture bounds")?,
                 alt_desc: node.alt_desc.clone(),
             });
@@ -180,7 +212,7 @@ pub fn paste_shapes_edits(
 
     let mut edits = vec![];
     let mut next = 0;
-    if shapes.iter().any(|s| {
+    if shapes.nodes.iter().any(|s| {
         matches!(
             s.kind,
             ShapeKind::Group { .. } | ShapeKind::Picture { crop: Some(_), .. }
@@ -194,14 +226,14 @@ pub fn paste_shapes_edits(
         let xml = WorkingParts::new(deck.package()).read_utf8(&slide.part_path)?;
         next = next_shape_id(&scan(&xml, None)?);
     }
-    for s in shapes {
+    for s in &shapes.nodes {
         let mut node = s.clone();
         node.raw_xfrm = transform(s).map(|mut x| {
             x.off_x += 18 * 12700;
             x.off_y += 18 * 12700;
             x
         });
-        add(deck, slide_id, &node, &mut next, &mut edits)?;
+        add(shapes, slide_id, &node, &mut next, &mut edits)?;
     }
     Ok(edits)
 }
@@ -266,14 +298,15 @@ impl<C: ClipboardIo> StudioClipboard<C> {
                     .filter(|s| ids.contains(&s.id))
                     .collect();
                 ensure!(!shapes.is_empty(), "Select a shape");
-                if action == Cut {
-                    paste_shapes_edits(deck, slide_id, &shapes)?;
-                }
                 let text = shapes
                     .iter()
                     .map(description)
                     .collect::<Vec<_>>()
                     .join("\n");
+                let shapes = ShapeClip::capture(deck, shapes)?;
+                if action == Cut {
+                    paste_shapes_edits(deck, slide_id, &shapes)?;
+                }
                 self.write(text, Some(InternalClip::Shapes(shapes)))?;
                 if action == Cut {
                     let edits = ids
@@ -326,6 +359,22 @@ impl<C: ClipboardIo> StudioClipboard<C> {
     }
 }
 
+pub(super) fn duplicate(app: &mut StudioApp) -> Result<()> {
+    let slide = app.ui.selected_slide_id;
+    let deck = app.session.deck();
+    let nodes = deck.shapes(slide)?;
+    let before = nodes.len();
+    let ids = selection(app);
+    let clip = ShapeClip::capture(
+        deck,
+        nodes.into_iter().filter(|n| ids.contains(&n.id)).collect(),
+    )?;
+    app.apply_deck_edits(&paste_shapes_edits(deck, slide, &clip)?, None)?;
+    let pasted = app.session.deck().shapes(slide)?;
+    select(app, pasted.iter().skip(before).map(|s| s.id));
+    Ok(())
+}
+
 pub(super) fn perform_action(app: &mut StudioApp, action: ActionId) -> Result<()> {
     CLIP.with_borrow_mut(|clip| clip.perform_action(app, action))
 }
@@ -334,12 +383,22 @@ pub(super) fn paste_plain(app: &mut StudioApp, text: &str) -> Result<()> {
     ensure!(!text.is_empty(), "Clipboard is empty");
     let slide_id = app.current_slide_id().context("No slide selected")?;
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    let edit = super::add_shape(
+    let mut edit = super::add_shape(
         slide_id,
         &app.session.deck().summary().slide_size,
         ActionId::InsertTextBox,
         Some(super::text_body(&text, false)),
     );
+    if let PptxEdit::AddShape { shape, .. } = &mut edit {
+        let deck = app.session.deck();
+        let x = transform(shape).context("Missing textbox bounds")?;
+        shape.raw_xfrm = Some(super::canvas_edit::free_placement(
+            &deck.shapes(slide_id)?,
+            &deck.summary().slide_size,
+            x.ext_cx,
+            x.ext_cy,
+        ));
+    }
     app.apply_deck_edits(&[edit], None)?;
     let last = app.session.deck().shapes(slide_id)?.last().map(|s| s.id);
     select(app, last);
@@ -352,4 +411,38 @@ pub(super) fn copy_text(text: String) -> Result<()> {
 
 pub(super) fn paste_text() -> String {
     CLIP.with_borrow_mut(|clip| clip.read().to_owned())
+}
+
+#[test]
+fn copied_picture_keeps_its_bytes_when_pasted_into_another_deck() -> Result<()> {
+    let mut source = StudioApp::blank(false, false)?;
+    let slide_id = source.ui.selected_slide_id;
+    let bytes = tiny_skia::Pixmap::new(3, 4).unwrap().encode_png()?;
+    source.apply_deck_edits(
+        &[PptxEdit::AddPicture {
+            slide_id,
+            bytes: bytes.clone(),
+            xfrm: bitefoundry_pptx::Transform2D {
+                ext_cx: 127000,
+                ext_cy: 127000,
+                ..Default::default()
+            },
+            alt_desc: Some("image".into()),
+        }],
+        None,
+    )?;
+    let id = source.session.deck().shapes(slide_id)?[0].id;
+    select(&mut source, [id]);
+    let mut clip = StudioClipboard::new(MemoryClipboard::default());
+    clip.perform_action(&mut source, ActionId::Copy)?;
+    drop(source);
+    let mut target = StudioApp::blank(false, false)?;
+    clip.perform_action(&mut target, ActionId::Paste)?;
+    let deck = target.session.deck();
+    let shapes = deck.shapes(target.ui.selected_slide_id)?;
+    let ShapeKind::Picture { part_path, .. } = &shapes[0].kind else {
+        panic!()
+    };
+    assert_eq!(deck.package().read_part(part_path)?, bytes);
+    Ok(())
 }
