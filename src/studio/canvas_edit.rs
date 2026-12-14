@@ -3,11 +3,14 @@ use super::{
     chrome, clipboard, input::InputOutcome, popovers, ActionId, DragKind, EditMode,
     InPlaceTextDraft, ResizeHandle, SnapGuide, StudioApp, StudioFrameView, StudioHit,
 };
-use crate::render::{MediaCache, SceneAffine, SceneOp, ShapeHitBounds, SlideScene};
+use crate::render::{
+    MediaCache, PlaceholderGuide, SceneAffine, SceneOp, ShapeHitBounds, SlideScene,
+};
 use anyhow::{ensure, Context, Result};
 use bitefoundry_pixel_ui::{PixelSurface, UiFontRole};
 use bitefoundry_pptx::{
-    shapes::Affine2D, PptxEdit, ShapeKind, ShapeNode, TextBody, TextParagraph, TextRun, Transform2D,
+    shapes::Affine2D, GraphicFrameKind, PlaceholderRef, PptxEdit, ShapeKind, ShapeNode, SlideSize,
+    TableData, TextBody, TextParagraph, TextRun, Transform2D,
 };
 use bitefoundry_tui_mouse::HitMap;
 use cosmic_text::{FontSystem, SwashCache};
@@ -186,6 +189,9 @@ pub(super) fn selection(app: &StudioApp) -> BTreeSet<u32> {
 
 pub(super) fn select(app: &mut StudioApp, ids: impl IntoIterator<Item = u32>) {
     app.manip.selected_ids = ids.into_iter().collect();
+    app.ui.table_cell = app.ui.table_cell.filter(|(id, _, _)| {
+        app.manip.selected_ids.len() == 1 && app.manip.selected_ids.contains(id)
+    });
     app.ui.selected_shape_id = app
         .ui
         .selected_shape_id
@@ -193,7 +199,7 @@ pub(super) fn select(app: &mut StudioApp, ids: impl IntoIterator<Item = u32>) {
         .or_else(|| app.manip.selected_ids.last().copied());
 }
 
-fn apply(app: &mut StudioApp, edits: &[PptxEdit], ids: BTreeSet<u32>) -> Result<()> {
+pub(super) fn apply(app: &mut StudioApp, edits: &[PptxEdit], ids: BTreeSet<u32>) -> Result<()> {
     let primary = app.ui.selected_shape_id;
     if !edits.is_empty() {
         app.apply_deck_edits(edits, None)?;
@@ -201,6 +207,57 @@ fn apply(app: &mut StudioApp, edits: &[PptxEdit], ids: BTreeSet<u32>) -> Result<
     app.ui.selected_shape_id = primary;
     select(app, ids);
     Ok(())
+}
+
+// A nearest free rectangle touches either a center axis or an obstacle edge.
+pub(super) fn free_placement(
+    shapes: &[ShapeNode],
+    slide_size: &SlideSize,
+    w: i64,
+    h: i64,
+) -> Transform2D {
+    let max_x = (slide_size.cx_emu - w).max(0);
+    let max_y = (slide_size.cy_emu - h).max(0);
+    let center = (max_x / 2, max_y / 2);
+    let mut xs = BTreeSet::from([center.0, 0, max_x]);
+    let mut ys = BTreeSet::from([center.1, 0, max_y]);
+    let mut occupied = vec![];
+    for t in shapes.iter().filter_map(transform) {
+        let (left, top, right, bottom) = if t.rot_60k == 0 {
+            (t.off_x, t.off_y, t.off_x + t.ext_cx, t.off_y + t.ext_cy)
+        } else {
+            let b = Frame::new(&t).bounds();
+            let [left, top] = b.lo.map(|n| (n * EMU).floor() as i64);
+            let [right, bottom] = b.hi.map(|n| (n * EMU).ceil() as i64);
+            (left, top, right, bottom)
+        };
+        xs.extend([left - w, right]);
+        ys.extend([top - h, bottom]);
+        occupied.push((left, top, right, bottom));
+    }
+    let free = |&(x, y): &(i64, i64)| {
+        occupied
+            .iter()
+            .all(|&(l, t, r, b)| x >= r || y >= b || x + w <= l || y + h <= t)
+    };
+    let (off_x, off_y) = if free(&center) {
+        center
+    } else {
+        xs.into_iter()
+            .filter(|x| (0..=max_x).contains(x))
+            .flat_map(|x| ys.iter().map(move |&y| (x, y)))
+            .filter(|&(_, y)| (0..=max_y).contains(&y))
+            .filter(free)
+            .min_by_key(|&(x, y)| i128::from(x - center.0).pow(2) + i128::from(y - center.1).pow(2))
+            .unwrap_or(center)
+    };
+    Transform2D {
+        off_x,
+        off_y,
+        ext_cx: w,
+        ext_cy: h,
+        ..Default::default()
+    }
 }
 
 fn slide_bounds(app: &StudioApp) -> Bounds {
@@ -300,6 +357,9 @@ fn drag(app: &mut StudioApp, kind: DragKind, p: Pt, shift: bool, release: bool) 
         app.manip.drag = None;
     }
     if p == a {
+        if release && !shift && kind == DragKind::Move && ids.len() > 1 {
+            select(app, app.ui.selected_shape_id);
+        }
         return Ok(());
     }
     app.clicks.reset();
@@ -513,6 +573,14 @@ pub fn perform_action(app: &mut StudioApp, action: ActionId) -> Result<()> {
 }
 
 // Every offset in the editor, style map and shaped glyphs is a UTF-8 byte offset.
+fn run_str(run: &TextRun) -> &str {
+    if run.line_break {
+        "\n"
+    } else {
+        &run.text
+    }
+}
+
 fn text_draft(shape_id: u32, body: &TextBody) -> InPlaceTextDraft {
     let mut d = InPlaceTextDraft {
         shape_id,
@@ -525,15 +593,15 @@ fn text_draft(shape_id: u32, body: &TextBody) -> InPlaceTextDraft {
         d.paragraph_styles.push(p.style.clone());
         for r in &p.runs {
             d.run_boundaries.push((d.plain.len(), r.style.clone()));
-            d.plain.push_str(&r.text);
+            d.plain.push_str(run_str(r));
         }
     }
     d
 }
 
-fn paragraph_at(body: &TextBody, mut at: usize) -> (usize, usize) {
+pub(super) fn paragraph_at(body: &TextBody, mut at: usize) -> (usize, usize) {
     for (i, p) in body.paragraphs.iter().enumerate() {
-        let n = p.runs.iter().map(|r| r.text.len()).sum::<usize>();
+        let n = p.runs.iter().map(|r| run_str(r).len()).sum::<usize>();
         if at <= n {
             return (i, at);
         }
@@ -543,12 +611,12 @@ fn paragraph_at(body: &TextBody, mut at: usize) -> (usize, usize) {
 }
 
 // Leave the prefix in place and split only the run containing the caret.
-fn split_runs(p: &mut TextParagraph, mut at: usize) -> Vec<TextRun> {
+pub(super) fn split_runs(p: &mut TextParagraph, mut at: usize) -> Vec<TextRun> {
     for (i, run) in p.runs.iter_mut().enumerate() {
         if at == 0 {
             return p.runs.split_off(i);
         }
-        if at < run.text.len() {
+        if at < run_str(run).len() {
             let tail = run.text.split_off(at);
             let mut right = run.clone();
             right.text = tail;
@@ -556,7 +624,7 @@ fn split_runs(p: &mut TextParagraph, mut at: usize) -> Vec<TextRun> {
             rest.insert(0, right);
             return rest;
         }
-        at -= run.text.len();
+        at -= run_str(run).len();
     }
     vec![]
 }
@@ -572,7 +640,7 @@ fn splice_text(body: &mut TextBody, start: usize, end: usize, insert: &str) {
     if a == b && !insert.contains('\n') {
         let mut offset = 0;
         for run in &mut body.paragraphs[a].runs {
-            let limit = offset + run.text.len();
+            let limit = offset + run_str(run).len();
             if !run.line_break && left >= offset && right <= limit {
                 run.text
                     .replace_range(left - offset..right - offset, insert);
@@ -627,11 +695,12 @@ fn splice_text(body: &mut TextBody, start: usize, end: usize, insert: &str) {
 }
 
 fn refresh_text(app: &mut StudioApp, old_caret: usize) -> Result<()> {
-    let d = app.manip.text_draft.as_ref().unwrap();
+    let (Some(d), Some(_)) = (app.manip.text_draft.as_ref(), app.inline_target.as_ref()) else {
+        return Ok(());
+    };
     if d.plain == app.draft {
         return Ok(());
     }
-    let id = d.shape_id;
     let after = app.draft.floor_char_boundary(app.editor.caret);
     // Bound the common prefix by the caret to disambiguate repeated text.
     let start: usize = d.plain[..d.plain.floor_char_boundary(old_caret)]
@@ -648,41 +717,135 @@ fn refresh_text(app: &mut StudioApp, old_caret: usize) -> Result<()> {
         .map(|(ch, _)| ch.len_utf8())
         .sum();
     let end = d.plain.len() - suffix;
-    let target = app.inline_target.as_mut().unwrap();
-    let body = &mut target.original;
-    splice_text(
-        body,
-        start,
-        end,
-        &app.draft[start..app.draft.len() - suffix],
-    );
-    app.manip.text_draft = Some(text_draft(id, body));
+    let insert = app.draft[start..app.draft.len() - suffix].to_owned();
+    update_working(app, |body| splice_text(body, start, end, &insert))
+}
 
-    // Use exactly the slide renderer's shaping, wrapping and inheritance for live text.
-    let deck = app.session.deck();
-    let slide = target.slide_id;
-    let mut shapes = deck.shapes(slide)?;
-    fn replace(nodes: &mut [ShapeNode], id: u32, body: &TextBody) {
+type Cell = (u32, usize, usize);
+
+#[derive(Clone)]
+struct Working {
+    owner: usize,
+    body: TextBody,
+    guide: Option<PlaceholderGuide>,
+}
+
+impl Working {
+    fn check_owner(&self, app: &StudioApp) -> Result<()> {
+        // The immutable package buffer survives moves of StudioApp during an edit.
+        ensure!(
+            self.owner == app.session.deck().package().source_bytes().as_ptr().addr(),
+            "The active document changed. Reopen the text editor."
+        );
+        Ok(())
+    }
+}
+
+// One active editor on the Studio event loop, like the native clipboard.
+// The shared InPlaceTextDraft holds the byte/style map used by both renderers.
+thread_local! {
+    static WORKING: std::cell::RefCell<Option<Working>> = const { std::cell::RefCell::new(None) };
+}
+
+fn placeholder(guide: &PlaceholderGuide, body: TextBody) -> ShapeNode {
+    ShapeNode {
+        id: 0,
+        name: guide.kind.clone(),
+        alt_title: None,
+        alt_desc: None,
+        placeholder: Some(PlaceholderRef {
+            kind: guide.kind.clone(),
+            idx: guide.idx,
+        }),
+        raw_xfrm: None,
+        effective_xfrm: None,
+        xml_span: Default::default(),
+        kind: ShapeKind::Shape {
+            geom: None,
+            fill: bitefoundry_pptx::FillSpec::None,
+            line: None,
+            shadow: None,
+            text: Some(Box::new(body)),
+        },
+    }
+}
+
+fn table(app: &StudioApp, id: u32) -> Result<TableData> {
+    let shapes = app.session.deck().shapes(app.ui.selected_slide_id)?;
+    let Some(ShapeKind::GraphicFrame(GraphicFrameKind::Table(t))) =
+        super::selected_shape(shapes, id).map(|s| s.kind)
+    else {
+        anyhow::bail!("Select a table")
+    };
+    Ok(t)
+}
+
+fn preview(app: &mut StudioApp, id: u32, working: &Working) -> Result<()> {
+    fn replace(nodes: &mut [ShapeNode], id: u32, body: &TextBody, cell: Option<Cell>) {
         for node in nodes {
             match &mut node.kind {
                 ShapeKind::Shape { text, .. } if node.id == id => {
                     *text = Some(Box::new(body.clone()))
                 }
-                ShapeKind::Group { children, .. } => replace(children, id, body),
+                ShapeKind::GraphicFrame(GraphicFrameKind::Table(t)) if node.id == id => {
+                    if let Some((_, r, c)) = cell {
+                        t.rows[r].cells[c].text.clone_from(body);
+                    }
+                }
+                ShapeKind::Group { children, .. } => replace(children, id, body, cell),
                 _ => {}
             }
         }
     }
-    replace(&mut shapes, id, body);
-    let scene = SlideScene::from_parts(
-        deck,
-        slide,
-        &mut app.fonts.fonts,
-        &deck.slide_resolved(slide)?.slide,
-        &shapes,
-    )?;
+    let deck = app.session.deck();
+    let slide = app.ui.selected_slide_id;
+    let mut shapes = deck.shapes(slide)?;
+    let mut inherit = deck.slide_resolved(slide)?.slide;
+    if let Some(g) = &working.guide {
+        let mut node = placeholder(g, working.body.clone());
+        let slot = deck
+            .layouts()
+            .iter()
+            .find(|l| Some(&l.part_path) == inherit.layout_part.as_ref())
+            .and_then(|l| {
+                l.placeholders
+                    .iter()
+                    .find(|s| Some(&s.placeholder) == node.placeholder.as_ref())
+            })
+            .context("Missing layout placeholder")?;
+        let mut info = slot.clone();
+        info.shape_id = id;
+        info.layout = node.placeholder.clone();
+        node.id = id;
+        node.effective_xfrm = slot.effective_xfrm.or(slot.raw_xfrm);
+        inherit.placeholders.push(info);
+        shapes.push(node);
+    } else {
+        replace(&mut shapes, id, &working.body, app.ui.table_cell);
+    }
+    let scene = SlideScene::from_parts(deck, slide, &mut app.fonts.fonts, &inherit, &shapes)?;
     app.scene = Some((app.deck_epoch, slide, scene));
     Ok(())
+}
+
+pub(super) fn update_working(
+    app: &mut StudioApp,
+    change: impl FnOnce(&mut TextBody),
+) -> Result<()> {
+    let Some(d) = app.manip.text_draft.as_ref() else {
+        return Ok(());
+    };
+    let id = d.shape_id;
+    let selection = d.selection;
+    WORKING.with_borrow_mut(|state| {
+        let Some(working) = state else { return Ok(()) };
+        working.check_owner(app)?;
+        change(&mut working.body);
+        let mut next = text_draft(id, &working.body);
+        next.selection = selection;
+        app.manip.text_draft = Some(next);
+        preview(app, id, working)
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -695,13 +858,32 @@ struct Cluster {
     height: f32,
 }
 
-fn clusters(scene: &SlideScene, id: u32) -> Vec<Cluster> {
+fn inside([l, t, w, h]: [f32; 4], [x, y]: Pt) -> bool {
+    (l..l + w).contains(&x) && (t..t + h).contains(&y)
+}
+
+fn cell_rect(scene: &SlideScene, cell: Option<Cell>) -> Option<[f32; 4]> {
+    let key = cell?;
+    scene
+        .table_cells
+        .iter()
+        .find(|c| (c.shape_id, c.row, c.col) == key)
+        .map(|c| c.rect_pt)
+}
+
+fn clusters(scene: &SlideScene, id: u32, cell: Option<Cell>) -> Vec<Cluster> {
     let mut out = vec![];
+    let rect = cell_rect(scene, cell);
     for op in &scene.ops {
-        let SceneOp::DrawText { shape_id, runs, .. } = op else {
+        let SceneOp::DrawText {
+            shape_id,
+            runs,
+            box_pt,
+        } = op
+        else {
             continue;
         };
-        if *shape_id != id {
+        if *shape_id != id || rect.is_some_and(|r| !inside(r, [box_pt[0], box_pt[1]])) {
             continue;
         }
         for r in runs {
@@ -738,10 +920,10 @@ fn clusters(scene: &SlideScene, id: u32) -> Vec<Cluster> {
     out
 }
 
-fn caret_at(scene: &SlideScene, id: u32, p: Pt) -> Option<usize> {
+fn caret_at(scene: &SlideScene, id: u32, cell: Option<Cell>, p: Pt) -> Option<usize> {
     let b = scene.hit_bounds.iter().find(|b| b.shape_id == id)?;
     let [x, y] = map(matrix(b.transform).invert()?, p);
-    clusters(scene, id)
+    clusters(scene, id, cell)
         .iter()
         .flat_map(|g| {
             let dy = (y - g.top - g.height / 2.).abs();
@@ -759,65 +941,254 @@ fn owns(s: &ShapeNode, id: u32) -> bool {
         || matches!(&s.kind, ShapeKind::Group { children, .. } if children.iter().any(|c| owns(c, id)))
 }
 
+fn start_draft(app: &mut StudioApp, id: u32, guide: Option<PlaceholderGuide>) -> Result<()> {
+    let Some(target) = &app.inline_target else {
+        return Ok(());
+    };
+    let d = text_draft(id, &target.original);
+    if app.draft == super::plain(&target.original) && d.plain != app.draft {
+        app.draft.clone_from(&d.plain);
+        app.editor.caret = app.draft.len();
+    }
+    let working = Working {
+        owner: app.session.deck().package().source_bytes().as_ptr().addr(),
+        body: target.original.clone(),
+        guide,
+    };
+    app.manip = Default::default();
+    if working.guide.is_some() {
+        preview(app, id, &working)?;
+    } else {
+        select(app, [id]);
+    }
+    app.manip.text_draft = Some(d);
+    WORKING.set(Some(working));
+    Ok(())
+}
+
+fn begin_special(
+    app: &mut StudioApp,
+    id: u32,
+    original: TextBody,
+    guide: Option<PlaceholderGuide>,
+) -> Result<()> {
+    let action = ActionId::InsertTextBox;
+    app.begin_input(
+        EditMode::InlineText {
+            shape_id: Some(id),
+            is_notes: false,
+            label: action.label(app.ui.ko).into(),
+        },
+        text_draft(id, &original).plain,
+    );
+    app.inline_target = Some(super::InlineTarget {
+        slide_id: app.ui.selected_slide_id,
+        action,
+        original,
+    });
+    start_draft(app, id, guide)
+}
+
+/// Default text for the Insert gallery's roundRect preset.
+#[allow(dead_code)] // Used when constructing AddShape in Studio wiring.
+pub(super) fn rounded_text() -> TextBody {
+    let mut body = super::text_body("", false);
+    body.props.anchor = Some(bitefoundry_pptx::TextAnchor::Center);
+    body.props.left_inset = Some(12 * 12700);
+    body.props.right_inset = body.props.left_inset;
+    let p = &mut body.paragraphs[0];
+    p.style.align = Some(bitefoundry_pptx::TextAlign::Center);
+    p.runs[0].style.fill = Some(super::solid([255; 3]));
+    body
+}
+
+pub(super) fn begin_placeholder(app: &mut StudioApp, guide: &PlaceholderGuide) -> Result<()> {
+    let slide = app.ui.selected_slide_id;
+    let scene = app.ensure_scene(slide)?;
+    let id = (1..)
+        .find(|id| !scene.hit_bounds.iter().any(|b| b.shape_id == *id))
+        .context("Missing preview ID")?;
+    select(app, []);
+    begin_special(app, id, TextBody::default(), Some(guide.clone()))
+}
+
 pub(super) fn begin_text(app: &mut StudioApp, id: u32, click: Option<Pt>) -> Result<()> {
     let slide = app.ui.selected_slide_id;
-    app.ui.selected_shape_id = Some(id);
-    app.begin_inline(slide, ActionId::InsertTextBox)?;
-    app.manip = Default::default();
-    select(app, [id]);
-    app.manip.text_draft = Some(text_draft(
-        id,
-        &app.inline_target.as_ref().unwrap().original,
-    ));
+    let cell = app.ui.table_cell.filter(|c| c.0 == id);
+    if let Some((_, r, c)) = cell {
+        let t = table(app, id)?;
+        let body = t
+            .rows
+            .get(r)
+            .and_then(|row| row.cells.get(c))
+            .context("Missing table cell")?
+            .text
+            .clone();
+        begin_special(app, id, body, None)?;
+    } else {
+        app.ui.selected_shape_id = Some(id);
+        app.begin_inline(slide, ActionId::InsertTextBox)?;
+        start_draft(app, id, None)?;
+    }
     if let Some(p) = click {
-        if let Some(at) = caret_at(app.ensure_scene(slide)?, id, p) {
+        if let Some(at) = caret_at(app.ensure_scene(slide)?, id, cell, p) {
             app.editor.caret = app.draft.floor_char_boundary(at);
         }
     }
     Ok(())
 }
 
+#[allow(dead_code)] // InsertTextBox entry point for Studio wiring.
+pub(super) fn begin_new_textbox(app: &mut StudioApp, slide_id: u32, shape_id: u32) -> Result<()> {
+    if slide_id != app.ui.selected_slide_id {
+        app.select_slide(slide_id);
+    }
+    app.ui.table_cell = None;
+    begin_text(app, shape_id, None)?;
+    app.draft.clear();
+    app.editor.caret = 0;
+    refresh_text(app, 0)
+}
+
 pub(super) fn finish_text(app: &mut StudioApp, commit: bool) -> Result<()> {
-    let id = app.manip.text_draft.as_ref().unwrap().shape_id;
+    let Some(id) = app.manip.text_draft.as_ref().map(|d| d.shape_id) else {
+        return Ok(());
+    };
     app.editor.flush();
-    let shapes = app.session.deck().shapes(app.ui.selected_slide_id)?;
-    let parent = shapes
-        .iter()
-        .find(|s| owns(s, id))
-        .context("Missing shape")?
-        .id;
     if commit {
         refresh_text(app, app.editor.caret)?;
-        let target = app.inline_target.as_ref().unwrap();
-        let slide_id = target.slide_id;
-        let old = super::selected_shape(shapes, id).context("Missing shape")?;
-        let before = match old.kind {
-            ShapeKind::Shape {
-                text: Some(body), ..
-            } => super::plain(&body),
-            _ => String::new(),
-        };
-        if before != app.draft {
-            let text = target.original.clone();
+    }
+    let Some(target) = &app.inline_target else {
+        return Ok(());
+    };
+    let Some(working) = WORKING.with_borrow(Clone::clone) else {
+        return Ok(());
+    };
+    working.check_owner(app)?;
+    let Working { body, guide, .. } = working;
+    let slide_id = target.slide_id;
+    let mut parent = None;
+    if let Some(g) = guide {
+        if commit && !app.draft.trim().is_empty() {
             app.apply_deck_edits(
-                &[PptxEdit::SetText {
+                &[PptxEdit::AddShape {
                     slide_id,
-                    shape_id: id,
-                    text,
+                    shape: Box::new(placeholder(&g, body)),
                 }],
                 None,
             )?;
+            parent = app.session.deck().shapes(slide_id)?.last().map(|s| s.id);
+        }
+    } else {
+        parent = app
+            .session
+            .deck()
+            .shapes(slide_id)?
+            .iter()
+            .find(|s| owns(s, id))
+            .map(|s| s.id);
+        if commit && target.original != body {
+            let edit = if let Some((_, r, c)) = app.ui.table_cell {
+                let mut table = table(app, id)?;
+                table.rows[r].cells[c].text = body;
+                PptxEdit::SetTable {
+                    slide_id,
+                    shape_id: Some(id),
+                    xfrm: None,
+                    table,
+                }
+            } else {
+                PptxEdit::SetText {
+                    slide_id,
+                    shape_id: id,
+                    text: body,
+                }
+            };
+            app.apply_deck_edits(&[edit], None)?;
         }
     }
+    WORKING.set(None);
     app.cancel_inline_edit();
-    select(app, [parent]);
+    select(app, parent);
     Ok(())
+}
+
+fn advance_cell(app: &mut StudioApp, back: bool) -> Result<()> {
+    let Some((id, r, c)) = app.ui.table_cell else {
+        return Ok(());
+    };
+    let t = table(app, id)?;
+    let cells: Vec<_> = t
+        .rows
+        .iter()
+        .enumerate()
+        .flat_map(|(i, row)| {
+            row.cells
+                .iter()
+                .enumerate()
+                .filter(|(_, cell)| !cell.h_merge && !cell.v_merge)
+                .map(move |(j, _)| (id, i, j))
+        })
+        .collect();
+    let at = cells
+        .iter()
+        .position(|&v| v == (id, r, c))
+        .context("Missing active cell")?;
+    finish_text(app, true)?;
+    app.ui.table_cell = Some(cells[cycle(at, cells.len(), back)]);
+    begin_text(app, id, None)
+}
+
+fn cycle(i: usize, n: usize, back: bool) -> usize {
+    if back {
+        (i + n - 1) % n
+    } else {
+        (i + 1) % n
+    }
+}
+
+fn vertical(app: &mut StudioApp, id: u32, down: bool) -> Result<()> {
+    app.editor.flush();
+    let at = app.editor.caret;
+    let cell = app.ui.table_cell;
+    let glyphs = clusters(app.ensure_scene(app.ui.selected_slide_id)?, id, cell);
+    let Some(here) = nearest(&glyphs, at) else {
+        return Ok(());
+    };
+    let x = if at <= here.start { here.x } else { here.right };
+    let line = |g: &Cluster| g.top + g.height * (0.85 / 1.1);
+    if let Some((pos, _, _)) = glyphs
+        .iter()
+        .filter_map(|g| {
+            let dy = (line(g) - line(here)) * if down { 1. } else { -1. };
+            (dy > 0.5).then_some((g, dy))
+        })
+        .flat_map(|(g, dy)| {
+            [
+                (g.start, dy, (g.x - x).abs()),
+                (g.end, dy, (g.right - x).abs()),
+            ]
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)))
+    {
+        app.editor.caret = app.draft.floor_char_boundary(pos);
+    }
+    Ok(())
+}
+
+fn nearest(glyphs: &[Cluster], at: usize) -> Option<&Cluster> {
+    glyphs
+        .iter()
+        .min_by_key(|g| (g.start.abs_diff(at).min(g.end.abs_diff(at)), g.start != at))
 }
 
 fn text_input(app: &mut StudioApp, event: &Event) -> Result<()> {
     use KeyCode::*;
     let old = app.editor.caret;
-    let d = app.manip.text_draft.as_mut().unwrap();
+    let Some(d) = app.manip.text_draft.as_mut() else {
+        return Ok(());
+    };
+    let id = d.shape_id;
     let anchor = d.selection.map_or(old, |(a, _)| a);
     let range = anchor.min(old)..anchor.max(old);
     let mut paste = None;
@@ -828,9 +1199,12 @@ fn text_input(app: &mut StudioApp, event: &Event) -> Result<()> {
             let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
             let shift = k.modifiers.contains(KeyModifiers::SHIFT);
             match k.code {
-                Esc => return finish_text(app, false),
-                Enter if shift => paste = Some("\n".into()),
-                Enter => return finish_text(app, true),
+                Esc => return finish_text(app, app.ui.table_cell.is_none()),
+                Enter if ctrl || app.ui.table_cell.is_some() => return finish_text(app, true),
+                Enter => paste = Some("\n".into()),
+                Tab | BackTab if app.ui.table_cell.is_some() => {
+                    return advance_cell(app, shift || k.code == BackTab)
+                }
                 F(8) => {
                     app.perform_action(ActionId::ToggleLang);
                     return Ok(());
@@ -858,12 +1232,14 @@ fn text_input(app: &mut StudioApp, event: &Event) -> Result<()> {
                 }
                 Left | Right | Home | End | Up | Down => {
                     if matches!(k.code, Up | Down) {
-                        app.editor.vertical(&app.draft, k.code == Down);
+                        vertical(app, id, k.code == Down)?;
                     } else {
                         app.editor.edit(&mut app.draft, *k, true);
                     }
-                    d.selection =
-                        (shift && anchor != app.editor.caret).then_some((anchor, app.editor.caret));
+                    if let Some(d) = &mut app.manip.text_draft {
+                        d.selection = (shift && anchor != app.editor.caret)
+                            .then_some((anchor, app.editor.caret));
+                    }
                     return Ok(());
                 }
                 Delete | Backspace => erase = !range.is_empty(),
@@ -889,6 +1265,16 @@ fn text_input(app: &mut StudioApp, event: &Event) -> Result<()> {
     refresh_text(app, anchor.min(old))
 }
 
+fn hit_cell(scene: &SlideScene, id: u32, pt: Pt) -> Option<Cell> {
+    scene.table_cells.iter().find_map(|c| {
+        if c.shape_id != id {
+            return None;
+        }
+        let point = map(matrix(c.transform).invert()?, pt);
+        inside(c.rect_pt, point).then_some((id, c.row, c.col))
+    })
+}
+
 fn mouse(app: &mut StudioApp, m: MouseEvent) -> Result<bool> {
     use MouseButton::{Left, Right};
     use MouseEventKind::{Down, Drag, Up};
@@ -903,25 +1289,34 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> Result<bool> {
     let pt = app.viewport.px_to_pt(pixel);
     let slide = app.ui.selected_slide_id;
     if let Some(draft) = &app.manip.text_draft {
-        if app.text_ui || !matches!(m.kind, Down(Left) | Drag(Left)) {
+        if !matches!(m.kind, Down(Left | Right) | Drag(Left)) {
             return Ok(false);
         }
         let id = draft.shape_id;
         let anchor = draft.selection.map_or(app.editor.caret, |(a, _)| a);
+        let cell = app.ui.table_cell;
         let scene = app.ensure_scene(slide)?;
-        if m.kind == Down(Left)
-            && (hit != Some(StudioHit::CanvasStage) || hit_test_shape(scene, pt) != Some(id))
-        {
+        let same = match hit {
+            Some(StudioHit::CanvasShape(other)) => other == id && cell.is_none(),
+            Some(StudioHit::TableCell(i, r, c)) => cell == Some((i, r, c)),
+            Some(StudioHit::CanvasStage | StudioHit::Placeholder(_)) => {
+                hit_test_shape(scene, pt) == Some(id) && hit_cell(scene, id, pt) == cell
+            }
+            _ => false,
+        };
+        if m.kind == Down(Right) || (m.kind == Down(Left) && !same) {
             finish_text(app, true)?;
+        } else {
+            if let Some(at) = caret_at(scene, id, cell, pt) {
+                app.editor.flush();
+                app.editor.caret = app.draft.floor_char_boundary(at);
+                if let Some(d) = &mut app.manip.text_draft {
+                    d.selection =
+                        (shift || m.kind == Drag(Left)).then_some((anchor, app.editor.caret));
+                }
+            }
             return Ok(true);
         }
-        if let Some(at) = caret_at(scene, id, pt) {
-            app.editor.flush();
-            app.editor.caret = app.draft.floor_char_boundary(at);
-            app.manip.text_draft.as_mut().unwrap().selection =
-                (shift || m.kind == Drag(Left)).then_some((anchor, app.editor.caret));
-        }
-        return Ok(true);
     }
     if let Some(kind) = app.manip.drag {
         if matches!(m.kind, Drag(Left) | Up(Left)) {
@@ -929,10 +1324,27 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> Result<bool> {
             return Ok(true);
         }
     }
+    if m.kind == Down(Right) {
+        if let Some(StudioHit::FilmstripSlide(id)) = hit {
+            app.select_slide(id);
+            app.ui.table_cell = None;
+            app.ui.active_popover = Some(super::RibbonPopover::ContextMenu {
+                x: m.column,
+                y: m.row,
+                slide_index: Some(app.current_slide_index()),
+            });
+            return Ok(true);
+        }
+    }
     if !matches!(m.kind, Down(Left | Right))
         || !matches!(
             hit,
-            Some(StudioHit::CanvasShape(_) | StudioHit::CanvasStage)
+            Some(
+                StudioHit::CanvasShape(_)
+                    | StudioHit::CanvasStage
+                    | StudioHit::Placeholder(_)
+                    | StudioHit::TableCell(..)
+            )
         )
     {
         return Ok(false);
@@ -943,7 +1355,17 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> Result<bool> {
     let shapes = app.session.deck().shapes(slide)?;
     let mut kind = None;
     let raw = match hit {
-        Some(StudioHit::CanvasShape(id)) => Some(id),
+        Some(StudioHit::CanvasShape(id) | StudioHit::TableCell(id, ..)) => Some(id),
+        Some(StudioHit::Placeholder(i)) if m.kind == Down(Left) => {
+            let guide = app
+                .ensure_scene(slide)?
+                .placeholder_guides
+                .get(i)
+                .context("Missing placeholder")?
+                .clone();
+            begin_placeholder(app, &guide)?;
+            return Ok(true);
+        }
         _ if app.text_ui => None,
         _ => {
             if ids.len() == 1 && m.kind == Down(Left) {
@@ -958,21 +1380,61 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> Result<bool> {
                 }
             }
             if app.viewport.px_to_norm(pixel).is_some() {
-                hit_test_shape(app.ensure_scene(slide)?, pt)
+                let scene = app.ensure_scene(slide)?;
+                let raw = hit_test_shape(scene, pt);
+                if raw.is_none() && kind.is_none() && m.kind == Down(Left) && !shift {
+                    if let Some(g) = scene
+                        .placeholder_guides
+                        .iter()
+                        .rev()
+                        .find(|g| inside(g.rect_pt, pt))
+                        .cloned()
+                    {
+                        begin_placeholder(app, &g)?;
+                        return Ok(true);
+                    }
+                }
+                raw
             } else {
                 None
             }
         }
     };
     let id = raw.and_then(|child| shapes.iter().find(|s| owns(s, child)).map(|s| s.id));
+    let previous = app.ui.table_cell;
+    app.ui.table_cell = match (hit, raw) {
+        (Some(StudioHit::TableCell(i, r, c)), _) => Some((i, r, c)),
+        (_, Some(i)) if !app.text_ui && kind.is_none() && !shift => {
+            hit_cell(app.ensure_scene(slide)?, i, pt)
+        }
+        _ => None,
+    };
+    if m.kind == Down(Right) {
+        if let Some(id) = id {
+            if !ids.contains(&id) {
+                select(app, [id]);
+            }
+            app.ui.selected_shape_id = Some(id);
+            app.ui.active_popover = Some(super::RibbonPopover::ContextMenu {
+                x: m.column,
+                y: m.row,
+                slide_index: None,
+            });
+            app.clicks.reset();
+            return Ok(true);
+        }
+        return Ok(false);
+    }
     if kind.is_none() {
         if let Some(id) = id {
-            if double && !shift && m.kind == Down(Left) && active == Some(id) {
+            if double && !shift && ids.len() == 1 && active == Some(id) {
                 let target = raw.unwrap();
-                if matches!(
-                    super::selected_shape(shapes, target).map(|s| s.kind),
-                    Some(ShapeKind::Shape { .. })
-                ) {
+                if (app.ui.table_cell.is_some() && app.ui.table_cell == previous)
+                    || matches!(
+                        super::selected_shape(shapes, target).map(|s| s.kind),
+                        Some(ShapeKind::Shape { .. })
+                    )
+                {
                     begin_text(app, target, (!app.text_ui).then_some(pt))?;
                     return Ok(true);
                 }
@@ -980,7 +1442,7 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> Result<bool> {
             if shift && ids.remove(&id) {
                 active = ids.last().copied();
             } else {
-                if !shift && !ids.contains(&id) {
+                if !shift && (app.text_ui || !ids.contains(&id)) {
                     ids.clear();
                 }
                 ids.insert(id);
@@ -998,18 +1460,12 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> Result<bool> {
     app.ui.selected_shape_id = active;
     app.manip = super::DirectManipState {
         selected_ids: ids,
-        drag: if app.text_ui || m.kind == Down(Right) {
-            None
-        } else {
-            kind
-        },
+        drag: if app.text_ui { None } else { kind },
         anchor_pt: pt,
         current_pt: pt,
         ..Default::default()
     };
-    if m.kind == Down(Right) && active.is_some() {
-        popovers::open(app)?;
-    }
+
     Ok(true)
 }
 
@@ -1026,10 +1482,7 @@ fn route(app: &mut StudioApp, event: &Event) -> Result<bool> {
             }
             // Shapes created via the ribbon already have the shared inline editor open.
             if app.manip.text_draft.is_none() {
-                app.manip.text_draft = Some(text_draft(
-                    id,
-                    &app.inline_target.as_ref().unwrap().original,
-                ));
+                start_draft(app, id, None)?;
             }
             // The shared Editor may also have received a paste from the text UI.
             refresh_text(app, app.editor.caret)?;
@@ -1045,6 +1498,12 @@ fn route(app: &mut StudioApp, event: &Event) -> Result<bool> {
     match event {
         Event::Paste(s) => clipboard::paste_plain(app, s)?,
         Event::Mouse(m) => return mouse(app, *m),
+        Event::Key(k)
+            if k.modifiers.contains(KeyModifiers::CONTROL) && matches!(k.code, Char('a' | 'A')) =>
+        {
+            let shapes = app.session.deck().shapes(app.ui.selected_slide_id)?;
+            select(app, shapes.iter().map(|s| s.id));
+        }
         Event::Key(k) if !selection(app).is_empty() => match k.code {
             Enter | F(2) if !k.modifiers.contains(KeyModifiers::SHIFT) => {
                 let id = app
@@ -1055,6 +1514,54 @@ fn route(app: &mut StudioApp, event: &Event) -> Result<bool> {
                 begin_text(app, id, None)?;
             }
             F(4) => popovers::open(app)?,
+            Char('d' | 'D') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                clipboard::duplicate(app)?
+            }
+            Tab | BackTab => {
+                let shapes = app.session.deck().shapes(app.ui.selected_slide_id)?;
+                if let Some(i) = shapes
+                    .iter()
+                    .position(|s| Some(s.id) == app.ui.selected_shape_id)
+                {
+                    let back = k.code == BackTab || k.modifiers.contains(KeyModifiers::SHIFT);
+                    app.ui.table_cell = None;
+                    select(app, [shapes[cycle(i, shapes.len(), back)].id]);
+                }
+            }
+            Left | Right | Up | Down
+                if !k
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+            {
+                let step = if k.modifiers.contains(KeyModifiers::SHIFT) {
+                    1.
+                } else {
+                    4.
+                };
+                let delta = match k.code {
+                    Left => [-step, 0.],
+                    Right => [step, 0.],
+                    Up => [0., -step],
+                    _ => [0., step],
+                };
+                let slide_id = app.ui.selected_slide_id;
+                let ids = selection(app);
+                let edits = app
+                    .session
+                    .deck()
+                    .shapes(slide_id)?
+                    .iter()
+                    .filter(|s| ids.contains(&s.id))
+                    .filter_map(|s| {
+                        Some(PptxEdit::MoveResizeRotateShape {
+                            slide_id,
+                            shape_id: s.id,
+                            xfrm: translate(transform(s)?, delta),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                apply(app, &edits, ids)?;
+            }
             Delete => {
                 let slide_id = app.ui.selected_slide_id;
                 let edits = selection(app)
@@ -1062,6 +1569,7 @@ fn route(app: &mut StudioApp, event: &Event) -> Result<bool> {
                     .map(|shape_id| PptxEdit::DeleteShape { slide_id, shape_id })
                     .collect::<Vec<_>>();
                 app.apply_deck_edits(&edits, None)?;
+                app.ui.table_cell = None;
             }
             _ => return Ok(false),
         },
@@ -1107,8 +1615,10 @@ fn paint_text(
         .find(|b| b.shape_id == draft.shape_id)?;
     let tx = matrix(b.transform);
     let project = |p| local(view, map(tx, p));
-    let at = view.editor.caret;
-    let glyphs = clusters(scene, draft.shape_id);
+    let at = view
+        .draft
+        .floor_char_boundary(view.editor.caret.min(view.draft.len()));
+    let glyphs = clusters(scene, draft.shape_id, view.ui.table_cell);
     if let Some((a, b)) = draft.selection {
         for g in glyphs
             .iter()
@@ -1120,21 +1630,27 @@ fn paint_text(
             }
         }
     }
-    let (mut x, mut y, mut h) = (7.2, 3.6, 18.);
-    if let Some(g) = glyphs
-        .iter()
-        .min_by_key(|g| (g.start.abs_diff(at).min(g.end.abs_diff(at)), g.start != at))
-    {
+    let [left, top, ..] = cell_rect(scene, view.ui.table_cell).unwrap_or(b.local_rect_pt);
+    let (mut x, mut y, mut h) = (left + 7.2, top + 3.6, 18.);
+    if let Some(g) = nearest(&glyphs, at) {
         x = if at <= g.start { g.x } else { g.right };
         y = g.top;
         h = g.height;
         if at > g.end {
-            let lines = view.draft[g.end..at].matches('\n').count();
+            let start = view.draft.floor_char_boundary(g.end.min(view.draft.len()));
+            let lines = view
+                .draft
+                .get(start..at)
+                .unwrap_or_default()
+                .matches('\n')
+                .count();
             if lines > 0 {
-                x = 7.2;
+                x = left + 7.2;
                 y += h * lines as f32;
             }
         }
+    } else {
+        y += h * view.draft[..at].matches('\n').count() as f32;
     }
     let p = map(tx, [x, y + h / 2.]);
     let px = view.viewport.pt_to_px(p);
@@ -1176,6 +1692,10 @@ fn paint_selection(view: &StudioFrameView<'_>, scene: &SlideScene, surf: &mut Pi
     for b in &scene.hit_bounds {
         if !state.selected_ids.contains(&b.shape_id)
             && Some(b.shape_id) != view.ui.selected_shape_id
+            && !state
+                .text_draft
+                .as_ref()
+                .is_some_and(|d| d.shape_id == b.shape_id)
         {
             continue;
         }
@@ -1203,6 +1723,24 @@ fn paint_selection(view: &StudioFrameView<'_>, scene: &SlideScene, surf: &mut Pi
                 let [x, y] = handle(h).map(f32::round);
                 surf.fill_rect([x - 4., y - 4., 8., 8.], accent);
                 surf.fill_rect([x - 2., y - 2., 4., 4.], [255; 4]);
+            }
+        }
+    }
+    if let Some((id, r, c)) = view
+        .ui
+        .table_cell
+        .filter(|v| Some(v.0) == view.ui.selected_shape_id)
+    {
+        if let Some(cell) = scene
+            .table_cells
+            .iter()
+            .find(|v| (v.shape_id, v.row, v.col) == (id, r, c))
+        {
+            let [x, y, w, h] = cell.rect_pt;
+            let corners = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]]
+                .map(|p| local(view, map(matrix(cell.transform), p)));
+            if let Some(path) = polygon(corners) {
+                surf.stroke_path(&path, 2.5, accent);
             }
         }
     }
@@ -1236,6 +1774,103 @@ fn paint_selection(view: &StudioFrameView<'_>, scene: &SlideScene, surf: &mut Pi
     }
 }
 
+fn paint_guides(view: &StudioFrameView<'_>, scene: &SlideScene, slot: &mut chrome::Slot<'_, '_>) {
+    use cosmic_text::{Attrs, Buffer, Metrics, Shaping};
+    if scene.placeholder_guides.is_empty() {
+        return;
+    }
+    let color = [99, 112, 130, 220];
+    let obstacles = scene
+        .hit_bounds
+        .iter()
+        .map(|s| {
+            let [_, _, w, h] = s.local_rect_pt;
+            let rect = Frame {
+                tx: matrix(s.transform),
+                w,
+                h,
+            }
+            .bounds();
+            Bounds::new(local(view, rect.lo), local(view, rect.hi))
+        })
+        .collect::<Vec<_>>();
+    let covered = |[x, y, w, h]: [f32; 4]| {
+        obstacles
+            .iter()
+            .any(|s| x < s.hi[0] && x + w > s.lo[0] && y < s.hi[1] && y + h > s.lo[1])
+    };
+    for guide in &scene.placeholder_guides {
+        let [x, y, w, h] = guide.rect_pt;
+        let [l, t] = local(view, [x, y]).map(f32::round);
+        let [r, b] = local(view, [x + w, y + h]).map(f32::round);
+        for (start, end, vertical) in [(l, r, false), (t, b, true)] {
+            let mut pos = start.max(0.);
+            let limit = end.min(view.viewport.canvas_px[2 + usize::from(vertical)]);
+            while pos < limit {
+                let length = (limit - pos).min(6.);
+                for edge in if vertical { [l, r] } else { [t, b] } {
+                    let dash = if vertical {
+                        [edge, pos, 1., length]
+                    } else {
+                        [pos, edge, length, 1.]
+                    };
+                    if !covered(dash) {
+                        slot.surf.fill_rect(dash, color);
+                    }
+                }
+                pos += 10.;
+            }
+        }
+        let prompt = match (guide.kind.as_str(), view.ui.ko) {
+            ("title" | "ctrTitle", false) => "Click to add title",
+            ("title" | "ctrTitle", true) => "제목을 입력하십시오",
+            ("subTitle", false) => "Click to add subtitle",
+            ("subTitle", true) => "부제목을 입력하십시오",
+            (_, false) => "Click to add text",
+            (_, true) => "텍스트를 입력하십시오",
+        };
+        // Blend onto the slide itself: the UI text rasterizer expects opaque pixels.
+        let size = (view.cell_px.1 as f32 * 0.95).min((b - t) * 0.75);
+        if size <= 0. {
+            continue;
+        }
+        let height = size * 1.2;
+        let mut buffer = Buffer::new_empty(Metrics::new(size, height));
+        buffer.set_text(prompt, &Attrs::new(), Shaping::Advanced, None);
+        buffer.shape_until_scroll(slot.fonts, false);
+        let Some(run) = buffer.layout_runs().next() else {
+            continue;
+        };
+        let left = (l + r - run.line_w) / 2.;
+        let mid = (t + b - height) / 2.;
+        let Some((left, top)) = [
+            (left, mid),
+            (l + 10., mid),
+            (r - run.line_w - 10., mid),
+            (left, t + 2.),
+            (left, b - height - 2.),
+        ]
+        .into_iter()
+        .find(|&(x, y)| !covered([x, y, run.line_w, height])) else {
+            continue;
+        };
+        let origin = [left, top + run.line_y].map(f64::from);
+        for g in run.glyphs {
+            let glyph = bitefoundry_pixel_ui::snapped_glyph(g, origin, 1.);
+            if let Some(img) = slot.swash.get_image(slot.fonts, glyph.cache_key) {
+                slot.surf.blend_glyph_image(
+                    slot.fonts,
+                    &glyph,
+                    img,
+                    color,
+                    false,
+                    [l, t, r, b].map(|n| n as i32),
+                );
+            }
+        }
+    }
+}
+
 pub fn paint_canvas_stage(
     view: &StudioFrameView<'_>,
     scene: &SlideScene,
@@ -1245,8 +1880,8 @@ pub fn paint_canvas_stage(
     surf: &mut PixelSurface<'_>,
     hits: &mut HitMap<StudioHit>,
 ) -> Option<(u16, u16)> {
-    if view.manip.text_draft.is_some() {
-        // The in-place editor replaces the legacy inline strip over the slide.
+    if view.manip.text_draft.is_some() || popovers::active(view) {
+        // Both editors paint their own caret in place of the legacy strip.
         let ui = super::StudioUiState {
             edit_mode: EditMode::Normal,
             ..view.ui.clone()
@@ -1270,6 +1905,17 @@ pub fn paint_canvas_stage(
         return None;
     }
     if !popovers::active(view) {
+        paint_guides(
+            view,
+            scene,
+            &mut chrome::Slot {
+                area,
+                surf,
+                fonts,
+                swash,
+                hits,
+            },
+        );
         paint_selection(view, scene, surf);
     }
     if let Some(draft) = &view.manip.text_draft {
@@ -1306,7 +1952,386 @@ pub fn paint_canvas_stage(
         });
     }
     if popovers::active(view) {
-        popovers::paint(view, &mut slot);
+        return popovers::paint(view, &mut slot);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        format_drawer::{apply_shape_format, apply_text_format, ShapeFormatPatch, TextFormatPatch},
+        DrawerKind, SlideViewport,
+    };
+    use super::*;
+    use ratatui::crossterm::event::{
+        KeyCode::*,
+        KeyEvent,
+        MouseButton::Left as Primary,
+        MouseEventKind::{Down as Press, Up as Release},
+    };
+
+    fn workspace() -> Result<StudioApp> {
+        let mut app = StudioApp::blank(false, false)?;
+        let area = Rect::new(0, 0, 960, 540);
+        app.ui.last_cell_px = (1, 1);
+        app.viewport = SlideViewport::fullscreen(area, (1, 1), 960., 540.);
+        app.layout.canvas = area;
+        app.hits.push(area, StudioHit::CanvasStage);
+        Ok(app)
+    }
+
+    fn press(app: &mut StudioApp, code: KeyCode, mods: KeyModifiers) -> Result<()> {
+        assert!(route(app, &Event::Key(KeyEvent::new(code, mods)))?);
+        Ok(())
+    }
+
+    fn click(app: &mut StudioApp, pt: Pt) -> Result<()> {
+        for kind in [Press(Primary), Release(Primary)] {
+            mouse(
+                app,
+                MouseEvent {
+                    kind,
+                    column: pt[0] as u16,
+                    row: pt[1] as u16,
+                    modifiers: KeyModifiers::NONE,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn placeholder_click_is_lazy_and_inherits_the_layout() -> Result<()> {
+        let mut app = workspace()?;
+        let slide = app.ui.selected_slide_id;
+        let guide = app.ensure_scene(slide)?.placeholder_guides[0].clone();
+        let [x, y, w, h] = guide.rect_pt;
+        let center = [x + w / 2., y + h / 2.];
+        click(&mut app, center)?;
+        assert!(app.manip.text_draft.is_some() && app.draft.is_empty());
+        assert!(app.session.deck().shapes(slide)?.is_empty());
+        press(&mut app, Esc, KeyModifiers::NONE)?;
+        assert!(!app.dirty && !app.session.can_undo());
+        click(&mut app, center)?;
+        route(&mut app, &Event::Paste("한글".into()))?;
+        assert!(!app.dirty);
+        press(&mut app, Enter, KeyModifiers::NONE)?;
+        assert_eq!(app.draft, "한글\n");
+        press(&mut app, Esc, KeyModifiers::NONE)?;
+        let shapes = app.session.deck().shapes(slide)?;
+        assert_eq!(shapes.len(), 1);
+        assert_eq!(shapes[0].raw_xfrm, None);
+        assert_eq!(
+            shapes[0].placeholder,
+            Some(PlaceholderRef {
+                kind: guide.kind,
+                idx: guide.idx
+            })
+        );
+        assert_eq!(app.ui.selected_shape_id, Some(shapes[0].id));
+        assert_eq!(app.deck_epoch, 1);
+        assert_eq!(app.ensure_scene(slide)?.placeholder_guides.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn placement_multi_selection_and_shape_keys() -> Result<()> {
+        let mut app = workspace()?;
+        let slide = app.ui.selected_slide_id;
+        app.perform_action(ActionId::InsertRect);
+        let deck = app.session.deck();
+        let shapes = deck.shapes(slide)?;
+        let a = transform(&shapes[0]).unwrap();
+        let b = free_placement(&shapes, &deck.summary().slide_size, a.ext_cx, a.ext_cy);
+        assert!((b.off_x - a.off_x).abs() >= a.ext_cx || (b.off_y - a.off_y).abs() >= a.ext_cy);
+        let mut node = shapes[0].clone();
+        node.id = 0;
+        node.raw_xfrm = Some(b);
+        app.apply_deck_edits(
+            &[PptxEdit::AddShape {
+                slide_id: slide,
+                shape: Box::new(node),
+            }],
+            None,
+        )?;
+        select(&mut app, [shapes[0].id]);
+        press(&mut app, Char('a'), KeyModifiers::CONTROL)?;
+        assert_eq!(selection(&app).len(), 2);
+        click(&mut app, [480., 270.])?;
+        assert_eq!(selection(&app), BTreeSet::from([shapes[0].id]));
+        press(&mut app, Right, KeyModifiers::NONE)?;
+        press(&mut app, Left, KeyModifiers::SHIFT)?;
+        assert_eq!(
+            app.session.deck().shapes(slide)?[0].raw_xfrm.unwrap().off_x,
+            a.off_x + 38100
+        );
+        press(&mut app, Tab, KeyModifiers::NONE)?;
+        assert_ne!(app.ui.selected_shape_id, Some(shapes[0].id));
+        press(&mut app, Char('d'), KeyModifiers::CONTROL)?;
+        assert_eq!(app.session.deck().shapes(slide)?.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn format_preserves_selection_geometry_and_original() -> Result<()> {
+        let mut app = workspace()?;
+        let slide = app.ui.selected_slide_id;
+        app.perform_action(ActionId::InsertTextBox);
+        let id = app.ui.selected_shape_id.unwrap();
+        begin_new_textbox(&mut app, slide, id)?;
+        assert!(app.draft.is_empty());
+        route(&mut app, &Event::Paste("Hello".into()))?;
+        press(&mut app, Enter, KeyModifiers::CONTROL)?;
+        let x = Transform2D {
+            off_x: 1234567,
+            off_y: 765432,
+            ext_cx: 3000123,
+            ext_cy: 1500007,
+            rot_60k: 345678,
+            ..Default::default()
+        };
+        apply(
+            &mut app,
+            &[PptxEdit::MoveResizeRotateShape {
+                slide_id: slide,
+                shape_id: id,
+                xfrm: x,
+            }],
+            BTreeSet::from([id]),
+        )?;
+        apply_shape_format(
+            &mut app,
+            ShapeFormatPatch::Fill(super::super::solid([12, 98, 37])),
+        )?;
+        apply_text_format(&mut app, TextFormatPatch::Bold(true))?;
+        apply_text_format(&mut app, TextFormatPatch::Color([12, 34, 56]))?;
+        begin_text(&mut app, id, None)?;
+        let before = app.inline_target.as_ref().unwrap().original.clone();
+        assert_eq!(app.draft, "Hello");
+        apply_text_format(&mut app, TextFormatPatch::Italic(true))?;
+        assert_eq!(app.inline_target.as_ref().unwrap().original, before);
+        press(&mut app, Esc, KeyModifiers::NONE)?;
+        assert_eq!(app.ui.selected_shape_id, Some(id));
+        assert_eq!(app.manip.selected_ids, BTreeSet::from([id]));
+        let shape = app.session.deck().shapes(slide)?.remove(0);
+        assert_eq!(shape.raw_xfrm, Some(x));
+        let ShapeKind::Shape {
+            text: Some(body), ..
+        } = shape.kind
+        else {
+            panic!()
+        };
+        let style = &body.paragraphs[0].runs[0].style;
+        assert_eq!((style.bold, style.italic), (Some(true), Some(true)));
+        assert_eq!(style.fill, Some(super::super::solid([12, 34, 56])));
+        app.toggle_drawer(DrawerKind::Format);
+        let area = Rect::new(0, 0, 160, 44);
+        app.render_pixel_rgba(area, (8, 16)).unwrap();
+        assert!(app
+            .hits
+            .find_rect(|h| matches!(h, StudioHit::FormatField(_)))
+            .is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn merged_cell_tab_keeps_other_runs_links_and_fills() -> Result<()> {
+        let mut app = workspace()?;
+        let slide_id = app.ui.selected_slide_id;
+        app.perform_action(ActionId::InsertTable);
+        let id = app.ui.selected_shape_id.unwrap();
+        let mut t = table(&app, id)?;
+        t.rows[0].cells[0].grid_span = 2;
+        t.rows[0].cells[1].h_merge = true;
+        t.rows[0].cells[2].row_span = 2;
+        t.rows[1].cells[2].v_merge = true;
+        let other = &mut t.rows[2].cells[0];
+        other.text = super::super::text_body("다른 셀", false);
+        other.text.paragraphs[0].runs[0].style.bold = Some(true);
+        other.borders.insert(
+            "lnT".into(),
+            bitefoundry_pptx::LineSpec {
+                width_emu: Some(25400),
+                fill: super::super::solid([90, 40, 30]),
+                ..Default::default()
+            },
+        );
+        other.text.paragraphs[0].runs.push(TextRun {
+            text: "2".into(),
+            field_type: Some("slidenum".into()),
+            ..Default::default()
+        });
+        other.text.paragraphs[0].runs[0].hyperlink = Some(
+            bitefoundry_pptx::HyperlinkAction::External("https://example.com/".into()),
+        );
+        app.apply_deck_edits(
+            &[PptxEdit::SetTable {
+                slide_id,
+                shape_id: Some(id),
+                xfrm: None,
+                table: t,
+            }],
+            None,
+        )?;
+        let t = table(&app, id)?;
+        let first = &app.ensure_scene(slide_id)?.table_cells[0];
+        let [x, y, w, h] = first.rect_pt;
+        let point = map(matrix(first.transform), [x + w * 0.75, y + h / 2.]);
+        click(&mut app, point)?;
+        assert_eq!(app.ui.table_cell, Some((id, 0, 0)));
+        press(&mut app, F(2), KeyModifiers::NONE)?;
+        route(&mut app, &Event::Paste("cell".into()))?;
+        press(&mut app, Tab, KeyModifiers::NONE)?;
+        assert_eq!(app.ui.table_cell, Some((id, 0, 2)));
+        press(&mut app, BackTab, KeyModifiers::SHIFT)?;
+        assert_eq!(app.draft, "cell");
+        press(&mut app, Tab, KeyModifiers::SHIFT)?;
+        assert_eq!(app.ui.table_cell, Some((id, 2, 2)));
+        route(&mut app, &Event::Paste("cancel".into()))?;
+        press(&mut app, Esc, KeyModifiers::NONE)?;
+        app.ui.table_cell = Some((id, 1, 1));
+        press(&mut app, Enter, KeyModifiers::NONE)?;
+        press(&mut app, Tab, KeyModifiers::NONE)?;
+        assert_eq!(app.ui.table_cell, Some((id, 2, 0)));
+        press(&mut app, Tab, KeyModifiers::NONE)?;
+        route(&mut app, &Event::Paste("committed".into()))?;
+        press(&mut app, Enter, KeyModifiers::NONE)?;
+        let after = table(&app, id)?;
+        assert_eq!(
+            super::super::plain(&after.rows[2].cells[1].text),
+            "committed"
+        );
+        assert_eq!(super::super::plain(&after.rows[0].cells[0].text), "cell");
+        assert_eq!(super::super::plain(&after.rows[2].cells[2].text), "");
+        let old = &t.rows[2].cells[0];
+        let new = &after.rows[2].cells[0];
+        assert_eq!(old.fill, new.fill);
+        assert!(!old.borders.is_empty());
+        assert_eq!(old.borders, new.borders);
+        assert_eq!(
+            new.text.paragraphs[0].runs[1].field_type.as_deref(),
+            Some("slidenum")
+        );
+        let run = |cell: &bitefoundry_pptx::TableCell| {
+            let mut r = cell.text.paragraphs[0].runs[0].clone();
+            r.xml_span = None;
+            r
+        };
+        assert_eq!(run(old), run(new));
+        Ok(())
+    }
+
+    #[test]
+    fn interleaved_documents_never_commit_the_other_draft() -> Result<()> {
+        let mut first = workspace()?;
+        let mut second = workspace()?;
+        for app in [&mut first, &mut second] {
+            app.perform_action(ActionId::InsertRect);
+            let id = app.ui.selected_shape_id.unwrap();
+            begin_text(app, id, None)?;
+        }
+        route(&mut second, &Event::Paste("second".into()))?;
+        let revision = first.deck_epoch;
+        assert!(finish_text(&mut first, true).is_err());
+        assert_eq!(first.deck_epoch, revision);
+        finish_text(&mut second, true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn outside_click_commits_then_dispatches_once_and_right_click_selects() -> Result<()> {
+        let mut app = workspace()?;
+        let slide = app.ui.selected_slide_id;
+        app.perform_action(ActionId::InsertRect);
+        let id = app.ui.selected_shape_id.unwrap();
+        select(&mut app, []);
+        mouse(
+            &mut app,
+            MouseEvent {
+                kind: Press(MouseButton::Right),
+                column: 480,
+                row: 270,
+                modifiers: KeyModifiers::NONE,
+            },
+        )?;
+        assert_eq!(app.ui.selected_shape_id, Some(id));
+        assert_eq!(
+            app.ui.active_popover,
+            Some(super::super::RibbonPopover::ContextMenu {
+                x: 480,
+                y: 270,
+                slide_index: None
+            })
+        );
+        app.ui.active_popover = None;
+        begin_text(&mut app, id, None)?;
+        route(&mut app, &Event::Paste("first click".into()))?;
+        let area = app.layout.canvas;
+        app.hits.push(
+            Rect::new(0, 0, 10, 2),
+            StudioHit::Action(ActionId::NewSlide),
+        );
+        super::super::input::handle_event(
+            &mut app,
+            Event::Mouse(MouseEvent {
+                kind: Press(Primary),
+                column: 1,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            }),
+            area,
+        );
+        assert_eq!(app.session.deck().slides().len(), 2);
+        assert_ne!(app.ui.selected_slide_id, slide);
+        let shapes = app.session.deck().shapes(slide)?;
+        let ShapeKind::Shape {
+            text: Some(body), ..
+        } = &shapes[0].kind
+        else {
+            panic!()
+        };
+        assert_eq!(super::super::plain(body), "first click");
+        Ok(())
+    }
+
+    #[test]
+    fn soft_break_offsets_are_utf8_safe_during_paint() -> Result<()> {
+        let mut app = workspace()?;
+        app.perform_action(ActionId::InsertRect);
+        let shape_id = app.ui.selected_shape_id.unwrap();
+        let slide_id = app.ui.selected_slide_id;
+        let mut text = super::super::text_body("한", false);
+        text.paragraphs[0].runs.extend([
+            TextRun {
+                line_break: true,
+                ..Default::default()
+            },
+            TextRun {
+                text: "글🦀".into(),
+                ..Default::default()
+            },
+        ]);
+        app.apply_deck_edits(
+            &[PptxEdit::SetText {
+                slide_id,
+                shape_id,
+                text,
+            }],
+            None,
+        )?;
+        begin_text(&mut app, shape_id, None)?;
+        assert_eq!(app.draft, "한\n글🦀");
+        press(&mut app, Up, KeyModifiers::NONE)?;
+        assert!(app.editor.caret <= 3);
+        press(&mut app, Down, KeyModifiers::NONE)?;
+        assert!(app.editor.caret >= 4);
+        for at in 0..=app.draft.len() {
+            app.editor.caret = at;
+            app.render_pixel_rgba(Rect::new(0, 0, 120, 36), (8, 16))
+                .unwrap();
+        }
+        press(&mut app, Esc, KeyModifiers::NONE)?;
+        Ok(())
+    }
 }
