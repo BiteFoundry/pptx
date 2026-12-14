@@ -218,6 +218,11 @@ fn inline(mut text: &str) -> Vec<TextRun> {
             }
         };
         if let Some((body, tail)) = pair {
+            if mark == "[" && body.is_empty() && plain.ends_with('!') {
+                plain.pop();
+                text = tail;
+                continue;
+            }
             flush(&mut runs, &mut plain, &style);
             run.text = body.into();
             runs.push(run);
@@ -303,7 +308,6 @@ fn parse(markdown: &str) -> (Option<&str>, Vec<Slide>) {
             });
             continue;
         }
-        let slide = current.get_or_insert_with(Slide::default);
         if line.starts_with('|') {
             let mut table = vec![cells(line)];
             while let Some(row) = lines.next_if(|r| r.trim_start().starts_with('|')) {
@@ -318,14 +322,29 @@ fn parse(markdown: &str) -> (Option<&str>, Vec<Slide>) {
                 }
                 table.push(values);
             }
-            slide.tables.push(table);
+            current
+                .get_or_insert_with(Slide::default)
+                .tables
+                .push(table);
+        } else if let Some(subheading) = line
+            .strip_prefix("### ")
+            .or_else(|| line.strip_prefix("#### "))
+        {
+            let mut p = paragraph(subheading.trim(), 0, false);
+            for run in &mut p.runs {
+                run.style.bold = Some(true);
+            }
+            current.get_or_insert_with(Slide::default).body.push(p);
         } else if let Some(note) = line.strip_prefix('>') {
             let note = note.trim();
             let text = note
                 .strip_prefix("**Notes:**")
                 .or_else(|| note.strip_prefix("Notes:"))
                 .unwrap_or(note);
-            slide.notes.push(paragraph(text.trim(), 0, false));
+            current
+                .get_or_insert_with(Slide::default)
+                .notes
+                .push(paragraph(text.trim(), 0, false));
         } else {
             let indent = raw[..raw.len() - raw.trim_start().len()]
                 .replace('\t', "  ")
@@ -341,15 +360,37 @@ fn parse(markdown: &str) -> (Option<&str>, Vec<Slide>) {
                         s.strip_prefix(prefix).map(|body| format!("{mark} {body}"))
                     })
             });
-            slide.body.push(paragraph(
+            let p = paragraph(
                 checklist.as_deref().or(item).unwrap_or(line),
                 level,
                 item.is_some() && checklist.is_none(),
-            ));
+            );
+            if !p.runs.is_empty() {
+                current.get_or_insert_with(Slide::default).body.push(p);
+            }
         }
     }
     slides.extend(current);
     (title, slides)
+}
+
+#[test]
+fn empty_images_and_subheadings_in_body() {
+    let (_, slides) = parse(
+        "![](cover)\n## Slide\n![](url)\n- ![](url)\n### Summary\n#### A *detail*\nSee ![](url)[link](target)",
+    );
+    assert_eq!(slides.len(), 1);
+    let body = &slides[0].body;
+    assert_eq!(body.len(), 3);
+    assert_eq!(body[0].runs[0].text, "Summary");
+    assert_eq!(body[1].runs[0].text, "A ");
+    assert_eq!(body[1].runs[1].style.italic, Some(true));
+    for p in &body[..2] {
+        assert!(p.style.bullet.is_none());
+        assert!(p.runs.iter().all(|r| r.style.bold == Some(true)));
+    }
+    assert_eq!(body[2].runs[0].text, "See ");
+    assert!(body[2].runs[1].hyperlink.is_some());
 }
 
 fn table_data(rows: Table, bounds: Transform2D) -> TableData {

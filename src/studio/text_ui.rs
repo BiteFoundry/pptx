@@ -575,9 +575,14 @@ pub(super) fn slide_card(
     }
 }
 
-fn layout_label(name: &str, ko: bool) -> &str {
+pub(super) fn layout_label(name: &str, ko: bool) -> &str {
     if !ko {
-        return name;
+        return match name {
+            "TitleAndContent" => "Title & Content",
+            "SectionHeader" => "Section Header",
+            "TwoContent" => "Two Content",
+            _ => name,
+        };
     }
     match name {
         "Title" | "Title Slide" => "제목 슬라이드",
@@ -618,10 +623,14 @@ fn status(buf: &mut Buffer, view: &StudioFrameView<'_>, hits: &mut Hits) {
             StatusPlay,
         ),
         (
-            if ko {
-                "텍스트 보기 · F6 픽셀"
-            } else {
-                "Text View · F6 Pixel"
+            match (
+                ko,
+                view.protocol == bitefoundry_media::TerminalImageProtocol::Halfblock,
+            ) {
+                (true, true) => "텍스트 보기",
+                (false, true) => "Text View",
+                (true, false) => "텍스트 보기 · F6 픽셀",
+                _ => "Text View · F6 Pixel",
             },
             normal,
             Action(ActionId::ToggleTextUi),
@@ -826,7 +835,13 @@ fn export(
     );
 }
 
-fn modal(frame: &mut Frame<'_>, view: &StudioFrameView<'_>, hits: &mut Hits, help_scroll: usize) {
+fn modal(
+    frame: &mut Frame<'_>,
+    view: &StudioFrameView<'_>,
+    hits: &mut Hits,
+    help_scroll: usize,
+    canvas: Rect,
+) {
     let s = &view.styles;
     let area = frame.area();
     let ko = view.ui.ko;
@@ -907,6 +922,37 @@ fn modal(frame: &mut Frame<'_>, view: &StudioFrameView<'_>, hits: &mut Hits, hel
                 }
                 hits.push(row, ModalItem(index));
             }
+            return;
+        }
+        EditMode::InlineText {
+            label,
+            is_notes: false,
+            ..
+        } if canvas.height >= 3 => {
+            let card = Rect {
+                height: 3,
+                ..canvas
+            };
+            let hint = match (view.ui.table_cell.is_some(), ko) {
+                (_, true) if super::popovers::active(view) => " Enter 적용 · Esc 취소 ",
+                (_, false) if super::popovers::active(view) => " Enter apply · Esc cancel ",
+                (true, true) => " Tab/Shift+Tab 셀 이동 · Enter/Esc 완료 ",
+                (true, false) => " Tab/Shift+Tab move · Enter/Esc done ",
+                (false, true) => " Enter 줄바꿈 · Ctrl+Enter/Esc 완료 ",
+                (false, false) => " Enter newline · Ctrl+Enter/Esc done ",
+            };
+            fill_surface(frame.buffer_mut(), card, s.surface_bar_style());
+            frame.render_widget(
+                Block::bordered()
+                    .title(label.as_str())
+                    .title_bottom(hint)
+                    .border_style(s.accent_bold_style()),
+                card,
+            );
+            let field = card.inner(Margin::new(1, 1));
+            hits.push(card, ModalCard);
+            hits.push(field, ModalInput);
+            input(frame, view, field, true);
             return;
         }
         EditMode::InlineText { label, .. } => (label.as_str(), 12),
@@ -1005,6 +1051,7 @@ pub fn popover_items(view: &StudioFrameView<'_>, hits: &Hits) -> Vec<String> {
                 .into(),
             Choice::Theme(i) => bitefoundry_pptx::builtin_themes()[i].0.into(),
             Choice::Font(name) => name,
+            Choice::FontSize(sz) => (sz as f32 / 100.).to_string(),
             Choice::Color(Some([r, g, b])) => format!("#{r:02X}{g:02X}{b:02X}"),
             Choice::Color(None) => match (view.ui.active_popover, ko) {
                 (Some(RibbonPopover::ColorPicker(super::ColorTarget::Text)), true) => "자동",
@@ -1026,6 +1073,11 @@ fn popover(frame: &mut Frame<'_>, view: &StudioFrameView<'_>, hits: &mut Hits, p
     let (x, y) = match pop {
         RibbonPopover::ContextMenu { x, y, .. } => (x, y),
         RibbonPopover::Overflow => (area.right() - width, view.layout.top.bottom()),
+        RibbonPopover::FontSizePicker => (
+            hits.find_rect(|h| *h == Action(ActionId::FontSize))
+                .map_or(view.layout.canvas.x, |r| r.x),
+            view.layout.top.bottom(),
+        ),
         _ => (view.layout.left.right(), view.layout.top.bottom()),
     };
     let card = Rect::new(
@@ -1041,7 +1093,14 @@ fn popover(frame: &mut Frame<'_>, view: &StudioFrameView<'_>, hits: &mut Hits, p
         Block::bordered().border_style(view.styles.accent_bold_style()),
         card,
     );
-    for (i, (row, label)) in card.inner(Margin::new(1, 1)).rows().zip(items).enumerate() {
+    let inner = card.inner(Margin::new(1, 1));
+    let offset = selection_offset(
+        view.ui.popover_selected,
+        items.len(),
+        inner.height as usize,
+        0,
+    );
+    for (row, (i, label)) in inner.rows().zip(items.into_iter().enumerate().skip(offset)) {
         let hit = if matches!(pop, RibbonPopover::ContextMenu { .. }) {
             ContextMenuItem(i)
         } else {
@@ -1051,7 +1110,7 @@ fn popover(frame: &mut Frame<'_>, view: &StudioFrameView<'_>, hits: &mut Hits, p
             frame.buffer_mut(),
             row,
             &format!(" {label}"),
-            if view.ui.hover == Some(hit) {
+            if view.ui.popover_selected == i || view.ui.hover == Some(hit) {
                 view.styles.nav_selection()
             } else {
                 view.styles.primary_style()
@@ -1086,9 +1145,14 @@ pub fn draw_text_ui_scrolled(
     }
     let mut layout = view.layout;
     // On compact screens share the canvas with the drawer so text stays readable.
-    if let Some(drawer) = layout.filmstrip_overlay {
-        let extra = drawer
-            .width
+    if view.ui.filmstrip_open
+        && layout.left.width == layout.rail_cols
+        && layout.right_drawer_overlay.is_none()
+    {
+        let extra = view
+            .ui
+            .filmstrip_width
+            .unwrap_or(24)
             .min((area.width / 3).saturating_sub(layout.left.width));
         layout.left.width += extra;
         for panel in [&mut layout.canvas, &mut layout.notes] {
@@ -1126,7 +1190,7 @@ pub fn draw_text_ui_scrolled(
     {
         popover(frame, view, hits, pop)
     }
-    modal(frame, view, hits, help_scroll);
+    modal(frame, view, hits, help_scroll, layout.canvas);
 }
 
 #[cfg(test)]
@@ -1318,6 +1382,7 @@ mod tests {
     #[test]
     fn f6_keeps_selection_notes_and_live_draft() -> anyhow::Result<()> {
         let mut app = StudioApp::blank(false, false)?;
+        app.protocol = bitefoundry_media::TerminalImageProtocol::Kitty;
         app.perform_action(ActionId::NewSlide);
         app.perform_action(ActionId::EditNotes);
         app.draft = "발표자 메모".into();
@@ -1351,6 +1416,7 @@ mod tests {
     #[test]
     fn localized_stage_and_drawer_hits() -> anyhow::Result<()> {
         let mut app = StudioApp::blank(true, true)?;
+        app.protocol = bitefoundry_media::TerminalImageProtocol::Kitty;
         let (text, hits) = draw(&mut app, 80, 24)?;
         for word in [
             "슬라이드 1/1",
@@ -1391,6 +1457,7 @@ mod tests {
         app.perform_action(ActionId::ToggleAuditDrawer);
         let (text, hits) = draw(&mut app, 80, 24)?;
         assert!(text.contains("발표자 노트가 없습니다"), "{text}");
+        assert!(text.contains("[i]") || text.contains("[!]"));
         let row = hits.find_rect(|h| *h == ModalItem(0)).unwrap();
         assert_eq!(hits.hit(row.x, row.y), Some(ModalItem(0)));
         Ok(())

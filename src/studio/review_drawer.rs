@@ -780,7 +780,8 @@ mod tests {
             &Event::Key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL)),
         );
         app.prepare_layout(Rect::new(0, 0, 80, 24), (1, 2));
-        let rect = app.layout.right_drawer_overlay.unwrap();
+        let rect = app.layout.right_drawer;
+        assert!(!rect.is_empty());
         let d = app.right_drawer.as_mut().unwrap();
         assert_eq!(d.kind, DrawerKind::Files);
         d.file_hits = (0..50).map(|i| format!("file{i}")).collect();

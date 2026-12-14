@@ -104,6 +104,7 @@ pub struct StudioApp {
     pub right_drawer: Option<RightDrawerState>,
     pub manip: DirectManipState,
     pub text_ui: bool,
+    no_color: bool,
     pub quit: bool,
     pub toasts: ToastQueue,
     pub hits: HitMap<StudioHit>,
@@ -189,6 +190,7 @@ impl StudioApp {
                 ..Default::default()
             },
             text_ui,
+            no_color: false,
             quit: false,
             toasts: ToastQueue::new(),
             hits: HitMap::new(),
@@ -216,6 +218,9 @@ impl StudioApp {
     }
 
     pub fn styles(&self) -> SemanticStyles {
+        if self.no_color {
+            return SemanticStyles::new(bitefoundry_theme::no_color());
+        }
         let base = if self.ui.dark {
             editorial_dark()
         } else {
@@ -296,7 +301,7 @@ impl StudioApp {
 
     fn reveal_slide(&mut self, idx: usize) {
         let area = self.layout.filmstrip_overlay.unwrap_or(self.layout.left);
-        if area.is_empty() || !self.ui.filmstrip_open {
+        if area.is_empty() || (!self.ui.filmstrip_open && self.layout.filmstrip_overlay.is_none()) {
             return;
         }
         let (cw, ch) = self.ui.last_cell_px;
@@ -652,9 +657,24 @@ impl StudioApp {
                     )
                 });
             }
+            ToggleFilmstrip if !self.text_ui && (1..90).contains(&self.layout.top.width) => {
+                self.ui.compact_filmstrip_open = !self.ui.compact_filmstrip_open;
+            }
             ToggleFilmstrip => self.ui.filmstrip_open = !self.ui.filmstrip_open,
             ToggleNotes => self.begin_inline(current()?.slide_id, EditNotes)?,
             ToggleNotesPane => self.ui.notes_open = !self.ui.notes_open,
+            ToggleTextUi if self.no_color => self.toasts.info(if ko {
+                "NO_COLOR 설정으로 텍스트 보기를 사용합니다"
+            } else {
+                "NO_COLOR uses text view"
+            }),
+            ToggleTextUi if self.text_ui && self.protocol == TerminalImageProtocol::Halfblock => {
+                self.toasts.info(if ko {
+                    "하프블록 터미널은 텍스트 보기를 사용합니다"
+                } else {
+                    "Halfblock uses text view"
+                })
+            }
             ToggleTextUi => self.text_ui = !self.text_ui,
             ZoomIn | ZoomOut | ZoomFit => {
                 self.ui.pan_pt = [0.; 2];
@@ -689,7 +709,8 @@ impl StudioApp {
             ThemeGallery => self.toggle_menu(RibbonPopover::ThemeGallery),
             ShapeGallery => self.toggle_menu(RibbonPopover::ShapeGallery),
             ArrangeMenu => self.toggle_menu(RibbonPopover::ArrangeMenu),
-            FontSize | FontSizeUp | FontSizeDown | ToggleBold | ToggleItalic | ToggleUnderline
+            FontSize => self.toggle_menu(RibbonPopover::FontSizePicker),
+            FontSizeUp | FontSizeDown | ToggleBold | ToggleItalic | ToggleUnderline
             | ToggleBullets | CycleAlign => {
                 use format_drawer::TextFormatPatch::*;
                 let style = chrome::selected_style(&self.frame_view()).unwrap_or_default();
@@ -784,6 +805,19 @@ impl StudioApp {
 
     fn toggle_menu(&mut self, menu: RibbonPopover) {
         self.ui.active_popover = (self.ui.active_popover != Some(menu)).then_some(menu);
+        self.ui.popover_selected = if menu == RibbonPopover::FontSizePicker {
+            chrome::font_sizes(&self.frame_view()).1
+        } else {
+            0
+        };
+    }
+
+    fn menu_items(&self) -> Vec<chrome::Choice> {
+        chrome::popover_items(
+            &self.frame_view(),
+            &self.hits,
+            (!self.text_ui).then_some(&self.fonts.fonts),
+        )
     }
 
     fn choose(&mut self, index: usize) -> Result<()> {
@@ -792,13 +826,7 @@ impl StudioApp {
             apply_shape_format, apply_text_format, ShapeFormatPatch as Shape,
             TextFormatPatch as Text,
         };
-        let choice = chrome::popover_items(
-            &self.frame_view(),
-            &self.hits,
-            (!self.text_ui).then_some(&self.fonts.fonts),
-        )
-        .into_iter()
-        .nth(index);
+        let choice = self.menu_items().into_iter().nth(index);
         let menu = self.ui.active_popover.take();
         let slide_id = self.ui.selected_slide_id;
         match choice.context("Missing menu item")? {
@@ -827,6 +855,7 @@ impl StudioApp {
                     None,
                 )?;
             }
+            Choice::FontSize(sz) => apply_text_format(self, Text::Size(sz))?,
             Choice::Font(font) => apply_text_format(self, Text::Font(font))?,
             Choice::Color(rgb) => {
                 let fill = rgb.map_or(FillSpec::None, solid);
@@ -1384,6 +1413,13 @@ impl StudioApp {
         } else {
             text_ui::draw_text_ui_scrolled(frame, &view, &mut self.hits, self.ui.help_scroll);
         }
+        if self.no_color {
+            // Slide content can supply its own RGB fills independently of the theme.
+            for cell in &mut frame.buffer_mut().content {
+                cell.fg = ratatui::style::Color::Reset;
+                cell.bg = ratatui::style::Color::Reset;
+            }
+        }
         Ok(())
     }
 }
@@ -1414,13 +1450,28 @@ struct Display {
 
 impl Display {
     fn probe(&mut self, app: &mut StudioApp, protocol: ProtocolArg) {
+        app.no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+        if app.no_color || protocol == ProtocolArg::Halfblock {
+            app.text_ui = true;
+            app.protocol = TerminalImageProtocol::Halfblock;
+            return;
+        }
+        if app.text_ui {
+            // The first F6 will probe the requested graphics protocol.
+            app.protocol = match protocol {
+                ProtocolArg::Sixel => TerminalImageProtocol::Sixel,
+                ProtocolArg::Iterm2 => TerminalImageProtocol::ITerm2,
+                _ => TerminalImageProtocol::Kitty,
+            };
+            return;
+        }
         let (caps, passthrough) =
             probe_terminal_graphics_caps_with_passthrough(protocol.to_preference());
         self.caps = caps;
         self.compositor.set_tmux_passthrough(passthrough);
         app.protocol = caps.protocol;
         app.text_ui = caps.protocol == TerminalImageProtocol::Halfblock;
-        if app.text_ui && protocol != ProtocolArg::Halfblock {
+        if app.text_ui {
             app.toasts.warn("No graphics reply. Using text view.");
         }
     }
@@ -1521,9 +1572,7 @@ pub(crate) fn run_scoped(
         ..Default::default()
     })?;
     let mut display = Display::default();
-    if !app.text_ui {
-        display.probe(&mut app, flags.protocol);
-    }
+    display.probe(&mut app, flags.protocol);
     if app.ui.ko && !app.text_ui {
         let fonts = &mut app.fonts.fonts;
         let faces: Vec<_> = fonts.db().faces().map(|f| (f.id, f.weight)).collect();
@@ -1915,7 +1964,7 @@ mod tests {
     fn drawer_and_export_actions_survive_resize_and_slideshow() -> Result<()> {
         let mut app = StudioApp::blank(false, false)?;
         let wide = Rect::new(0, 0, 160, 40);
-        let narrow = Rect::new(0, 0, 80, 24);
+        let narrow = Rect::new(0, 0, 79, 24);
         let cell = (6, 12);
         app.perform_action(ToggleFilesDrawer);
         app.right_drawer.as_mut().unwrap().width = Some(32);
@@ -1953,6 +2002,91 @@ mod tests {
             app.cancel_inline_edit();
         }
         assert!(matches!(app.ui.edit_mode, EditMode::Normal));
+        Ok(())
+    }
+
+    #[test]
+    fn launch_display_honors_no_color_and_halfblock() -> Result<()> {
+        use ratatui::{
+            backend::{Backend, TestBackend},
+            style::Color,
+        };
+        let Ok(mode) = std::env::var("PPTX_DISPLAY_TEST_CHILD") else {
+            for value in ["1", ""] {
+                let status = std::process::Command::new(std::env::current_exe()?)
+                    .args([
+                        "--exact",
+                        "studio::tests::launch_display_honors_no_color_and_halfblock",
+                    ])
+                    .env(
+                        "PPTX_DISPLAY_TEST_CHILD",
+                        if value.is_empty() {
+                            "halfblock"
+                        } else {
+                            "mono"
+                        },
+                    )
+                    .env("NO_COLOR", value)
+                    .status()?;
+                assert!(status.success());
+            }
+            return Ok(());
+        };
+        let mono = mode == "mono";
+        let mut app = StudioApp::blank(false, false)?;
+        Display::default().probe(
+            &mut app,
+            if mono {
+                ProtocolArg::Auto
+            } else {
+                ProtocolArg::Halfblock
+            },
+        );
+        assert_eq!(app.no_color, mono);
+        assert!(app.text_ui);
+        let mut term = Terminal::new(TestBackend::new(120, 40))?;
+        term.draw(|frame| app.draw_text(frame).unwrap())?;
+        let buf = term.backend().buffer();
+        let text: String = buf.content.iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("Text View") && !text.contains("F6 Pixel"));
+        if mono {
+            assert!(buf
+                .content
+                .iter()
+                .all(|c| c.fg == Color::Reset && c.bg == Color::Reset));
+            let mut bytes = Vec::new();
+            CrosstermBackend::new(&mut bytes).draw(
+                buf.content
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| ((i % 120) as u16, (i / 120) as u16, c)),
+            )?;
+            let ansi = std::str::from_utf8(&bytes)?;
+            for seq in ansi.split("\x1b[").skip(1) {
+                let end = seq.find(|c: char| c.is_ascii_alphabetic()).unwrap();
+                if seq.as_bytes()[end] == b'm' {
+                    for code in seq[..end].split(';').filter_map(|s| s.parse::<u8>().ok()) {
+                        assert!(!matches!(code, 30..=49 | 58 | 90..=107), "color SGR {seq}");
+                    }
+                }
+            }
+        }
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        input::handle_event(
+            &mut app,
+            Event::Key(KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE)),
+            buf.area,
+        );
+        assert!(app.text_ui);
+        let toast = app.frame_view().toast.unwrap().0;
+        assert_eq!(
+            toast,
+            if mono {
+                "NO_COLOR uses text view"
+            } else {
+                "Halfblock uses text view"
+            }
+        );
         Ok(())
     }
 

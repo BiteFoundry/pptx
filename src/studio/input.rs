@@ -36,6 +36,7 @@ pub fn handle_event(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome 
         app.ui.hover = None;
         app.clicks.reset();
         if matches!(ev, Event::Resize(..)) {
+            app.ui.compact_filmstrip_open = false;
             app.hits.clear();
         }
         return Base;
@@ -44,8 +45,24 @@ pub fn handle_event(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome 
         if !is_actionable_key(k) {
             return Ignored;
         }
-        if app.ui.active_popover.take().is_some() && !matches!(k.code, KeyCode::F(5 | 6)) {
-            return Base;
+        if app.ui.active_popover.is_some() {
+            match k.code {
+                KeyCode::Up | KeyCode::Down => {
+                    app.ui.hover = None;
+                    let last = app.menu_items().len().saturating_sub(1);
+                    let delta = if k.code == KeyCode::Up { -1 } else { 1 };
+                    app.ui.popover_selected = app
+                        .ui
+                        .popover_selected
+                        .saturating_add_signed(delta)
+                        .min(last);
+                }
+                KeyCode::Enter => activate_item(app, app.ui.popover_selected),
+                _ => app.ui.active_popover = None,
+            }
+            if !matches!(k.code, KeyCode::F(5 | 6)) {
+                return Base;
+            }
         }
         if k.code == KeyCode::F(5)
             && app.ui.slideshow.is_none()
@@ -411,6 +428,12 @@ fn pointer(app: &mut StudioApp, m: MouseEvent) -> Option<InputOutcome> {
     None
 }
 
+fn activate_item(app: &mut StudioApp, index: usize) {
+    if let Err(e) = app.choose(index) {
+        app.toasts.error(e.to_string());
+    }
+}
+
 fn mouse(app: &mut StudioApp, m: MouseEvent) -> InputOutcome {
     use MouseButton::Left;
     use MouseEventKind::*;
@@ -432,11 +455,7 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> InputOutcome {
     };
     if app.ui.active_popover.is_some() {
         match hit {
-            PopoverItem(i) | ContextMenuItem(i) => {
-                if let Err(e) = app.choose(i) {
-                    app.toasts.error(e.to_string());
-                }
-            }
+            PopoverItem(i) | ContextMenuItem(i) => activate_item(app, i),
             ModalCard => return Ignored,
             _ => app.ui.active_popover = None,
         }

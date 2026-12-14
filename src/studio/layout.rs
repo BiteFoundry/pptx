@@ -42,7 +42,7 @@ impl StudioLayout {
         let top = Rect::new(area.x, area.y, w, title_rows + ribbon_rows);
         let rows = remaining - ribbon_rows;
         let rail_cols = w.min(4 + u16::from(w >= 100));
-        let strip = if ui.filmstrip_open {
+        let strip = if (w < 90 && ui.compact_filmstrip_open) || (w >= 90 && ui.filmstrip_open) {
             ui.filmstrip_width
                 .unwrap_or(match w {
                     200.. => 34,
@@ -62,12 +62,14 @@ impl StudioLayout {
             rows,
         );
         let available = w - left.width;
-        let drawer_cols = drawer.map_or(0, |d| d.width.unwrap_or(36)).min(available);
+        let drawer_cols = drawer
+            .map_or(0, |d| d.width.unwrap_or(if w < 140 { 30 } else { 36 }))
+            .min(available);
         let mut right_drawer = Rect::ZERO;
         let mut right_drawer_overlay = None;
         if drawer_cols > 0 && rows > 0 {
             let rect = Rect::new(area.right() - drawer_cols, left.y, drawer_cols, rows);
-            if available - drawer_cols >= 64 && h >= 26 {
+            if available - drawer_cols >= 44 && h >= 24 {
                 right_drawer = rect;
             } else {
                 right_drawer_overlay = Some(rect);
@@ -94,7 +96,7 @@ impl StudioLayout {
             right_drawer,
             right_drawer_overlay,
             filmstrip_overlay: (!dock && strip > 0 && rows > 0 && right_drawer_overlay.is_none())
-                .then(|| Rect::new(canvas.x, canvas.y, strip.min(width), rows)),
+                .then(|| Rect::new(canvas.x, canvas.y, strip.min(width), canvas.height)),
             title_rows,
             ribbon_rows,
             rail_cols,
@@ -104,12 +106,26 @@ impl StudioLayout {
 }
 
 #[test]
+fn compact_filmstrip_needs_a_toggle_and_stops_at_notes() {
+    let area = Rect::new(0, 0, 60, 20);
+    let mut ui = StudioUiState::default();
+    let layout = StudioLayout::compute(area, &ui);
+    assert!(layout.filmstrip_overlay.is_none());
+    assert!(!layout.notes.is_empty());
+    ui.compact_filmstrip_open = true;
+    let overlay = StudioLayout::compute(area, &ui).filmstrip_overlay.unwrap();
+    assert_eq!(overlay.bottom(), layout.notes.y);
+}
+
+#[test]
 fn exact_partition_in_studio_and_show() {
     use super::geom::SlideshowState;
     for (w, h) in [
         (0, 0),
         (2, 1),
+        (72, 24),
         (80, 24),
+        (92, 25),
         (100, 30),
         (120, 36),
         (160, 45),
@@ -132,10 +148,7 @@ fn exact_partition_in_studio_and_show() {
                         assert!(r.is_empty() || r.intersection(area) == *r);
                         assert!(slots[..i].iter().all(|s| r.intersection(*s).is_empty()));
                     }
-                    assert_eq!(
-                        l.filmstrip_overlay.is_some(),
-                        filmstrip_open && w == 80 && !open
-                    );
+                    assert_eq!(l.filmstrip_overlay.is_some(), filmstrip_open && w == 92);
                     assert_eq!(l.left.width > l.rail_cols, filmstrip_open && w >= 100);
                     if notes_open && h >= 24 {
                         assert_eq!(
@@ -154,10 +167,14 @@ fn exact_partition_in_studio_and_show() {
                     }
 
                     if open && h >= 24 {
-                        let docked = w - l.left.width >= 100 && h >= 26;
+                        let cols = if w < 140 { 30 } else { 36 };
+                        let docked = w - l.left.width >= cols + 44 && h >= 24;
                         assert_eq!(l.right_drawer_overlay.is_none(), docked);
                         let r = l.right_drawer_overlay.unwrap_or(l.right_drawer);
-                        assert_eq!(r, Rect::new(area.right() - 36, l.left.y, 36, l.left.height));
+                        assert_eq!(
+                            r,
+                            Rect::new(area.right() - cols, l.left.y, cols, l.left.height)
+                        );
                         if docked {
                             assert_eq!(l.canvas.right(), r.x);
                         }

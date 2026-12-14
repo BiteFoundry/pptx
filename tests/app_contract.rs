@@ -406,6 +406,126 @@ mod studio {
     }
 
     #[test]
+    fn text_inline_bar_leaves_subtitle_clickable() -> anyhow::Result<()> {
+        let mut app = StudioApp::blank(false, true)?;
+        frame(&mut app, AREA);
+        press(&mut app, StudioHit::Placeholder(0));
+        key(&mut app, Char('T'), Mods::NONE);
+        let rendered = frame(&mut app, AREA);
+        let bar = target(&app, StudioHit::ModalCard);
+        assert_eq!((bar.y, bar.height), (app.layout.canvas.y, 3));
+        assert!(rendered.contains("Enter newline · Ctrl+Enter/Esc done"));
+        let subtitle = app
+            .hits
+            .entries()
+            .iter()
+            .find_map(|(r, h)| {
+                (matches!(h, StudioHit::Placeholder(_)) && r.y > bar.bottom()).then_some(*h)
+            })
+            .unwrap();
+        press(&mut app, subtitle);
+        assert_eq!(app.session.deck().slides()[0].title.as_deref(), Some("T"));
+        assert!(app.manip.text_draft.is_some());
+        key(&mut app, Char('S'), Mods::NONE);
+        key(&mut app, Esc, Mods::NONE);
+        let shapes = app.session.deck().shapes(256)?;
+        assert_eq!(shapes[1].placeholder.as_ref().unwrap().kind, "subTitle");
+        Ok(())
+    }
+
+    #[test]
+    fn keyboard_shapes_and_size_picker_in_both_views() -> anyhow::Result<()> {
+        use pptx_cli::studio::RibbonTabId;
+        use StudioHit::*;
+        for text in [true, false] {
+            let mut app = StudioApp::blank(false, text)?;
+            frame(&mut app, AREA);
+            press(&mut app, RibbonTab(RibbonTabId::Insert));
+            frame(&mut app, AREA);
+            press(&mut app, Action(ActionId::ShapeGallery));
+            key(&mut app, Down, Mods::NONE);
+            assert_eq!(app.ui.popover_selected, 1);
+            frame(&mut app, AREA);
+            key(&mut app, Enter, Mods::NONE);
+            assert!(app.ui.active_popover.is_none());
+            assert!(app.ui.selected_shape_id.is_some());
+            key(&mut app, Enter, Mods::NONE);
+            key(&mut app, Char('A'), Mods::NONE);
+            key(&mut app, Esc, Mods::NONE);
+            frame(&mut app, AREA);
+            press(&mut app, RibbonTab(RibbonTabId::Home));
+            frame(&mut app, AREA);
+            press(&mut app, Action(ActionId::FontSize));
+            assert_eq!(app.ui.active_popover, Some(RibbonPopover::FontSizePicker));
+            frame(&mut app, AREA);
+            press(&mut app, PopoverItem(5));
+            let size = |app: &StudioApp| {
+                let shape = &app.session.deck().shapes(256).unwrap()[0];
+                let bitefoundry_pptx::ShapeKind::Shape { text: Some(t), .. } = &shape.kind else {
+                    panic!()
+                };
+                t.paragraphs[0].runs[0].style.size_100pt
+            };
+            assert_eq!(size(&app), Some(2000));
+            frame(&mut app, AREA);
+            press(&mut app, Action(ActionId::FontSize));
+            assert_eq!(app.ui.popover_selected, 5);
+            for code in [Down, Down, Up, Enter] {
+                key(&mut app, code, Mods::NONE);
+            }
+            assert_eq!(size(&app), Some(2400));
+            app.perform_action(ActionId::FontSize);
+            key(&mut app, Esc, Mods::NONE);
+            assert!(app.ui.active_popover.is_none());
+            assert_eq!(size(&app), Some(2400));
+            app.perform_action(ActionId::FontSizeUp);
+            app.perform_action(ActionId::FontSize);
+            let labels = pptx_cli::studio::text_ui::popover_items(&app.frame_view(), &app.hits);
+            assert_eq!(labels[app.ui.popover_selected], "25");
+            key(&mut app, Enter, Mods::NONE);
+            assert_eq!(size(&app), Some(2500));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn table_cell_single_click_and_bidirectional_typing() -> anyhow::Result<()> {
+        for text in [true, false] {
+            let mut app = StudioApp::blank(false, text)?;
+            app.perform_action(ActionId::InsertTable);
+            let id = app.ui.selected_shape_id.unwrap();
+            app.select_slide(256);
+            frame(&mut app, AREA);
+            if text {
+                press(&mut app, StudioHit::TableCell(id, 1, 1));
+            } else {
+                let [x, y] = app.viewport.norm_to_px([0.5, 0.5]);
+                for kind in [Press(Button), Release(Button)] {
+                    mouse(&mut app, kind, (x / 9.) as u16, (y / 18.) as u16);
+                }
+            }
+            for (col, value, code, mods) in [
+                (1, "CellA", Tab, Mods::NONE),
+                (2, "CellB", BackTab, Mods::SHIFT),
+                (1, "!", Esc, Mods::NONE),
+            ] {
+                frame(&mut app, AREA);
+                assert_eq!(app.ui.table_cell, Some((id, 1, col)));
+                assert!(app.manip.text_draft.is_some());
+                for c in value.chars() {
+                    key(&mut app, Char(c), Mods::NONE);
+                }
+                key(&mut app, code, mods);
+            }
+            assert!(matches!(app.ui.edit_mode, EditMode::Normal));
+            let row = &app.session.deck().tables(256)?[0].1.rows[1];
+            assert_eq!(row.cells[1].text.paragraphs[0].runs[0].text, "CellA!");
+            assert_eq!(row.cells[2].text.paragraphs[0].runs[0].text, "CellB");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn table_cell_click_tab_and_outside_commit() -> anyhow::Result<()> {
         for text in [true, false] {
             let mut app = StudioApp::blank(false, text)?;
@@ -421,7 +541,7 @@ mod studio {
                 }
             }
             assert_eq!(app.ui.table_cell, Some((id, 1, 1)));
-            key(&mut app, Enter, Mods::NONE);
+            assert!(app.manip.text_draft.is_some());
             handle_event(&mut app, Event::Paste("A".into()), AREA);
             key(&mut app, Tab, Mods::NONE);
             assert_eq!(app.ui.table_cell, Some((id, 1, 2)));
