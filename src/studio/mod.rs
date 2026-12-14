@@ -6,6 +6,8 @@ pub mod notes_pane;
 pub mod actions;
 pub mod geom;
 pub mod layout;
+pub mod slideshow;
+pub mod text_ui;
 
 pub use actions::{ActionId, RibbonTabId};
 pub use geom::{
