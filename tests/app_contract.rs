@@ -11,7 +11,7 @@ use http_body_util::BodyExt;
 use pptx_cli::{
     api,
     audit::SlideAudit,
-    cli::Cli,
+    cli::{Cli, ProtocolArg},
     ops::{OpsError, PathScope},
     serve,
     session::{DeckSession, SaveOptions},
@@ -25,6 +25,237 @@ use std::{
 };
 use tempfile::tempdir;
 use tower::ServiceExt;
+
+mod studio {
+    use pptx_cli::studio::{
+        input::{handle_event, InputOutcome},
+        ActionId, EditMode, StudioApp, StudioHit,
+    };
+    use ratatui::{
+        crossterm::event::{
+            Event,
+            KeyCode::*,
+            KeyEvent, KeyModifiers as Mods,
+            MouseButton::Left as Button,
+            MouseEvent,
+            MouseEventKind::{self, Down as Press, Drag, Moved, Up as Release},
+        },
+        layout::Rect,
+    };
+
+    const AREA: Rect = Rect::new(0, 0, 160, 48);
+    const CELL: (u16, u16) = (9, 18);
+
+    fn key(
+        app: &mut StudioApp,
+        code: ratatui::crossterm::event::KeyCode,
+        mods: Mods,
+    ) -> InputOutcome {
+        handle_event(app, Event::Key(KeyEvent::new(code, mods)), AREA)
+    }
+
+    fn mouse(app: &mut StudioApp, kind: MouseEventKind, column: u16, row: u16) -> InputOutcome {
+        handle_event(
+            app,
+            Event::Mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: Mods::NONE,
+            }),
+            AREA,
+        )
+    }
+
+    fn capture(app: &mut StudioApp) -> Vec<u8> {
+        let (w, h, rgba) = app.render_pixel_rgba(AREA, CELL).unwrap();
+        assert_eq!((w, h, rgba.len()), (1440, 864, 1440 * 864 * 4));
+        assert!(rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+        rgba
+    }
+
+    fn target(app: &StudioApp, hit: StudioHit) -> Rect {
+        app.hits.find_rect(|h| *h == hit).unwrap()
+    }
+
+    #[test]
+    fn pixel_studio_show_resize_and_text_round_trip() -> anyhow::Result<()> {
+        let mut app = StudioApp::blank(false, false)?;
+        app.perform_action(ActionId::NewSlide);
+        app.perform_action(ActionId::InsertRect);
+        let selection = (app.current_slide_id(), app.ui.selected_shape_id);
+        let dark = capture(&mut app);
+        app.perform_action(ActionId::ToggleTheme);
+        let light = capture(&mut app);
+        assert_ne!(&dark[..4096], &light[..4096]);
+        assert!(app.thumbs.cache_hits() >= 2);
+        key(&mut app, F(5), Mods::NONE);
+        assert_eq!(app.current_slide_index(), 0);
+        let show = capture(&mut app);
+        assert!(app.hits.is_empty());
+        assert_eq!(key(&mut app, Char('l'), Mods::NONE), InputOutcome::Overlay);
+        assert_eq!(mouse(&mut app, Moved, 80, 24), InputOutcome::Overlay);
+        assert!(show != capture(&mut app));
+        let resized = Rect::new(0, 0, 92, 28);
+        assert_eq!(
+            handle_event(&mut app, Event::Resize(92, 28), resized),
+            InputOutcome::Base
+        );
+        let (w, h, _) = app.render_pixel_rgba(resized, (8, 16)).unwrap();
+        assert_eq!((w, h), (736, 448));
+        assert_eq!(app.layout.canvas, resized);
+        key(&mut app, F(6), Mods::NONE);
+        assert!(app.text_ui && app.ui.slideshow.is_none());
+        key(&mut app, F(6), Mods::NONE);
+        assert!(!app.text_ui);
+        assert_eq!(
+            selection,
+            (app.current_slide_id(), app.ui.selected_shape_id)
+        );
+        key(&mut app, F(5), Mods::SHIFT);
+        assert_eq!(app.current_slide_index(), 1);
+        key(&mut app, Esc, Mods::NONE);
+        assert_eq!(
+            selection,
+            (app.current_slide_id(), app.ui.selected_shape_id)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unicode_inline_notes_palette_and_shape_selection() -> anyhow::Result<()> {
+        let mut app = StudioApp::blank(false, false)?;
+        key(&mut app, F(2), Mods::NONE);
+        for k in [
+            Char('첫'),
+            Char('장'),
+            Left,
+            Char(' '),
+            End,
+            Backspace,
+            Char('발'),
+            Char('표'),
+            Enter,
+        ] {
+            key(&mut app, k, Mods::NONE);
+        }
+        assert_eq!(
+            app.session.deck().slides()[0].title.as_deref(),
+            Some("첫 발표")
+        );
+        let area = Rect::new(3, 2, 110, 32);
+        app.render_pixel_rgba(area, CELL).unwrap();
+        let [x, y] = app.viewport.norm_to_px([0.5, 0.13]);
+        let (x, y) = ((x / 9.) as u16, (y / 18.) as u16);
+        mouse(&mut app, Press(Button), x, y);
+        assert!(app.ui.selected_shape_id.is_some());
+        mouse(&mut app, Press(Button), x, y);
+        assert_eq!(app.draft, "첫 발표");
+        key(&mut app, Esc, Mods::NONE);
+        key(&mut app, Char('N'), Mods::CONTROL | Mods::SHIFT);
+        let epoch = app.deck_epoch;
+        for k in [Char('가'), Enter, Char('나')] {
+            assert_eq!(key(&mut app, k, Mods::NONE), InputOutcome::NotesOnly);
+        }
+        assert_eq!(app.deck_epoch, epoch);
+        for text in [true, false] {
+            assert_eq!(key(&mut app, F(6), Mods::NONE), InputOutcome::Base);
+            assert_eq!(app.text_ui, text);
+            assert_eq!(app.draft, "가\n나");
+            assert_eq!(app.editor.caret, app.draft.len());
+            assert!(app.active_notes_text().is_empty());
+        }
+        key(&mut app, Enter, Mods::CONTROL);
+        assert_eq!(app.active_notes_text(), "가\n나");
+        key(&mut app, Char('k'), Mods::CONTROL);
+        handle_event(&mut app, Event::Paste("F6".into()), AREA);
+        app.render_pixel_rgba(Rect::new(0, 0, 80, 24), CELL)
+            .unwrap();
+        let r = target(&app, StudioHit::ModalItem(ActionId::ToggleTextUi as usize));
+        mouse(&mut app, Press(Button), r.x, r.y);
+        assert!(app.text_ui && matches!(app.ui.edit_mode, EditMode::Normal));
+        Ok(())
+    }
+
+    #[test]
+    fn save_open_confirm_and_external_changes() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("draft.pptx");
+        let mut app = StudioApp::blank(false, false)?;
+        key(&mut app, Char('s'), Mods::CONTROL | Mods::SHIFT);
+        assert!(matches!(app.ui.edit_mode, EditMode::SaveAs));
+        handle_event(&mut app, Event::Paste(path.display().to_string()), AREA);
+        key(&mut app, Enter, Mods::NONE);
+        assert!(path.exists());
+        key(&mut app, F(2), Mods::NONE);
+        handle_event(&mut app, Event::Paste("Review".into()), AREA);
+        key(&mut app, Enter, Mods::NONE);
+        key(&mut app, Delete, Mods::NONE);
+        assert!(matches!(app.ui.edit_mode, EditMode::Confirm(_)));
+        key(&mut app, Char('n'), Mods::NONE);
+        assert!(app.dirty);
+        std::fs::write(&path, super::KR)?;
+        key(&mut app, Char('s'), Mods::CONTROL);
+        assert!(
+            app.dirty
+                && app
+                    .toasts
+                    .current()
+                    .unwrap()
+                    .message
+                    .contains("changed on disk")
+        );
+        assert_eq!(std::fs::read(&path)?, super::KR);
+        key(&mut app, Char('o'), Mods::CONTROL);
+        key(&mut app, Char('y'), Mods::NONE);
+        assert!(matches!(app.ui.edit_mode, EditMode::OpenPath));
+        handle_event(&mut app, Event::Paste(path.display().to_string()), AREA);
+        key(&mut app, Enter, Mods::NONE);
+        assert!(!app.dirty);
+        assert_eq!(app.session.deck().slides().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn filmstrip_reorder_and_resize_notes() -> anyhow::Result<()> {
+        let mut app = StudioApp::blank(false, false)?;
+        let first = app.current_slide_id().unwrap();
+        key(&mut app, Char('m'), Mods::CONTROL);
+        let second = app.current_slide_id().unwrap();
+        capture(&mut app);
+        let a = target(&app, StudioHit::FilmstripSlide(first));
+        let b = target(&app, StudioHit::FilmstripSlide(second));
+        mouse(&mut app, Press(Button), a.x, a.y);
+        mouse(&mut app, Drag(Button), b.x, b.y);
+        assert!(app
+            .ui
+            .drag_reorder
+            .as_ref()
+            .unwrap()
+            .active_feedback()
+            .is_some());
+        assert_eq!(app.current_slide_index(), 0);
+        mouse(&mut app, Release(Button), b.x, b.y);
+        assert_eq!(app.session.deck().slides()[0].slide_id, second);
+        assert_eq!(app.current_slide_id(), Some(first));
+        assert_eq!(app.current_slide_index(), 1);
+        let d = target(&app, StudioHit::NotesDivider);
+        let rows = app.ui.notes_rows;
+        mouse(&mut app, Press(Button), d.x, d.y);
+        mouse(&mut app, Drag(Button), d.x, d.y - 3);
+        assert_eq!(app.ui.notes_rows, rows + 3);
+        mouse(&mut app, Release(Button), d.x, d.y - 3);
+        assert!(app.ui.notes_drag.is_none());
+        capture(&mut app);
+        let field = target(&app, StudioHit::NotesArea);
+        mouse(&mut app, Press(Button), field.x, field.y);
+        assert!(matches!(
+            app.ui.edit_mode,
+            EditMode::InlineText { is_notes: true, .. }
+        ));
+        Ok(())
+    }
+}
 
 const BIN: &str = env!("CARGO_BIN_EXE_pptx");
 const KR: &[u8] = include_bytes!("fixtures/deck_kr.pptx");
@@ -64,13 +295,59 @@ fn blank_dir() -> tempfile::TempDir {
 #[test]
 fn cli_commands_and_korean_fixture() {
     Cli::command().debug_assert();
-    for args in [vec![], vec!["open", "anything.pptx"]] {
-        let o = Command::new(BIN).args(args).output().unwrap();
-        assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).contains("v0.2.0"));
-    }
+    let blank = Cli::command().try_get_matches_from(["pptx"]).unwrap();
+    assert!(blank.subcommand().is_none() && !blank.contains_id("file"));
+    let args = Cli::command()
+        .try_get_matches_from([
+            "pptx",
+            "deck.pptx",
+            "--ko",
+            "--text-ui",
+            "--protocol",
+            "kitty",
+        ])
+        .unwrap();
+    assert_eq!(args.get_one::<String>("file").unwrap(), "deck.pptx");
+    assert_eq!(
+        args.get_one::<ProtocolArg>("protocol"),
+        Some(&ProtocolArg::Kitty)
+    );
+    assert!(args.get_flag("ko") && args.get_flag("text_ui"));
+    let open = Cli::command()
+        .try_get_matches_from(["pptx", "open", "deck.pptx"])
+        .unwrap();
+    let open = open.subcommand_matches("open").unwrap();
+    assert_eq!(open.get_one::<String>("file").unwrap(), "deck.pptx");
+    assert_eq!(
+        open.get_one::<ProtocolArg>("protocol"),
+        Some(&ProtocolArg::Auto)
+    );
     let d = tempdir().unwrap();
     let root = d.path();
     fs::write(root.join("kr.pptx"), KR).unwrap();
+    for args in [
+        vec!["missing.pptx"],
+        vec!["open", "missing.pptx", "--text-ui"],
+    ] {
+        let o = Command::new(BIN)
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!o.status.success());
+        assert!(String::from_utf8_lossy(&o.stderr).contains("file or parent directory not found"));
+    }
+    let info = Command::new(BIN)
+        .args(["--json", "--root"])
+        .arg(root)
+        .args(["info", "kr.pptx"])
+        .output()
+        .unwrap();
+    assert!(info.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&info.stdout).unwrap()["slide_count"],
+        2
+    );
     let request = |name| cli(root, name, json!({"path":"kr.pptx"}));
     assert_eq!(request("info")["slide_count"], 2);
     assert_eq!(request("outline")["slides"][1]["slide_id"], 257);

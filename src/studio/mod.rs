@@ -5,6 +5,7 @@ pub mod notes_pane;
 
 pub mod actions;
 pub mod geom;
+pub mod input;
 pub mod layout;
 pub mod slideshow;
 pub mod text_ui;
@@ -17,21 +18,41 @@ pub use layout::StudioLayout;
 
 use crate::{
     audit::{plain, SlideAudit},
+    cli::{ProtocolArg, UiFlags},
     ops::PathScope,
     render::{MediaCache, SlideScene},
     session::DeckSession,
 };
 use anyhow::{Context, Result};
-use bitefoundry_media::{detect_graphics_caps_auto, TerminalImageProtocol};
-use bitefoundry_pixel_ui::StudioPalette;
+use bitefoundry_media::{
+    detect_graphics_caps_auto, probe_terminal_graphics_caps_with_passthrough,
+    refresh_cell_pixel_size_with_passthrough, PixelLayerTracker, TerminalImageProtocol,
+};
+use bitefoundry_pixel_ui::{DrawCtx, PixelCompositor, RegionSpec, StudioPalette};
 use bitefoundry_pptx::{
     ColorSpec, FillSpec, PlaceholderRef, PptxEdit, ShapeGeom, ShapeKind, ShapeNode, SlideSize,
     TableCell, TableData, TableRow, TextBody, TextParagraph, TextRun, TextStyle, Transform2D,
 };
 use bitefoundry_runtime::sanitize_terminal_inline;
 use bitefoundry_theme::{builtin_theme, editorial_dark, SemanticStyles};
-use bitefoundry_tui_chrome::{ConfirmSpec, Editor, PaletteState, ToastQueue};
-use bitefoundry_tui_mouse::HitMap;
+use bitefoundry_tui_chrome::{
+    is_safe_terminal_area, refresh_cell_px_paused, ConfirmSpec, Editor, EventReader, FramePacer,
+    PaletteState, SyncGuard, TerminalGuard, TerminalOptions, ToastQueue,
+};
+use bitefoundry_tui_mouse::{ClickTracker, HitMap};
+use input::InputOutcome;
+use ratatui::{
+    backend::CrosstermBackend,
+    crossterm::{event::Event, terminal},
+    layout::Rect,
+    Terminal, Viewport,
+};
+use std::{
+    io::{self, Write},
+    path::Path,
+    sync::mpsc::RecvTimeoutError,
+    time::{Duration, Instant},
+};
 use unicode_width::UnicodeWidthStr;
 
 pub const SLOT_TOP: usize = 0;
@@ -74,6 +95,10 @@ pub struct StudioApp {
     pub draft: String,
     pub fonts: StudioFonts,
     pub media: MediaCache,
+    pub thumbs: filmstrip::ThumbnailCache,
+    clicks: ClickTracker,
+    scope: PathScope,
+    read_only: bool,
     pub layout: StudioLayout,
     pub viewport: SlideViewport,
     pub protocol: TerminalImageProtocol,
@@ -82,6 +107,38 @@ pub struct StudioApp {
     save_offset: Option<isize>,
     pending_confirm: Option<ActionId>,
     inline_target: Option<InlineTarget>,
+}
+
+// Expand at the borrow site so the view can coexist with mutable painters,
+// caches and the hit map without cloning the deck or moving the font system.
+macro_rules! frame_view {
+    ($app:ident) => {{
+        let deck = $app.session.deck();
+        let active_slide_index = $app.current_slide_index();
+        let styles = $app.styles();
+        StudioFrameView {
+            deck,
+            deck_epoch: $app.deck_epoch,
+            deck_title: $app.deck_title(),
+            dirty: $app.dirty,
+            ui: &$app.ui,
+            layout: $app.layout,
+            viewport: $app.viewport,
+            editor: &$app.editor,
+            draft: &$app.draft,
+            palette: StudioPalette::from_semantic(&styles, $app.ui.dark),
+            styles,
+            text_ui: $app.text_ui,
+            cell_px: $app.ui.last_cell_px,
+            active_notes: $app.active_notes_text(),
+            active_slide_index,
+            active_layout_name: deck
+                .slides()
+                .get(active_slide_index)
+                .and_then(|s| s.layout_name.clone())
+                .unwrap_or_default(),
+        }
+    }};
 }
 
 impl StudioApp {
@@ -104,6 +161,10 @@ impl StudioApp {
             draft: String::new(),
             fonts: StudioFonts::default(),
             media: MediaCache::new(),
+            thumbs: filmstrip::ThumbnailCache::new(),
+            clicks: ClickTracker::new(),
+            scope: PathScope::default(),
+            read_only: false,
             layout: StudioLayout::default(),
             viewport: SlideViewport::default(),
             protocol: detect_graphics_caps_auto().protocol,
@@ -200,31 +261,7 @@ impl StudioApp {
     }
 
     pub fn frame_view(&self) -> StudioFrameView<'_> {
-        let deck = self.session.deck();
-        let active_slide_index = self.current_slide_index();
-        let styles = self.styles();
-        StudioFrameView {
-            deck,
-            deck_epoch: self.deck_epoch,
-            deck_title: self.deck_title(),
-            dirty: self.dirty,
-            ui: &self.ui,
-            layout: self.layout,
-            viewport: self.viewport,
-            editor: &self.editor,
-            draft: &self.draft,
-            palette: StudioPalette::from_semantic(&styles, self.ui.dark),
-            styles,
-            text_ui: self.text_ui,
-            cell_px: self.ui.last_cell_px,
-            active_notes: self.active_notes_text(),
-            active_slide_index,
-            active_layout_name: deck
-                .slides()
-                .get(active_slide_index)
-                .and_then(|s| s.layout_name.clone())
-                .unwrap_or_default(),
-        }
+        frame_view!(self)
     }
 
     pub fn ensure_scene(&mut self, slide_id: u32) -> Result<&SlideScene> {
@@ -293,9 +330,9 @@ impl StudioApp {
     }
 
     pub fn exit_slideshow(&mut self) {
-        if let Some(show) = self.ui.slideshow.take() {
-            self.select_slide_by_index(show.slide_index);
-        }
+        // Navigation already updates the selection. Merely previewing from
+        // the start should leave the editor's slide and shape intact.
+        self.ui.slideshow = None;
     }
 
     pub fn perform_action(&mut self, action: ActionId) {
@@ -359,6 +396,7 @@ impl StudioApp {
         match action {
             NewDeck => self.replace_session(DeckSession::blank()?),
             OpenDeck => self.begin_input(EditMode::OpenPath, String::new()),
+            Save | SaveAs if self.read_only => anyhow::bail!("writes disabled by --read-only"),
             Save if self.session.path().is_some() => {
                 self.session.save(Default::default())?;
                 self.saved();
@@ -558,22 +596,27 @@ impl StudioApp {
             (None, notes)
         } else {
             let shapes = deck.shapes(slide_id)?;
-            let shape = shapes.into_iter().find(|s| {
-                if action == InsertTextBox {
-                    return Some(s.id) == self.ui.selected_shape_id;
-                }
-                matches!(s.kind, ShapeKind::Shape { .. })
-                    && s.placeholder.as_ref().is_some_and(|p| match action {
-                        EditTitle => matches!(p.kind.as_str(), "title" | "ctrTitle"),
-                        _ => matches!(p.kind.as_str(), "body" | "obj" | "subTitle"),
-                    })
-            });
+            let shape = if action == InsertTextBox {
+                selected_shape(
+                    shapes,
+                    self.ui.selected_shape_id.context("No shape selected")?,
+                )
+            } else {
+                shapes.into_iter().find(|s| {
+                    matches!(s.kind, ShapeKind::Shape { .. })
+                        && s.placeholder.as_ref().is_some_and(|p| match action {
+                            EditTitle => matches!(p.kind.as_str(), "title" | "ctrTitle"),
+                            _ => matches!(p.kind.as_str(), "body" | "obj" | "subTitle"),
+                        })
+                })
+            };
             match shape {
                 Some(ShapeNode {
                     id,
                     kind: ShapeKind::Shape { text, .. },
                     ..
                 }) => (Some(id), *text.unwrap_or_default()),
+                _ if action == InsertTextBox => anyhow::bail!("Select a shape that supports text"),
                 _ => (None, TextBody::default()),
             }
         };
@@ -608,10 +651,11 @@ impl StudioApp {
     fn submit_input(&mut self) -> Result<()> {
         match self.ui.edit_mode {
             EditMode::OpenPath | EditMode::SaveAs => {
-                let path = PathScope::default().resolve(&self.draft)?;
+                let path = self.scope.resolve(&self.draft)?;
                 if matches!(self.ui.edit_mode, EditMode::OpenPath) {
                     self.replace_session(DeckSession::open(path)?);
                 } else {
+                    anyhow::ensure!(!self.read_only, "writes disabled by --read-only");
                     self.session.save_as(path, Default::default())?;
                     self.saved();
                 }
@@ -676,6 +720,466 @@ impl StudioApp {
         self.pending_confirm = None;
         self.ui.edit_mode = EditMode::Normal;
     }
+}
+
+impl StudioApp {
+    fn prepare_layout(&mut self, area: Rect, cell: (u16, u16)) {
+        self.ui.last_cell_px = cell;
+        self.layout = StudioLayout::compute(area, &self.ui);
+        let size = &self.session.deck().summary().slide_size;
+        self.viewport = SlideViewport::compute(
+            self.layout.canvas,
+            cell,
+            size.cx_emu as f32 / 12700.,
+            size.cy_emu as f32 / 12700.,
+            self.ui.zoom,
+            self.ui.zoom_fit || self.ui.slideshow.is_some(),
+        );
+        self.editor
+            .set_width(self.layout.notes.width.saturating_sub(2));
+    }
+
+    pub fn paint_pixel_regions(
+        &mut self,
+        compositor: &mut PixelCompositor<5>,
+        proto: TerminalImageProtocol,
+        cell: (u16, u16),
+        area: Rect,
+    ) -> Option<Option<(u16, u16)>> {
+        self.paint(compositor, proto, cell, area, InputOutcome::Base)
+    }
+
+    fn paint(
+        &mut self,
+        compositor: &mut PixelCompositor<5>,
+        proto: TerminalImageProtocol,
+        cell: (u16, u16),
+        area: Rect,
+        damage: InputOutcome,
+    ) -> Option<Option<(u16, u16)>> {
+        if area.is_empty() || cell.0 == 0 || cell.1 == 0 {
+            return None;
+        }
+        self.protocol = proto;
+        self.prepare_layout(area, cell);
+        let layout = self.layout;
+        let show = self.ui.slideshow.is_some();
+        let full = damage == InputOutcome::Base;
+        if full {
+            self.hits.clear();
+            let p = self.palette();
+            let rects = [
+                layout.top,
+                layout.left,
+                layout.canvas,
+                layout.notes,
+                layout.status,
+            ];
+            let specs = if show {
+                slideshow::slideshow_regions(area, p)
+            } else {
+                std::array::from_fn(|i| RegionSpec {
+                    rect: rects[i],
+                    background: p.chrome_bg,
+                    kitty_base: SLOT_KITTY_BASES[i],
+                })
+            };
+            if !compositor.layout(specs, cell) {
+                return None;
+            }
+            if let Some(id) = self.current_slide_id() {
+                if let Err(e) = self.ensure_scene(id) {
+                    self.toasts.error(e.to_string());
+                    return None;
+                }
+            }
+        }
+        let mut view = frame_view!(self);
+        let StudioFonts { fonts, swash } = &mut self.fonts;
+        compositor.reset_overlays();
+        if show {
+            let canvas = compositor.region_mut(SLOT_CANVAS);
+            if full {
+                let scene = &self.scene.as_ref()?.2;
+                slideshow::paint_slideshow_base(
+                    &view,
+                    scene,
+                    &mut self.media,
+                    fonts,
+                    swash,
+                    &mut canvas.surface(),
+                );
+            }
+            slideshow::paint_slideshow_overlay(&view, fonts, swash, &mut canvas.overlay_rgba()?);
+            self.ui.slideshow.as_mut()?.overlay_dirty = false;
+            return Some(None);
+        }
+
+        show_status(&mut view, &self.toasts);
+        let mut cursor = None;
+        // A draft does not change hit geometry. Keep the live map, including
+        // the z-order of a compact filmstrip over the notes pane.
+        let mut scratch = HitMap::new();
+        let hits = if full { &mut self.hits } else { &mut scratch };
+        for slot in 0..5 {
+            let region = compositor.region_mut(slot);
+            if region.rect.is_empty() || (!full && slot != SLOT_NOTES) {
+                continue;
+            }
+            let mut surf = region.surface();
+            match slot {
+                SLOT_LEFT => filmstrip::paint_left(
+                    &view,
+                    &mut self.thumbs,
+                    &mut self.media,
+                    fonts,
+                    swash,
+                    &mut surf,
+                    hits,
+                ),
+                SLOT_CANVAS => {
+                    if let Some((_, _, scene)) = &self.scene {
+                        chrome::paint_canvas_stage(
+                            &view,
+                            scene,
+                            &mut self.media,
+                            fonts,
+                            swash,
+                            &mut surf,
+                            hits,
+                        );
+                    } else {
+                        surf.clear(view.palette.desk_bg);
+                    }
+                }
+                _ => {
+                    let mut ctx = DrawCtx {
+                        surf: &mut surf,
+                        palette: &view.palette,
+                        fonts,
+                        swash,
+                    };
+                    match slot {
+                        SLOT_TOP => chrome::paint_top(&view, &mut ctx, hits),
+                        SLOT_NOTES => cursor = notes_pane::paint_notes(&view, &mut ctx, hits),
+                        SLOT_STATUS => chrome::paint_status(&view, &mut ctx, hits),
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+        if let Some(strip) = layout.filmstrip_overlay {
+            compositor
+                .composite_overlay(strip, |mut surf| {
+                    filmstrip::paint_filmstrip_overlay(
+                        &view,
+                        &mut self.thumbs,
+                        &mut self.media,
+                        fonts,
+                        swash,
+                        &mut surf,
+                        hits,
+                    );
+                })
+                .then_some(())?;
+        }
+        if !matches!(
+            self.ui.edit_mode,
+            EditMode::Normal | EditMode::InlineText { .. }
+        ) {
+            compositor
+                .composite_overlay(area, |mut surf| {
+                    let mut slot = chrome::Slot {
+                        area,
+                        surf: &mut surf,
+                        fonts,
+                        swash,
+                        hits,
+                    };
+                    slot.tile(&view, area, |bar| {
+                        cursor = chrome::paint_modal_overlay(&view, bar.ctx, bar.hits);
+                    });
+                })
+                .then_some(())?;
+        }
+        Some(cursor)
+    }
+
+    /// Capture the exact presented pixels, including region-spanning overlays.
+    pub fn render_pixel_rgba(
+        &mut self,
+        area: Rect,
+        cell: (u16, u16),
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let mut compositor = PixelCompositor::default();
+        self.paint_pixel_regions(&mut compositor, TerminalImageProtocol::Kitty, cell, area)?;
+        let width = u32::from(area.width) * u32::from(cell.0);
+        let height = u32::from(area.height) * u32::from(cell.1);
+        let stride = width as usize * 4;
+        let mut out = vec![0; stride.checked_mul(height as usize)?];
+        for slot in 0..5 {
+            let region = compositor.region(slot);
+            let rect = region.rect;
+            if rect.is_empty() {
+                continue;
+            }
+            let x = usize::from(rect.x - area.x) * usize::from(cell.0) * 4;
+            let y = usize::from(rect.y - area.y) * usize::from(cell.1);
+            let bytes = usize::from(rect.width) * usize::from(cell.0) * 4;
+            for (i, row) in region.present_rgba().chunks_exact(bytes).enumerate() {
+                let start = (i + y) * stride + x;
+                out[start..start + bytes].copy_from_slice(row);
+            }
+        }
+        Some((width, height, out))
+    }
+
+    fn draw_text(&mut self, frame: &mut ratatui::Frame<'_>) -> Result<()> {
+        self.hits.clear();
+        let show = self.ui.slideshow.is_some();
+        self.prepare_layout(frame.area(), (1, 2));
+        if show {
+            let id = self.current_slide_id().context("No slide selected")?;
+            self.ensure_scene(id)?;
+            let view = frame_view!(self);
+            slideshow::render_slideshow_halfblock(
+                frame,
+                &view,
+                &self.scene.as_ref().unwrap().2,
+                &mut self.media,
+                &mut self.fonts.fonts,
+                &mut self.fonts.swash,
+            );
+        } else {
+            let mut view = frame_view!(self);
+            show_status(&mut view, &self.toasts);
+            text_ui::draw_text_ui(frame, &view, &mut self.hits);
+        }
+        Ok(())
+    }
+}
+
+// Temporarily use the layout badge for save results, errors and audit messages.
+fn show_status(view: &mut StudioFrameView<'_>, toasts: &ToastQueue) {
+    if let Some(toast) = toasts.current() {
+        view.active_layout_name = sanitize_terminal_inline(&toast.message).into_owned();
+    }
+}
+
+#[derive(Default)]
+struct Display {
+    compositor: PixelCompositor<5>,
+    tracker: PixelLayerTracker,
+    caps: bitefoundry_media::TerminalGraphicsCaps,
+    text: Option<Terminal<CrosstermBackend<io::Stdout>>>,
+}
+
+impl Display {
+    fn probe(&mut self, app: &mut StudioApp, protocol: ProtocolArg) {
+        let (caps, passthrough) =
+            probe_terminal_graphics_caps_with_passthrough(protocol.to_preference());
+        self.caps = caps;
+        self.compositor.set_tmux_passthrough(passthrough);
+        app.protocol = caps.protocol;
+        app.text_ui = caps.protocol == TerminalImageProtocol::Halfblock;
+        if app.text_ui && protocol != ProtocolArg::Halfblock {
+            app.toasts.warn("No graphics reply. Using text view.");
+        }
+    }
+
+    fn clear(&mut self, out: &mut impl Write) -> io::Result<()> {
+        self.text = None;
+        self.compositor.delete_all_kitty(out)?;
+        self.tracker.reset();
+        out.write_all(b"\x1b[2J\x1b[H")?;
+        out.flush()
+    }
+
+    fn draw(
+        &mut self,
+        app: &mut StudioApp,
+        area: Rect,
+        damage: InputOutcome,
+        out: &mut impl Write,
+    ) -> Result<()> {
+        if area.is_empty() {
+            return Ok(());
+        }
+        let proto = self.caps.protocol;
+        if !app.text_ui && proto != TerminalImageProtocol::Halfblock {
+            if let Some(cursor) =
+                app.paint(&mut self.compositor, proto, self.caps.cell_px, area, damage)
+            {
+                self.compositor.emit(out, proto, &mut self.tracker, &[])?;
+                if let Some((x, y)) = cursor {
+                    write!(out, "\x1b[{};{}H\x1b[?25h", y + 1, x + 1)?;
+                } else {
+                    out.write_all(b"\x1b[?25l")?;
+                }
+                return Ok(());
+            }
+            self.clear(out)?;
+            app.toasts
+                .warn("Graphics unavailable at this size. Using text view.");
+            app.text_ui = true;
+        }
+        let area = Rect {
+            height: area.height.min(u16::MAX / area.width),
+            ..area
+        };
+        if is_safe_terminal_area(area) {
+            if self.text.is_none() {
+                self.text = Some(Terminal::with_options(
+                    CrosstermBackend::new(io::stdout()),
+                    ratatui::TerminalOptions {
+                        viewport: Viewport::Fixed(area),
+                    },
+                )?);
+            }
+            self.text
+                .as_mut()
+                .unwrap()
+                .try_draw(|frame| app.draw_text(frame).map_err(io::Error::other))?;
+        }
+        Ok(())
+    }
+}
+
+pub fn run_studio(
+    path: Option<&Path>,
+    protocol: ProtocolArg,
+    text_ui: bool,
+    ko: bool,
+) -> Result<()> {
+    run_scoped(
+        path,
+        UiFlags {
+            protocol,
+            text_ui,
+            ko,
+        },
+        PathScope::default(),
+        false,
+    )
+}
+
+pub(crate) fn run_scoped(
+    path: Option<&Path>,
+    flags: UiFlags,
+    scope: PathScope,
+    read_only: bool,
+) -> Result<()> {
+    let session = match path {
+        Some(path) => DeckSession::open(path)?,
+        None => DeckSession::blank()?,
+    };
+    let mut app = StudioApp::new(session, flags.ko, flags.text_ui);
+    app.scope = scope;
+    app.read_only = read_only;
+    let mut guard = TerminalGuard::enter_with_options(TerminalOptions {
+        mouse: false,
+        focus_change: true,
+        keyboard_enhancement: true,
+        ..Default::default()
+    })?;
+    let mut display = Display::default();
+    if !app.text_ui {
+        display.probe(&mut app, flags.protocol);
+    }
+    guard.set_mouse_capture(true)?;
+    let (events, reader) = EventReader::spawn_channel()?;
+    let mut out = io::BufWriter::new(io::stdout());
+    let result = (|| -> Result<()> {
+        let (w, h) = terminal::size()?;
+        let mut area = Rect::new(0, 0, w, h);
+        let mut pacer = FramePacer::default();
+        let mut damage = InputOutcome::Base;
+        let mut hud_due = None;
+        while !app.quit {
+            let now = Instant::now();
+            if app.toasts.tick(now) && app.ui.slideshow.is_none() {
+                damage = InputOutcome::Base;
+            }
+            if hud_due.is_some_and(|due| now >= due) {
+                damage = damage.max(InputOutcome::Overlay);
+                hud_due = None;
+            }
+            let frame = if damage != InputOutcome::Ignored {
+                pacer.next_render_deadline(now)
+            } else {
+                None
+            };
+            if damage != InputOutcome::Ignored && frame.is_none() {
+                let sync = SyncGuard::begin()?;
+                display.draw(&mut app, area, damage, &mut out)?;
+                out.flush()?;
+                sync.finish()?;
+                pacer.mark_rendered(now);
+                damage = InputOutcome::Ignored;
+                hud_due = app
+                    .ui
+                    .slideshow
+                    .as_ref()
+                    .filter(|s| s.presenter_hud)
+                    .map(|s| {
+                        s.started_at + Duration::from_secs(s.started_at.elapsed().as_secs() + 1)
+                    });
+            }
+            let deadline = [frame, hud_due, app.toasts.next_expiry()]
+                .into_iter()
+                .flatten()
+                .min();
+            let ev = match deadline {
+                None => reader.recv()?,
+                Some(at) => match reader.recv_timeout(at.saturating_duration_since(Instant::now()))
+                {
+                    Ok(ev) => ev,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(e) => return Err(e.into()),
+                },
+            };
+            let was_text = app.text_ui;
+            if let Event::Resize(w, h) = ev {
+                area = Rect::new(0, 0, w, h);
+                display.clear(&mut out)?;
+                if !was_text {
+                    refresh_cell_px_paused(Some(&events), &guard, || {
+                        refresh_cell_pixel_size_with_passthrough(
+                            &mut display.caps,
+                            display.compositor.tmux_passthrough(),
+                        )
+                    });
+                }
+            }
+            damage = damage.max(input::handle_event(&mut app, ev, area));
+            if was_text != app.text_ui {
+                display.clear(&mut out)?;
+                if !app.text_ui {
+                    refresh_cell_px_paused(Some(&events), &guard, || {
+                        display.probe(&mut app, flags.protocol)
+                    });
+                }
+            }
+        }
+        Ok(())
+    })();
+    let cleanup = display.clear(&mut out);
+    drop(events);
+    guard.restore()?;
+    cleanup?;
+    result
+}
+
+fn selected_shape(shapes: Vec<ShapeNode>, id: u32) -> Option<ShapeNode> {
+    shapes.into_iter().find_map(|s| {
+        if s.id == id {
+            Some(s)
+        } else if let ShapeKind::Group { children, .. } = s.kind {
+            selected_shape(children, id)
+        } else {
+            None
+        }
+    })
 }
 
 fn solid(rgb: [u8; 3]) -> FillSpec {
@@ -824,6 +1328,50 @@ fn insert(slide_id: u32, size: &SlideSize, action: ActionId, ko: bool) -> PptxEd
 #[cfg(test)]
 mod tests {
     use super::{ActionId::*, *};
+
+    #[test]
+    fn tmux_kitty_damage_and_cleanup() -> Result<()> {
+        let mut app = StudioApp::blank(false, false)?;
+        let mut display = Display::default();
+        display.caps.protocol = TerminalImageProtocol::Kitty;
+        display.caps.cell_px = (7, 14);
+        display.compositor.set_tmux_passthrough(true);
+        let area = Rect::new(0, 0, 110, 32);
+        let mut out = Vec::new();
+        app.perform_action(EditNotes);
+        display.draw(&mut app, area, InputOutcome::Base, &mut out)?;
+        assert!(std::str::from_utf8(&out)?.contains("tmux;"));
+        let canvas = &mut display.compositor.region_mut(SLOT_CANVAS).base_rgba;
+        // A fresh base paint would overwrite this sentinel.
+        canvas[..4].copy_from_slice(&[1, 2, 3, 255]);
+        let notes = display.compositor.region(SLOT_NOTES).base_rgba.clone();
+        let damage = input::handle_event(&mut app, Event::Paste("발표".into()), area);
+        display.draw(&mut app, area, damage, &mut out)?;
+        assert_eq!(
+            &display.compositor.region(SLOT_CANVAS).base_rgba[..4],
+            &[1, 2, 3, 255]
+        );
+        assert!(notes != display.compositor.region(SLOT_NOTES).base_rgba);
+        app.cancel_inline_edit();
+        app.start_slideshow(false);
+        display.draw(&mut app, area, InputOutcome::Base, &mut out)?;
+        for slot in [SLOT_TOP, SLOT_LEFT, SLOT_NOTES, SLOT_STATUS] {
+            assert_eq!(display.compositor.region(slot).rect, Rect::ZERO);
+            assert_eq!(display.compositor.placed_bands(slot), 0);
+        }
+        let canvas = &mut display.compositor.region_mut(SLOT_CANVAS).base_rgba;
+        canvas[..4].copy_from_slice(&[1, 2, 3, 255]);
+        app.perform_action(TogglePresenterHud);
+        display.draw(&mut app, area, InputOutcome::Overlay, &mut out)?;
+        let canvas = display.compositor.region(SLOT_CANVAS);
+        assert_eq!(&canvas.base_rgba[..4], &[1, 2, 3, 255]);
+        assert!(canvas.present_rgba() != canvas.base_rgba);
+        out.clear();
+        display.clear(&mut out)?;
+        assert!(std::str::from_utf8(&out)?.contains("d=I,i="));
+        assert_eq!(display.compositor.placed_bands(SLOT_CANVAS), 0);
+        Ok(())
+    }
 
     #[test]
     fn studio_lifecycle() -> Result<()> {

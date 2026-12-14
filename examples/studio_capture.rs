@@ -1,0 +1,275 @@
+//! Render the same Studio and slideshow pixels used by the interactive terminal.
+use anyhow::{Context, Result};
+use bitefoundry_pptx::{
+    ChartEditPayload, ChartGrouping, ChartKind, ChartSeriesData, ColorSpec, FillSpec, PptxEdit,
+    ShapeGeom, ShapeKind, ShapeNode, TableCell, TableData, TableRow, TextAnchor, TextBody,
+    TextBodyProps, TextParagraph, TextRun, TextStyle, Transform2D,
+};
+use pptx_cli::{
+    ops::chart_workbook,
+    session::DeckSession,
+    studio::{input::handle_event, StudioApp},
+};
+use ratatui::{
+    crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind},
+    layout::Rect,
+};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
+
+const AREA: Rect = Rect::new(0, 0, 160, 48);
+const CELL: (u16, u16) = (9, 18);
+const PT: i64 = 12700;
+type Rgb = [u8; 3];
+const INK: Rgb = [16, 38, 64];
+const TEAL: Rgb = [0, 116, 110];
+const MINT: Rgb = [94, 231, 191];
+const WHITE: Rgb = [255; 3];
+
+fn fill(rgb: Rgb) -> FillSpec {
+    FillSpec::Solid(ColorSpec::Srgb(rgb, vec![]))
+}
+
+fn rect([x, y, w, h]: [i64; 4]) -> Transform2D {
+    Transform2D {
+        off_x: x * PT,
+        off_y: y * PT,
+        ext_cx: w * PT,
+        ext_cy: h * PT,
+        ..Default::default()
+    }
+}
+
+fn text(value: &str, size: u32, color: Rgb, bold: bool) -> TextBody {
+    TextBody {
+        props: TextBodyProps {
+            anchor: Some(TextAnchor::Center),
+            ..Default::default()
+        },
+        paragraphs: vec![TextParagraph {
+            runs: vec![TextRun {
+                text: value.into(),
+                style: TextStyle {
+                    size_100pt: Some(size * 100),
+                    fill: Some(fill(color)),
+                    bold: Some(bold),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+fn shape(
+    slide_id: u32,
+    bounds: [i64; 4],
+    preset: &str,
+    fill: FillSpec,
+    body: Option<TextBody>,
+) -> PptxEdit {
+    let name = body
+        .as_ref()
+        .map_or(preset, |t| &t.paragraphs[0].runs[0].text);
+    PptxEdit::AddShape {
+        slide_id,
+        shape: Box::new(ShapeNode {
+            id: 0,
+            name: name.into(),
+            alt_title: None,
+            alt_desc: None,
+            placeholder: None,
+            raw_xfrm: Some(rect(bounds)),
+            effective_xfrm: None,
+            xml_span: Default::default(),
+            kind: ShapeKind::Shape {
+                geom: Some(ShapeGeom::Preset {
+                    name: preset.into(),
+                    av_lst: vec![],
+                }),
+                fill,
+                line: None,
+                shadow: None,
+                text: body.map(Box::new),
+            },
+        }),
+    }
+}
+
+fn label(slide: u32, bounds: [i64; 4], value: &str, size: u32, color: Rgb) -> PptxEdit {
+    shape(
+        slide,
+        bounds,
+        "rect",
+        FillSpec::None,
+        Some(text(value, size, color, true)),
+    )
+}
+
+fn metrics() -> TableData {
+    let rows = [
+        ["Metric", "Q3", "Q4", "Change"],
+        ["Revenue", "$3.0M", "$3.6M", "+20%"],
+        ["Active accounts", "1,080", "1,260", "+180"],
+        ["Renewal rate", "91%", "94%", "+3 pts"],
+        ["Gross margin", "72%", "76%", "+4 pts"],
+        ["Onboarding time", "8 days", "5 days", "3 days faster"],
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(row, values)| {
+        let cells = values
+            .into_iter()
+            .enumerate()
+            .map(|(col, value)| {
+                let (bg, fg) = match (row, col) {
+                    (0, _) => (INK, WHITE),
+                    (_, 3) => ([218, 246, 237], TEAL),
+                    _ if row % 2 == 0 => ([235, 241, 248], INK),
+                    _ => ([248, 250, 253], INK),
+                };
+                TableCell {
+                    grid_span: 1,
+                    row_span: 1,
+                    h_merge: false,
+                    v_merge: false,
+                    text: text(value, 19, fg, row == 0 || col == 0 || col == 3),
+                    fill: fill(bg),
+                    borders: Default::default(),
+                }
+            })
+            .collect();
+        TableRow {
+            height_emu: 55 * PT,
+            cells,
+        }
+    })
+    .collect();
+    TableData {
+        rows,
+        cols_emu: [310, 165, 165, 220].map(|v| v * PT).into(),
+        first_row: true,
+        ..Default::default()
+    }
+}
+
+fn demo() -> Result<StudioApp> {
+    let mut session = DeckSession::blank()?;
+    let layout = &session.deck().layouts()[0].part_path;
+    let slides = (1..4)
+        .map(|index| PptxEdit::AddSlide {
+            index,
+            layout_part: layout.clone(),
+        })
+        .collect::<Vec<_>>();
+    session.apply_edits(&slides, &Default::default())?;
+    let [cover, growth, table, backup] =
+        std::array::from_fn(|i| session.deck().slides()[i].slide_id);
+    let series = [
+        ("Prior year", [1.6, 1.9, 2.1, 2.4], [144, 172, 213]),
+        ("Current year", [2.1, 2.5, 3.0, 3.6], TEAL),
+    ]
+    .map(|(name, values, color)| ChartSeriesData {
+        name: name.into(),
+        categories: ["Q1", "Q2", "Q3", "Q4"].map(String::from).into(),
+        values: values.map(Some).into(),
+        x_values: vec![],
+        color: Some(ColorSpec::Srgb(color, vec![])),
+    })
+    .to_vec();
+    let book = chart_workbook(session.deck(), None, ChartKind::Col, &series)?;
+    let mut edits = vec![
+        PptxEdit::SetSlideBackground { slide_id:cover, fill:fill(INK) },
+        label(cover,[50,72,600,46],"TIDELINE    /    FINANCE",18,MINT),
+        label(cover,[46,190,590,100],"Q4 in review",70,WHITE),
+        label(cover,[50,298,570,54],"Revenue, renewals and operating margins",23,[190,216,241]),
+        shape(cover,[655,144,254,254],"ellipse",fill(TEAL),None),
+        shape(cover,[701,264,40,65],"rect",fill(WHITE),None),
+        shape(cover,[762,219,40,110],"rect",fill(WHITE),None),
+        shape(cover,[823,185,40,144],"rect",fill(MINT),None),
+        label(growth,[42,18,840,38],"TIDELINE    /    Q4 PERFORMANCE",15,TEAL),
+        label(growth,[40,56,880,62],"Quarterly revenue rose 20% to $3.6M",37,INK),
+        label(growth,[43,135,570,38],"Revenue by quarter ($ millions)",19,INK),
+        PptxEdit::UpsertChart {slide_id:growth, shape_id:None,xfrm:Some(rect([40,181,552,316])),
+            payload:ChartEditPayload {kind:Some(ChartKind::Col),grouping:Some(ChartGrouping::Clustered),
+                series:Some(series),workbook_bytes:Some(book),..Default::default()}},
+        PptxEdit::SetNotes {slide_id:growth,body:text("Q4 sales grew by $600,000 over Q3. We added 180 active accounts and renewed 94% of contracts up for renewal.",16,INK,false)},
+        label(table,[42,18,800,38],"TIDELINE    /    OPERATIONS",15,TEAL),
+        label(table,[40,56,880,62],"Q4 metrics",39,INK),
+        PptxEdit::SetTable {slide_id:table,shape_id:None,xfrm:Some(rect([50,142,860,330])),table:metrics()},
+        PptxEdit::SetNotes {slide_id:table,body:text("Walk through the three days saved on onboarding. Ask the team which steps still require manual review.",16,INK,false)},
+        PptxEdit::SetSlideHidden {slide_id:backup, hidden:true},
+        PptxEdit::SetSlideBackground {slide_id:backup,fill:fill(TEAL)},
+        label(backup,[48,178,780,80],"Metric definitions",48,WHITE),
+        label(backup,[50,277,856,52],"Active accounts include customers with a paid subscription at quarter end.",20,WHITE),
+    ];
+    for (i, (value, caption)) in [
+        ("1,260", "Active accounts"),
+        ("94%", "Renewal rate"),
+        ("76%", "Gross margin"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let y = 138 + i as i64 * 124;
+        let (bg, fg, accent) = if i == 0 {
+            (INK, WHITE, MINT)
+        } else {
+            ([236, 244, 247], INK, TEAL)
+        };
+        edits.extend([
+            shape(growth, [639, y, 271, 108], "rect", fill(bg), None),
+            label(growth, [652, y + 7, 240, 54], value, 35, fg),
+            label(growth, [652, y + 61, 240, 36], caption, 17, accent),
+        ]);
+    }
+    session.apply_edits(&edits, &Default::default())?;
+    let mut app = StudioApp::new(session, false, false);
+    app.select_slide(growth);
+    Ok(app)
+}
+
+fn capture(app: &mut StudioApp, path: &Path) -> Result<()> {
+    let (w, h, rgba) = app
+        .render_pixel_rgba(AREA, CELL)
+        .context("Unable to composite Studio frame")?;
+    image::save_buffer(path, &rgba, w, h, image::ColorType::Rgba8)?;
+    println!("Wrote {} ({w}x{h})", path.display());
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let mode = env::var("DEMO_THEME_MODE").unwrap_or_else(|_| "dark".into());
+    let dir = env::var_os("DEMO_PIXEL_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("target/studio-capture").join(&mode));
+    fs::create_dir_all(&dir)?;
+    let mut app = demo()?;
+    app.ui.dark = !mode.eq_ignore_ascii_case("light");
+    capture(&mut app, &dir.join("studio.png"))?;
+    app.select_slide_by_index(2);
+    capture(&mut app, &dir.join("studio_table.png"))?;
+    for code in [KeyCode::F(5), KeyCode::Char('l')] {
+        handle_event(
+            &mut app,
+            Event::Key(KeyEvent::new(code, KeyModifiers::NONE)),
+            AREA,
+        );
+    }
+    app.render_pixel_rgba(AREA, CELL)
+        .context("Unable to lay out slideshow")?;
+    for i in 0..18 {
+        let mouse = MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 112 + i,
+            row: 37 - i * i / 32,
+            modifiers: KeyModifiers::NONE,
+        };
+        handle_event(&mut app, Event::Mouse(mouse), AREA);
+    }
+    capture(&mut app, &dir.join("slideshow.png"))
+}
