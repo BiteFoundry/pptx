@@ -2,13 +2,106 @@ use super::{
     actions::{ActionId, RibbonTabId},
     layout::StudioLayout,
 };
+use crate::export::{ExportOptions, PdfLayout};
 use bitefoundry_pixel_ui::StudioPalette;
-use bitefoundry_pptx::PptxDeck;
+use bitefoundry_pptx::{PptxDeck, TextStyle, Transform2D};
 use bitefoundry_theme::SemanticStyles;
 use bitefoundry_tui_chrome::{ConfirmSpec, Editor, PaletteState};
 use bitefoundry_tui_mouse::{DragDropState, PaneDividerDrag};
 use ratatui::layout::Rect;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DrawerKind {
+    #[default]
+    Files,
+    Review,
+    Audit,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RightDrawerState {
+    pub kind: DrawerKind,
+    pub width: Option<u16>,
+    pub scroll: usize,
+    pub query: String,
+    pub selected: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeHandle {
+    NW,
+    N,
+    NE,
+    E,
+    SE,
+    S,
+    SW,
+    W,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragKind {
+    Move,
+    Resize(ResizeHandle),
+    Rotate,
+    Marquee,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SnapGuide {
+    pub vertical: bool,
+    pub pos_pt: f32,
+    pub start_pt: f32,
+    pub end_pt: f32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct InPlaceTextDraft {
+    pub shape_id: u32,
+    pub paragraph_styles: Vec<TextStyle>,
+    pub run_boundaries: Vec<(usize, TextStyle)>,
+    pub plain: String,
+    pub selection: Option<(usize, usize)>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DirectManipState {
+    pub selected_ids: BTreeSet<u32>,
+    pub drag: Option<DragKind>,
+    pub anchor_pt: [f32; 2],
+    pub current_pt: [f32; 2],
+    pub previews: BTreeMap<u32, Transform2D>,
+    pub snap_guides: Vec<SnapGuide>,
+    pub live_angle_deg: Option<f32>,
+    pub text_draft: Option<InPlaceTextDraft>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportDialogState {
+    pub layout: PdfLayout,
+    pub dpi: u32,
+    /// 0 = PDF, 1 = PNG, 2 = Markdown, 3 = Print.
+    pub format_idx: usize,
+    pub output_path: String,
+    pub overwrite: bool,
+    pub status_msg: Option<String>,
+}
+
+impl Default for ExportDialogState {
+    fn default() -> Self {
+        let options = ExportOptions::default();
+        Self {
+            layout: options.layout,
+            dpi: options.dpi,
+            format_idx: 0,
+            output_path: String::new(),
+            overwrite: options.overwrite,
+            status_msg: None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub enum EditMode {
@@ -19,6 +112,7 @@ pub enum EditMode {
         is_notes: bool,
         label: String,
     },
+    Export(ExportDialogState),
     OpenPath,
     SaveAs,
     Confirm(ConfirmSpec),
@@ -129,17 +223,40 @@ impl SlideViewport {
         zoom: f32,
         zoom_fit: bool,
     ) -> Self {
+        Self::fit(
+            canvas_rect,
+            cell_px,
+            slide_w_pt,
+            slide_h_pt,
+            12.,
+            if zoom_fit { 1. } else { zoom },
+        )
+    }
+
+    pub fn fullscreen(area: Rect, cell_px: (u16, u16), w: f32, h: f32) -> Self {
+        Self::fit(area, cell_px, w, h, 0., 1.)
+    }
+
+    fn fit(
+        canvas_rect: Rect,
+        cell_px: (u16, u16),
+        slide_w_pt: f32,
+        slide_h_pt: f32,
+        padding: f32,
+        zoom: f32,
+    ) -> Self {
         let (cw, ch) = (cell_px.0 as f32, cell_px.1 as f32);
         let x = canvas_rect.x as f32 * cw;
         let y = canvas_rect.y as f32 * ch;
         let w = canvas_rect.width as f32 * cw;
         let h = canvas_rect.height as f32 * ch;
         let fit = if slide_w_pt > 0. && slide_h_pt > 0. {
-            (w / slide_w_pt).min(h / slide_h_pt)
+            let inset = (2. * padding).min(w.min(h) * 0.5);
+            ((w - inset) / slide_w_pt).min((h - inset) / slide_h_pt)
         } else {
             0.
         };
-        let scale = if zoom_fit { fit } else { fit * zoom };
+        let scale = fit * zoom;
         let (sw, sh) = (slide_w_pt * scale, slide_h_pt * scale);
         Self {
             canvas_px: [x, y, w, h],
@@ -207,6 +324,8 @@ pub struct StudioFrameView<'a> {
     pub deck_title: String,
     pub dirty: bool,
     pub ui: &'a StudioUiState,
+    pub right_drawer: Option<&'a RightDrawerState>,
+    pub manip: &'a DirectManipState,
     pub layout: StudioLayout,
     pub viewport: SlideViewport,
     pub editor: &'a Editor,
@@ -237,7 +356,7 @@ fn slide_projection_round_trips() {
                 [sw / sh, vp.scale_px_per_pt],
                 [
                     w / h,
-                    (1000_f32 / w).min(640. / h) * if fit { 1. } else { 1.25 },
+                    (976_f32 / w).min(616. / h) * if fit { 1. } else { 1.25 },
                 ],
             );
             assert!(vp.px_to_norm([x - 1., y]).is_none());
@@ -250,6 +369,15 @@ fn slide_projection_round_trips() {
             }
         }
     }
+    let area = Rect::new(0, 0, 96, 27);
+    assert_eq!(
+        SlideViewport::fullscreen(area, (10, 20), 960., 540.).slide_rect_px,
+        [0., 0., 960., 540.]
+    );
+    assert_eq!(
+        SlideViewport::compute(area, (10, 20), 960., 540., 1., true).slide_rect_px[1],
+        12.
+    );
     let empty = SlideViewport::compute(Rect::ZERO, (10, 20), 960., 540., 1., true);
     assert_eq!(empty.px_to_norm([0., 0.]), None);
 }

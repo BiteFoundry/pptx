@@ -1,4 +1,4 @@
-use super::geom::StudioUiState;
+use super::geom::{RightDrawerState, StudioUiState};
 use ratatui::layout::Rect;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -8,6 +8,8 @@ pub struct StudioLayout {
     pub canvas: Rect,
     pub notes: Rect,
     pub status: Rect,
+    pub right_drawer: Rect,
+    pub right_drawer_overlay: Option<Rect>,
     pub filmstrip_overlay: Option<Rect>,
     pub title_rows: u16,
     pub ribbon_rows: u16,
@@ -17,6 +19,10 @@ pub struct StudioLayout {
 
 impl StudioLayout {
     pub fn compute(area: Rect, ui: &StudioUiState) -> Self {
+        Self::with_drawer(area, ui, None)
+    }
+
+    pub fn with_drawer(area: Rect, ui: &StudioUiState, drawer: Option<&RightDrawerState>) -> Self {
         if ui.slideshow.is_some() {
             return Self {
                 canvas: area,
@@ -55,7 +61,19 @@ impl StudioLayout {
             rail_cols + if dock { strip } else { 0 },
             rows,
         );
-        let width = w - left.width;
+        let available = w - left.width;
+        let drawer_cols = drawer.map_or(0, |d| d.width.unwrap_or(36)).min(available);
+        let mut right_drawer = Rect::ZERO;
+        let mut right_drawer_overlay = None;
+        if drawer_cols > 0 && rows > 0 {
+            let rect = Rect::new(area.right() - drawer_cols, left.y, drawer_cols, rows);
+            if available - drawer_cols >= 64 && h >= 26 {
+                right_drawer = rect;
+            } else {
+                right_drawer_overlay = Some(rect);
+            }
+        }
+        let width = available - right_drawer.width;
         let notes_rows = if ui.notes_open && width > 0 && rows.saturating_sub(4) >= ui.notes_rows {
             ui.notes_rows
         } else {
@@ -73,8 +91,10 @@ impl StudioLayout {
             canvas,
             notes,
             status: Rect::new(area.x, left.bottom(), w, status_rows),
-            filmstrip_overlay: (!dock && strip > 0 && rows > 0)
-                .then(|| Rect::new(canvas.x, canvas.y, strip, rows)),
+            right_drawer,
+            right_drawer_overlay,
+            filmstrip_overlay: (!dock && strip > 0 && rows > 0 && right_drawer_overlay.is_none())
+                .then(|| Rect::new(canvas.x, canvas.y, strip.min(width), rows)),
             title_rows,
             ribbon_rows,
             rail_cols,
@@ -103,34 +123,52 @@ fn exact_partition_in_studio_and_show() {
                     notes_open,
                     ..Default::default()
                 };
-                let l = StudioLayout::compute(area, &ui);
-                let slots = [l.top, l.left, l.canvas, l.notes, l.status];
-                assert_eq!(slots.iter().map(|r| r.area()).sum::<u32>(), area.area());
-                for (i, r) in slots.iter().enumerate() {
-                    assert!(r.is_empty() || r.intersection(area) == *r);
-                    assert!(slots[..i].iter().all(|s| r.intersection(*s).is_empty()));
-                }
-                assert_eq!(l.filmstrip_overlay.is_some(), filmstrip_open && w == 80);
-                assert_eq!(l.left.width > l.rail_cols, filmstrip_open && w >= 100);
-                if notes_open && h >= 24 {
+                for open in [false, true] {
+                    let drawer = open.then(RightDrawerState::default);
+                    let l = StudioLayout::with_drawer(area, &ui, drawer.as_ref());
+                    let slots = [l.top, l.left, l.canvas, l.notes, l.status, l.right_drawer];
+                    assert_eq!(slots.iter().map(|r| r.area()).sum::<u32>(), area.area());
+                    for (i, r) in slots.iter().enumerate() {
+                        assert!(r.is_empty() || r.intersection(area) == *r);
+                        assert!(slots[..i].iter().all(|s| r.intersection(*s).is_empty()));
+                    }
                     assert_eq!(
-                        l.notes,
-                        Rect::new(
-                            l.left.right(),
-                            l.canvas.bottom(),
-                            l.canvas.width,
-                            ui.notes_rows
-                        )
+                        l.filmstrip_overlay.is_some(),
+                        filmstrip_open && w == 80 && !open
                     );
-                    assert_eq!(l.notes_divider_y, Some(l.notes.y));
-                } else {
-                    assert_eq!(l.notes, Rect::ZERO);
-                    assert_eq!(l.notes_divider_y, None);
-                }
+                    assert_eq!(l.left.width > l.rail_cols, filmstrip_open && w >= 100);
+                    if notes_open && h >= 24 {
+                        assert_eq!(
+                            l.notes,
+                            Rect::new(
+                                l.left.right(),
+                                l.canvas.bottom(),
+                                l.canvas.width,
+                                ui.notes_rows
+                            )
+                        );
+                        assert_eq!(l.notes_divider_y, Some(l.notes.y));
+                    } else {
+                        assert_eq!(l.notes, Rect::ZERO);
+                        assert_eq!(l.notes_divider_y, None);
+                    }
 
+                    if open && h >= 24 {
+                        let docked = w - l.left.width >= 100 && h >= 26;
+                        assert_eq!(l.right_drawer_overlay.is_none(), docked);
+                        let r = l.right_drawer_overlay.unwrap_or(l.right_drawer);
+                        assert_eq!(r, Rect::new(area.right() - 36, l.left.y, 36, l.left.height));
+                        if docked {
+                            assert_eq!(l.canvas.right(), r.x);
+                        }
+                    } else {
+                        assert_eq!(l.right_drawer, Rect::ZERO);
+                        assert_eq!(l.right_drawer_overlay, None);
+                    }
+                }
                 ui.slideshow = Some(SlideshowState::default());
                 assert_eq!(
-                    StudioLayout::compute(area, &ui),
+                    StudioLayout::with_drawer(area, &ui, Some(&RightDrawerState::default())),
                     StudioLayout {
                         canvas: area,
                         ..Default::default()

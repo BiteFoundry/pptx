@@ -17,94 +17,65 @@ pub struct Spec {
     pub actions: &'static str,
 }
 
+const fn spec(
+    method: Method,
+    name: &'static str,
+    description: &'static str,
+    params: &'static str,
+    actions: &'static str,
+) -> Spec {
+    Spec {
+        method,
+        name,
+        description,
+        params,
+        actions,
+    }
+}
+
 pub const SPECS: &[Spec] = &[
-    Spec {
-        name: "info",
-        method: Read,
-        description: "Inspect presentation size, layout count and protection.",
-        params: "",
-        actions: "",
-    },
-    Spec {
-        name: "outline",
-        method: Read,
-        description: "List slides in order with IDs, titles and layout parts.",
-        params: "",
-        actions: "",
-    },
-    Spec {
-        name: "get",
-        method: Read,
-        description: "Read slide content by slide_id. Resume with next_offset and next_char_offset as offset and char_offset for large slide JSON fragments.",
-        params: "slide-id? offset? char-offset?",
-        actions: "",
-    },
-    Spec {
-        name: "audit",
-        method: Read,
-        description: "Check accessibility, placeholders, slide bounds, notes and contrast.",
-        params: "",
-        actions: "",
-    },
-    Spec {
-        name: "new",
-        method: Write,
-        description: "Create a blank presentation with slide 256.",
-        params: "",
-        actions: "",
-    },
-    Spec {
-        name: "edit",
-        method: Write,
-        description: "Apply file-internal operations atomically, in order. Use op and action where applicable. Deleting a non-empty slide requires confirm=true.",
-        params: "edits confirm?",
-        actions: "",
-    },
-    Spec {
-        name: "slide",
-        method: Write,
-        description: "Manage slides by slide_id. Indices start at zero. Deleting content requires confirm=true.",
-        params: "slide-id? index? layout-part? hidden? fill? transition? confirm?",
-        actions: "add duplicate delete reorder hidden background layout transition",
-    },
-    Spec {
-        name: "shape",
-        method: Write,
-        description: "Edit shapes by ID. Transform coordinates are EMUs. Colors are hex RGB.",
-        params: "slide-id shape-id? shape-ids? index? name? preset? text? fill? color? size-pt? bold? alt-desc? alt-title? xfrm? picture-path? start-id? end-id?",
-        actions: "add update move z-order delete group ungroup picture connector",
-    },
-    Spec {
-        name: "text",
-        method: Write,
-        description: "Set shape text, replace deck-wide, or link a run by zero-based paragraph and run.",
-        params: "slide-id? shape-id? text? color? size-pt? bold? find? replace? url? target-slide-id? paragraph? run?",
-        actions: "set replace hyperlink",
-    },
-    Spec {
-        name: "notes",
-        method: Write,
-        description: "Set or clear speaker notes.",
-        params: "slide-id text?",
-        actions: "set clear",
-    },
-    Spec {
-        name: "chart",
-        method: Write,
-        description: "Omit shape_id to create. Series update the embedded workbook. Scatter uses x_values.",
-        params: "slide-id shape-id? xfrm? title? style? kind? grouping? series?",
-        actions: "upsert delete",
-    },
-    Spec {
-        name: "fill",
-        method: Write,
-        description: "Replace {{key}} placeholders using key/value pairs.",
-        params: "values",
-        actions: "",
-    },
+    spec(Read, "info", "Inspect presentation size, layout count and protection.", "", ""),
+    spec(Read, "outline", "List slides in order with IDs, titles and layout parts.", "", ""),
+    spec(Read, "get", "Read slide content by slide_id. Resume with next_offset and next_char_offset as offset and char_offset for large slide JSON fragments.", "slide-id? offset? char-offset?", ""),
+    spec(Read, "find", "Find text in this deck.", "query slide-id? offset? limit?", ""),
+    spec(Read, "audit", "Check accessibility, placeholders, slide bounds, notes and contrast.", "", ""),
+    spec(Read, "list-layouts", "List slide layouts and parts.", "", ""),
+    spec(Read, "list-themes", "List themes and masters.", "", ""),
+    spec(Read, "list-comments", "List slide comments and replies.", "slide-id?", ""),
+    spec(Read, "list-charts", "List embedded charts.", "slide-id?", ""),
+    spec(Read, "list-media", "List media parts.", "", ""),
+    spec(Read, "list-sections", "List sections and slide IDs.", "", ""),
+    spec(Read, "slide-preview", "Preview one slide as PNG.", "slide-id dpi?", ""),
+    spec(Read, "search", "Search indexed presentations under path.", "query offset? limit?", ""),
+    spec(Write, "new", "Create a blank presentation with slide 256.", "", ""),
+    spec(Write, "edit", "Apply internal edits atomically. Non-empty slide deletion requires confirm=true. Excludes print, export, index and sanitize.", "edits confirm?", ""),
+    spec(Write, "slide", "Manage slides by slide_id. Indices start at zero. Deleting content requires confirm=true.", "slide-id? index? layout-part? hidden? fill? transition? confirm?", "add duplicate delete reorder hidden background layout transition"),
+    spec(Write, "shape", "Edit shapes by ID. Transform coordinates are EMUs. Colors are hex RGB.", "slide-id shape-id? shape-ids? index? name? preset? text? fill? color? size-pt? bold? alt-desc? alt-title? xfrm? picture-path? start-id? end-id?", "add update move z-order delete group ungroup picture connector"),
+    spec(Write, "text", "Set shape text, replace deck-wide, or link a run by zero-based paragraph and run.", "slide-id? shape-id? text? color? size-pt? bold? find? replace? url? target-slide-id? paragraph? run?", "set replace hyperlink"),
+    spec(Write, "group", "Group shapes or ungroup one.", "slide-id shape-ids? shape-id?", "group ungroup"),
+    spec(Write, "align", "Align or distribute selected shapes.", "slide-id shape-ids", "left center right top middle bottom distribute-h distribute-v"),
+    spec(Write, "connector", "Connect shapes by ID.", "slide-id start-id end-id xfrm?", ""),
+    spec(Write, "picture", "Insert or replace a picture.", "slide-id picture-path shape-id? xfrm? alt-desc?", ""),
+    spec(Write, "table", "Set table rows of strings.", "slide-id rows shape-id? xfrm?", ""),
+    spec(Write, "chart", "Omit shape_id to create. Series update the embedded workbook. Scatter uses x_values.", "slide-id shape-id? xfrm? title? style? kind? grouping? series?", "upsert delete"),
+    spec(Write, "notes", "Set or clear speaker notes.", "slide-id text?", "set clear"),
+    spec(Write, "comment", "Manage comments and replies.", "slide-id id? author? text? shape-id? resolved?", "add reply resolve delete"),
+    spec(Write, "hyperlink", "Link a run to a URL or slide. Omit both to clear.", "slide-id shape-id paragraph? run? url? target-slide-id?", ""),
+    spec(Write, "section", "Manage slide sections.", "id name? slide-ids?", "upsert delete"),
+    spec(Write, "transition", "Set slide transition or omit to clear.", "slide-id transition?", ""),
+    spec(Write, "theme", "Apply theme XML to a master.", "master-part theme-xml", ""),
+    spec(Write, "replace", "Replace text throughout the deck.", "find replace", ""),
+    spec(Write, "fill", "Replace {{key}} placeholders using key/value pairs.", "values", ""),
+    spec(Write, "sanitize", "Remove selected private data. Requires confirm=true.", "confirm doc-props? thumbnail? comments? notes? hidden-slides?", ""),
+    spec(Write, "import-markdown", "Import slides from Markdown text.", "markdown", ""),
+    spec(Write, "export", "Export slides to PDF, PNG files or Markdown.", "format output-path? dpi? layout? slide-ids? overwrite?", ""),
+    spec(Write, "print", "Print a temporary PDF. Requires confirm=true.", "confirm layout? slide-ids?", ""),
+    spec(Write, "index", "Index presentations under path.", "", ""),
 ];
+
 pub fn fields(spec: &Spec) -> impl Iterator<Item = &'static str> {
-    let save = if spec.method == Write && spec.name != "new" {
+    let save = if spec.method == Write && !matches!(spec.name, "new" | "export" | "print" | "index")
+    {
         "output-path? strip-signatures? strip-macros? allow-macro-loss? force-unprotect?"
     } else {
         ""
@@ -129,15 +100,21 @@ fn object(fields: impl Iterator<Item = &'static str>, actions: &str) -> Value {
         }
         schema["properties"][&key] = match key.as_str() {
             "action" => choices(actions),
+            "layout" => choices("deck notes handout2 handout4 handout6"),
+            "format" => choices("pdf png markdown"),
             "kind" => choices("col bar line area pie doughnut scatter"),
             "grouping" => choices("standard clustered stacked percent-stacked"),
-            "confirm" | "hidden" | "bold" | "strip_signatures" | "strip_macros"
-            | "allow_macro_loss" | "force_unprotect" | "flip_h" | "flip_v" | "advance_on_click" => {
+            "overwrite" | "resolved" | "doc_props" | "thumbnail" | "comments" | "notes"
+            | "hidden_slides" | "confirm" | "hidden" | "bold" | "strip_signatures"
+            | "strip_macros" | "allow_macro_loss" | "force_unprotect" | "flip_h" | "flip_v"
+            | "advance_on_click" => {
                 json!({"type":"boolean"})
             }
-            "slide_id" | "shape_id" | "start_id" | "end_id" | "target_slide_id" | "index"
-            | "paragraph" | "run" | "offset" | "char_offset" | "style" | "duration_ms"
-            | "advance_ms" => json!({"type":"integer","minimum":0,"maximum":u32::MAX}),
+            "dpi" | "limit" | "slide_id" | "shape_id" | "start_id" | "end_id"
+            | "target_slide_id" | "index" | "paragraph" | "run" | "offset" | "char_offset"
+            | "style" | "duration_ms" | "advance_ms" => {
+                json!({"type":"integer","minimum":0,"maximum":u32::MAX})
+            }
             "off_x" | "off_y" | "rot_60k" => json!({"type":"integer"}),
             "ext_cx" | "ext_cy" => json!({"type":"integer","minimum":0}),
             "size_pt" => json!({"type":"number","minimum":1,"maximum":4000}),
@@ -155,7 +132,8 @@ fn object(fields: impl Iterator<Item = &'static str>, actions: &str) -> Value {
                 t["required"] = json!(["kind"]);
                 t
             }
-            "shape_ids" => {
+            "rows" => json!({"type":"array","items":{"type":"array","items":{"type":"string"}}}),
+            "slide_ids" | "shape_ids" => {
                 json!({"type":"array","items":{"type":"integer","minimum":1,"maximum":u32::MAX}})
             }
             "categories" => json!({"type":"array","items":{"type":"string"}}),
@@ -168,7 +146,13 @@ fn object(fields: impl Iterator<Item = &'static str>, actions: &str) -> Value {
             "edits" => {
                 let variants: Vec<_> = SPECS
                     .iter()
-                    .filter(|s| s.method == Write && !matches!(s.name, "edit" | "new"))
+                    .filter(|s| {
+                        s.method == Write
+                            && !matches!(
+                                s.name,
+                                "edit" | "new" | "print" | "export" | "index" | "sanitize"
+                            )
+                    })
                     .map(|s| {
                         let mut item = object(
                             (!s.actions.is_empty())

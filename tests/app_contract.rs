@@ -845,16 +845,41 @@ async fn read_only_http_streamable_and_stdio() {
     )
     .await;
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 13);
     for t in api::TOOLS.iter() {
         let route = format!("/api/{}", t.name.strip_prefix("pptx_").unwrap());
-        let args = json!({"path":"a.pptx"});
+        let mut args = json!({"path":"a.pptx"});
+        let extra = match t.name.as_str() {
+            "pptx_find" | "pptx_search" => {
+                args["query"] = json!("example");
+                "&query=example"
+            }
+            "pptx_slide-preview" => {
+                args["slide_id"] = json!(256);
+                "&slide_id=256"
+            }
+            _ => "",
+        };
         let reply = mcp_both(root, &app, true, rpc(&t.name, args.clone())).await;
         if t.is_read_only() {
             assert!(tools.iter().any(|v| v["name"] == t.name));
-            let (status, result) = http(&app, &format!("{route}?path=a.pptx"), None).await;
-            assert_eq!(status, 200);
-            assert_eq!(reply["result"]["structuredContent"], result);
+            let (status, result) = http(&app, &format!("{route}?path=a.pptx{extra}"), None).await;
+            if matches!(
+                t.name.as_str(),
+                "pptx_info" | "pptx_outline" | "pptx_get" | "pptx_audit"
+            ) {
+                assert_eq!(status, 200);
+                assert_eq!(reply["result"]["structuredContent"], result);
+            } else {
+                assert_eq!(status, 400);
+                assert_eq!(reply["result"]["isError"], true);
+                for error in [result, reply] {
+                    assert!(
+                        error.to_string().contains("pending Wave 3 implementation"),
+                        "{error}"
+                    );
+                }
+            }
         } else {
             assert_eq!(http(&app, &route, Some(args)).await.0, 403);
             assert_eq!(reply["result"]["isError"], true);
@@ -931,6 +956,69 @@ async fn scoped_paths_nested_keys_and_confirmation_across_transports() {
     assert!(!raw.exists());
 }
 
+#[tokio::test]
+async fn wave_three_writes_are_pending_before_opening_a_deck() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let app = serve::router(PathScope::new(Some(root)).unwrap(), false);
+    let message = "pending Wave 3 implementation";
+    for (name, mut args) in [
+        (
+            "group",
+            json!({"slide_id":256,"action":"group","shape_ids":[1,2]}),
+        ),
+        (
+            "align",
+            json!({"slide_id":256,"action":"left","shape_ids":[1,2]}),
+        ),
+        ("connector", json!({"slide_id":256,"start_id":1,"end_id":2})),
+        ("picture", json!({"slide_id":256,"picture_path":"a.png"})),
+        ("table", json!({"slide_id":256,"rows":[["cell"]]})),
+        (
+            "comment",
+            json!({"slide_id":256,"action":"add","author":"A","text":"abc"}),
+        ),
+        ("hyperlink", json!({"slide_id":256,"shape_id":1})),
+        ("section", json!({"action":"delete","id":"s"})),
+        ("transition", json!({"slide_id":256})),
+        (
+            "theme",
+            json!({"master_part":"master.xml","theme_xml":"<theme/>"}),
+        ),
+        ("replace", json!({"find":"a","replace":"b"})),
+        ("sanitize", json!({"confirm":true,"notes":true})),
+        ("import-markdown", json!({"markdown":"# Title"})),
+        ("export", json!({"format":"pdf","output_path":"out.pdf"})),
+        ("print", json!({"confirm":true})),
+        ("index", json!({})),
+        (
+            "edit",
+            json!({"edits":[{"op":"replace","find":"a","replace":"b"}]}),
+        ),
+    ] {
+        args["path"] = json!("missing.pptx");
+        let (status, error) = http(&app, &format!("/api/{name}"), Some(args.clone())).await;
+        assert_eq!(status, 400, "{name}: {error}");
+        assert!(error.to_string().contains(message), "{name}: {error}");
+        let out = Command::new(BIN)
+            .arg(name)
+            .arg("--root")
+            .arg(root)
+            .args(["--args", &args.to_string()])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(message),
+            "{name}: {out:?}"
+        );
+        let reply = mcp_both(root, &app, false, rpc(&format!("pptx_{name}"), args)).await;
+        assert_eq!(reply["result"]["isError"], true, "{name}: {reply}");
+        assert!(reply.to_string().contains(message), "{name}: {reply}");
+    }
+    assert!(root.read_dir().unwrap().next().is_none());
+}
+
 #[test]
 fn strict_schemas_and_token_budgets() {
     fn strict(v: &Value) {
@@ -943,16 +1031,54 @@ fn strict_schemas_and_token_budgets() {
             _ => {}
         }
     }
+    use api::schemas::{Method, SPECS};
+    assert_eq!(SPECS.len(), 37);
+    assert_eq!(
+        SPECS.iter().filter(|s| s.method == Method::Read).count(),
+        13
+    );
+    assert_eq!(
+        SPECS.iter().filter(|s| s.method == Method::Write).count(),
+        24
+    );
+    let schema =
+        |name: &str| &api::TOOLS[SPECS.iter().position(|s| s.name == name).unwrap()].input_schema;
+    let batch = schema("edit")["properties"]["edits"]["items"]["oneOf"]
+        .as_array()
+        .unwrap();
+    assert_eq!(batch.len(), 18);
+    for variant in batch {
+        let op = variant["properties"]["op"]["enum"][0].as_str().unwrap();
+        assert!(!matches!(
+            op,
+            "print" | "export" | "index" | "sanitize" | "new" | "edit"
+        ));
+    }
+    for name in ["print", "slide", "sanitize"] {
+        let spec = SPECS.iter().find(|s| s.name == name).unwrap();
+        assert!(spec.description.contains("confirm=true"));
+        assert_eq!(schema(name)["properties"]["confirm"]["type"], "boolean");
+    }
     for tool in api::TOOLS.iter() {
+        assert_eq!(tool.input_schema["type"], "object");
         strict(&tool.input_schema)
     }
-    for (ro, count, max) in [(false, 12, 10000), (true, 4, 3500)] {
+    for (ro, count, max) in [(false, 37, 10000), (true, 13, 3500)] {
         let tools = tool_catalog(&api::TOOLS, ro);
         assert_eq!(tools.len(), count);
         let catalog = json!({"tools":tools}).to_string();
+        println!("catalog {count}: {} bytes", catalog.len());
         assert!(catalog.len() <= max * 4);
         if let Ok(py) = std::env::var("PPTX_TEST_TIKTOKEN_PYTHON") {
-            let mut child=Command::new(py).args(["-c","import sys,tiktoken; print(len(tiktoken.get_encoding('o200k_base').encode(sys.stdin.buffer.read().decode('utf8'))))"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            let count_tokens = "import sys, tiktoken
+catalog = sys.stdin.buffer.read().decode('utf8')
+print(len(tiktoken.get_encoding('o200k_base').encode(catalog)))";
+            let mut child = Command::new(py)
+                .args(["-c", count_tokens])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
             child
                 .stdin
                 .take()

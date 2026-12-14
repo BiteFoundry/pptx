@@ -415,6 +415,21 @@ fn plan(
 }
 
 pub fn run(scope: &PathScope, path: &Path, name: &str, a: &Value) -> Result<Value> {
+    let pending = |op: &str| {
+        !matches!(
+            op,
+            "new" | "edit" | "slide" | "shape" | "text" | "notes" | "chart" | "fill"
+        )
+    };
+    if pending(name)
+        || a["edits"].as_array().is_some_and(|edits| {
+            edits
+                .iter()
+                .any(|item| pending(item["op"].as_str().unwrap()))
+        })
+    {
+        return Err(bad("pending Wave 3 implementation"));
+    }
     let mut session = if name == "new" {
         DeckSession::blank()?
     } else {

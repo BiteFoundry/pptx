@@ -58,6 +58,11 @@ pub fn handle_event(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome 
             _ => Ignored,
         };
     }
+    if let Some(outcome) = super::review_drawer::handle_event(app, &ev)
+        .or_else(|| super::canvas_edit::handle_event(app, &ev))
+    {
+        return outcome;
+    }
     match ev {
         Event::Mouse(m) => mouse(app, m),
         Event::Key(k) => key(app, k),
@@ -102,6 +107,7 @@ fn key(app: &mut StudioApp, k: KeyEvent) -> InputOutcome {
             Esc | Char('n' | 'N') => app.confirm_action(false),
             _ => return Ignored,
         },
+        EditMode::Export(_) => return super::export_dialog::key(app, k),
         EditMode::Help => match k.code {
             Esc | F(1) | Char('q' | 'Q') => app.cancel_inline_edit(),
             _ => return Ignored,
@@ -149,6 +155,12 @@ fn shortcut(app: &mut StudioApp, k: KeyEvent) -> InputOutcome {
             Char('n' | 'N') => NewDeck,
             Char('p' | 'P') if shift => OpenPalette,
             Char('k' | 'K') => OpenPalette,
+            Char('p' | 'P') => PrintDeck,
+            Char('c' | 'C') => Copy,
+            Char('x' | 'X') => Cut,
+            Char('v' | 'V') => Paste,
+            Char('g' | 'G') if shift => UngroupShapes,
+            Char('g' | 'G') => GroupShapes,
             Char('=' | '+') => ZoomIn,
             Char('-') => ZoomOut,
             Char('0') => ZoomFit,
@@ -183,6 +195,7 @@ fn shortcut(app: &mut StudioApp, k: KeyEvent) -> InputOutcome {
             }
             Esc => {
                 app.ui.selected_shape_id = None;
+                app.manip = Default::default();
                 app.ui.drag_reorder = None;
                 app.ui.notes_drag = None;
                 return Base;
@@ -299,6 +312,7 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> InputOutcome {
             };
             let edit = double && id.is_some() && id == app.ui.selected_shape_id;
             app.ui.selected_shape_id = id;
+            app.manip.selected_ids = id.into_iter().collect();
             if edit {
                 edit_selected(app);
             }
