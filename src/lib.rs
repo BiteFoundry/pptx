@@ -19,5 +19,6 @@ pub mod audit;
 pub mod cli;
 pub mod mcp;
 pub mod ops;
+pub mod render;
 pub mod serve;
 pub mod session;

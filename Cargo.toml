@@ -1,6 +1,6 @@
 [package]
 name = "pptx-cli"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "ISO/IEC 29500 (.pptx/.pptm) terminal presentation workspace with CLI, HTTP API and MCP"
 license = "MIT"
@@ -29,15 +29,19 @@ path = "src/main.rs"
 anyhow = "1"
 axum = "0.8"
 bitefoundry-mcp = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.14.0" }
+bitefoundry-pixel-ui = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.14.0" }
 bitefoundry-runtime = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.14.0", default-features = false, features = ["cli"] }
 bitefoundry-serve = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.14.0", features = ["mcp"] }
 bitefoundry-pptx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.16.0", features = ["serde"] }
 bitefoundry-xlsx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.16.0", default-features = false }
 clap = { version = "4", features = ["derive"] }
+cosmic-text = "0.19"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
 same-file = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd", "png-format"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
 
 [dev-dependencies]

@@ -1,0 +1,351 @@
+//! Replay point-space operations onto a pixel surface.
+use super::{geom_paths::to_tiny_skia_path, scene::*, MediaCache};
+use bitefoundry_pixel_ui::{
+    linear_gradient, radial_gradient, rgba_to_premultiplied_pixmap, snapped_glyph, PixelSurface,
+};
+use bitefoundry_pptx::{CropRect, PptxDeck};
+use cosmic_text::{FontSystem, SwashCache, SwashContent, SwashImage};
+use std::hash::{DefaultHasher, Hasher};
+use tiny_skia::{
+    FillRule, FilterQuality, GradientStop, LineCap, LineJoin, Mask, Paint, PathBuilder, Pixmap,
+    Rect, SpreadMode, Stroke, StrokeDash, Transform,
+};
+
+fn solid([r, g, b, a]: Color) -> Paint<'static> {
+    let mut p = Paint::default();
+    p.set_color_rgba8(r, g, b, a);
+    p
+}
+
+fn paint(fill: &SceneFill) -> Option<Paint<'static>> {
+    let stops = |list: &[(f32, Color)]| {
+        list.iter()
+            .map(|&(v, [r, g, b, a])| {
+                GradientStop::new(v, tiny_skia::Color::from_rgba8(r, g, b, a))
+            })
+            .collect()
+    };
+    let mode = SpreadMode::Pad;
+    let id = Transform::identity();
+    let shader = match fill {
+        SceneFill::Solid(c) => return Some(solid(*c)),
+        SceneFill::LinearGradient {
+            start,
+            end,
+            stops: s,
+        } => linear_gradient(*start, *end, stops(s), mode, id)?,
+        SceneFill::RadialGradient {
+            center,
+            radius,
+            stops: s,
+        } => radial_gradient(*center, 0., *center, *radius, stops(s), mode, id)?,
+    };
+    Some(Paint {
+        shader,
+        ..Default::default()
+    })
+}
+
+fn intersect(mask: &Mask, [x, y, w, h]: [f32; 4], tx: Transform) -> Mask {
+    let mut m = mask.clone();
+    if let Some(r) = Rect::from_xywh(x, y, w, h) {
+        m.intersect_path(&PathBuilder::from_rect(r), FillRule::Winding, true, tx);
+    } else {
+        m.clear();
+    }
+    m
+}
+
+fn image(
+    surf: &mut PixelSurface<'_>,
+    pix: Option<&Pixmap>,
+    r: [f32; 4],
+    crop: Option<CropRect>,
+    opacity: f32,
+    tx: Transform,
+    mask: &Mask,
+) {
+    let [x, y, w, h] = r;
+    let Some(pix) = pix else {
+        let mut card = |x, y, w, h, color| {
+            if let Some(r) = Rect::from_xywh(x, y, w, h) {
+                surf.fill_path_transformed(
+                    &PathBuilder::from_rect(r),
+                    &solid(color),
+                    FillRule::Winding,
+                    tx,
+                    Some(mask),
+                );
+            }
+        };
+        card(x, y, w, h, [233, 238, 244, 255]);
+        card(
+            x + w * 0.3,
+            y + h * 0.47,
+            w * 0.4,
+            h * 0.06,
+            [163, 176, 192, 255],
+        );
+        return;
+    };
+    let crop = crop.unwrap_or_default();
+    let [l, t, right, bottom] =
+        [crop.left, crop.top, crop.right, crop.bottom].map(|v| v as f32 / 100000.);
+    let (cw, ch) = (1. - l - right, 1. - t - bottom);
+    if cw <= 0. || ch <= 0. {
+        return;
+    }
+    let (dw, dh) = (w / cw, h / ch);
+    let map = Transform::from_row(
+        dw / pix.width() as f32,
+        0.,
+        0.,
+        dh / pix.height() as f32,
+        x - l * dw,
+        y - t * dh,
+    );
+    let clip = (cw != 1. || ch != 1. || l != 0. || t != 0.).then(|| intersect(mask, r, tx));
+    surf.draw_pixmap(
+        pix.as_ref(),
+        tx.pre_concat(map),
+        FilterQuality::Bilinear,
+        opacity,
+        Some(clip.as_ref().unwrap_or(mask)),
+    );
+}
+
+/// PixelSurface's direct glyph blend uses an axis-aligned clip. For rotated
+/// glyphs or nested masks composite the coverage through the current matrix.
+fn glyph_pixmap(img: &SwashImage, ink: Color) -> Option<Pixmap> {
+    let p = img.placement;
+    let mut rgba = Vec::new();
+    let bytes = if img.content == SwashContent::Color {
+        &img.data
+    } else {
+        let stride = if img.content == SwashContent::Mask {
+            1
+        } else {
+            4
+        };
+        for pixel in img.data.chunks_exact(stride) {
+            rgba.extend_from_slice(&ink[..3]);
+            rgba.push((u16::from(pixel[stride / 4]) * u16::from(ink[3]) / 255) as u8);
+        }
+        &rgba
+    };
+    rgba_to_premultiplied_pixmap(p.width, p.height, bytes)
+}
+
+fn text(
+    surf: &mut PixelSurface<'_>,
+    run: &ShapedTextRun,
+    fonts: &mut FontSystem,
+    swash: &mut SwashCache,
+    tx: Transform,
+    mask: &Mask,
+    direct: Option<[i32; 4]>,
+) {
+    let [bx, by] = run.baseline;
+    let scale = tx.sx.hypot(tx.ky).max(tx.sy.hypot(tx.kx));
+    if scale <= 0. {
+        return;
+    }
+    for g in &run.glyphs {
+        let origin = if direct.is_some() {
+            [tx.tx + bx * scale, tx.ty + by * scale]
+        } else {
+            [0., 0.]
+        };
+        let glyph = snapped_glyph(g, origin.map(f64::from), scale as f64);
+        let Some(img) = swash.get_image(fonts, glyph.cache_key) else {
+            continue;
+        };
+        if let Some(clip) = direct {
+            surf.blend_glyph_image(fonts, &glyph, img, run.color, run.bold, clip);
+        } else if let Some(pix) = glyph_pixmap(img, run.color) {
+            let x = bx + (glyph.x + img.placement.left) as f32 / scale;
+            let y = by + (glyph.y - img.placement.top) as f32 / scale;
+            let map = Transform::from_row(1. / scale, 0., 0., 1. / scale, x, y);
+            surf.draw_pixmap(
+                pix.as_ref(),
+                tx.pre_concat(map),
+                FilterQuality::Bilinear,
+                1.,
+                Some(mask),
+            );
+        }
+    }
+    if run.underline || run.strike {
+        let x = run.glyphs.iter().map(|g| g.x).fold(f32::INFINITY, f32::min);
+        let right = run.glyphs.iter().map(|g| g.x + g.w).fold(x, f32::max);
+        for (on, offset) in [(run.underline, 0.1), (run.strike, -0.3)] {
+            if on {
+                if let Some(r) = Rect::from_xywh(
+                    bx + x,
+                    by + offset * run.size_pt,
+                    right - x,
+                    run.size_pt / 18.,
+                ) {
+                    surf.fill_path_transformed(
+                        &PathBuilder::from_rect(r),
+                        &solid(run.color),
+                        FillRule::Winding,
+                        tx,
+                        Some(mask),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Public sink takes caller-owned font, media and surface resources"
+)]
+pub fn render_scene_to_surface(
+    scene: &SlideScene,
+    deck: &PptxDeck,
+    deck_epoch: u64,
+    media: &mut MediaCache,
+    fonts: &mut FontSystem,
+    swash: &mut SwashCache,
+    surf: &mut PixelSurface<'_>,
+    dst_rect_px: [f32; 4],
+) {
+    let [x, y, w, h] = dst_rect_px;
+    let Some(dst) = Rect::from_xywh(x, y, w, h) else {
+        return;
+    };
+    let mut tx = Transform::from_row(w / scene.width_pt, 0., 0., h / scene.height_pt, x, y);
+    let mut transforms = vec![];
+    let mut mask = Mask::new(surf.width(), surf.height()).unwrap();
+    mask.fill_path(
+        &PathBuilder::from_rect(dst),
+        FillRule::Winding,
+        false,
+        Transform::identity(),
+    );
+    let mut clips = vec![];
+    for op in &scene.ops {
+        match op {
+            SceneOp::PushTransform([a, b, c, d, e, f]) => {
+                transforms.push(tx);
+                tx = tx.pre_concat(Transform::from_row(*a, *b, *c, *d, *e, *f));
+            }
+            SceneOp::PopTransform => {
+                if let Some(prev) = transforms.pop() {
+                    tx = prev
+                }
+            }
+            SceneOp::PushClip(r) => {
+                let next = intersect(&mask, *r, tx);
+                clips.push(mask);
+                mask = next;
+            }
+            SceneOp::PopClip => {
+                if let Some(prev) = clips.pop() {
+                    mask = prev
+                }
+            }
+            SceneOp::FillPath {
+                path,
+                fill,
+                even_odd,
+            } => {
+                let rule = if *even_odd {
+                    FillRule::EvenOdd
+                } else {
+                    FillRule::Winding
+                };
+                if let (Some(p), Some(ink)) = (to_tiny_skia_path(path), paint(fill)) {
+                    surf.fill_path_transformed(&p, &ink, rule, tx, Some(&mask));
+                }
+            }
+            SceneOp::StrokePath {
+                path,
+                color,
+                width_pt,
+                dash,
+                cap,
+                join,
+            } => {
+                let stroke = Stroke {
+                    width: *width_pt,
+                    dash: dash.as_ref().and_then(|v| StrokeDash::new(v.clone(), 0.)),
+                    line_cap: match cap {
+                        StrokeCap::Butt => LineCap::Butt,
+                        StrokeCap::Square => LineCap::Square,
+                        StrokeCap::Round => LineCap::Round,
+                    },
+                    line_join: match join {
+                        StrokeJoin::Round => LineJoin::Round,
+                        StrokeJoin::Miter => LineJoin::Miter,
+                        StrokeJoin::Bevel => LineJoin::Bevel,
+                    },
+                    ..Default::default()
+                };
+                if let Some(p) = to_tiny_skia_path(path) {
+                    surf.stroke_path_transformed(&p, &solid(*color), &stroke, tx, Some(&mask));
+                }
+            }
+            SceneOp::DrawImage {
+                media_part,
+                rect_pt,
+                src_crop,
+                opacity,
+            } => {
+                let entry = media.get(deck, deck_epoch, media_part);
+                image(
+                    surf,
+                    entry.pixmap.as_deref(),
+                    *rect_pt,
+                    *src_crop,
+                    *opacity,
+                    tx,
+                    &mask,
+                );
+            }
+            SceneOp::DrawText { runs, .. } => {
+                let direct = (clips.is_empty()
+                    && tx.kx == 0.
+                    && tx.ky == 0.
+                    && tx.sx == tx.sy
+                    && tx.sx > 0.)
+                    .then(|| [x, y, x + w, y + h].map(|v| v.round() as i32));
+                for run in runs {
+                    text(surf, run, fonts, swash, tx, &mask, direct);
+                }
+            }
+        }
+    }
+}
+
+pub fn render_slide_rgba(
+    deck: &PptxDeck,
+    slide_id: u32,
+    width_px: u32,
+    height_px: u32,
+    fonts: &mut FontSystem,
+    swash: &mut SwashCache,
+    media: &mut MediaCache,
+) -> anyhow::Result<Vec<u8>> {
+    let scene = SlideScene::build(deck, slide_id, fonts)?;
+    let mut pix = Pixmap::new(width_px, height_px)
+        .ok_or_else(|| anyhow::anyhow!("Invalid slide raster dimensions"))?;
+    let mut surface = PixelSurface::new(pix.data_mut(), width_px, height_px);
+    // Standalone renders have no session epoch and may share a cache across decks.
+    let mut hash = DefaultHasher::new();
+    hash.write(deck.package().source_bytes());
+    render_scene_to_surface(
+        &scene,
+        deck,
+        hash.finish(),
+        media,
+        fonts,
+        swash,
+        &mut surface,
+        [0., 0., width_px as f32, height_px as f32],
+    );
+    Ok(pix.take())
+}

@@ -75,7 +75,12 @@ fn cli_commands_and_korean_fixture() {
     assert_eq!(request("info")["slide_count"], 2);
     assert_eq!(request("outline")["slides"][1]["slide_id"], 257);
     assert!(request("get").to_string().contains("다음 분기 계획"));
-    assert_eq!(request("audit")["checks_run"].as_array().unwrap().len(), 6);
+    let audit = request("audit");
+    assert_eq!(audit["checks_run"].as_array().unwrap().len(), 7);
+    assert!(audit["checks_run"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("text_overflow")));
     cli(
         root,
         "text",
@@ -382,7 +387,30 @@ fn signed_source_and_hard_link_stay_intact_and_macro_loss_is_explicit() {
 }
 
 #[test]
-fn audit_six_structural_checks_and_wcag_thresholds() {
+fn audit_shaped_overflow() {
+    let d = blank_dir();
+    let text = "A long line of text that wraps across many lines in a narrow box.";
+    call(
+        d.path(),
+        "edit",
+        json!({"path":"a.pptx","edits":[
+            {"op":"shape","slide_id":256,"action":"add","size_pt":20,"text":text,"xfrm":{"ext_cx":900000,"ext_cy":200000}},
+            {"op":"shape","slide_id":256,"action":"add","size_pt":20,"text":text,"xfrm":{"ext_cx":9000000,"ext_cy":3000000}}
+        ]}),
+    );
+    let report = call(d.path(), "audit", json!({"path":"a.pptx"}));
+    let ids: Vec<_> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["check"] == "text_overflow")
+        .map(|f| f["shape_id"].clone())
+        .collect();
+    assert_eq!(ids, [json!(2)], "{report}");
+}
+
+#[test]
+fn audit_structural_checks_and_wcag_thresholds() {
     let d = blank_dir();
     let root = d.path();
     let kr = PptxDeck::from_bytes(KR.to_vec(), Default::default()).unwrap();
@@ -418,8 +446,11 @@ fn audit_six_structural_checks_and_wcag_thresholds() {
         "shape_off_slide",
         "low_contrast",
     ];
-    assert_eq!(report.checks_run, checks);
-    assert!(!report.checks_run.iter().any(|c| c == "text_overflow"));
+    assert_eq!(
+        report.checks_run,
+        [checks.as_slice(), &["text_overflow"]].concat()
+    );
+    assert!(!report.findings.iter().any(|f| f.check == "text_overflow"));
     for check in checks {
         assert!(
             report.findings.iter().any(|f| f.check == check),

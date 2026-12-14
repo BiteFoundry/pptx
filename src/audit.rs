@@ -4,13 +4,14 @@ use bitefoundry_pptx::{
 };
 use serde::Serialize;
 
-const CHECKS: [&str; 6] = [
+const CHECKS: [&str; 7] = [
     "missing_alt",
     "unreplaced_token",
     "empty_slide",
     "missing_notes",
     "shape_off_slide",
     "low_contrast",
+    "text_overflow",
 ];
 #[derive(Serialize, Debug)]
 pub struct Finding {
@@ -76,6 +77,7 @@ pub struct SlideAudit<'a> {
 impl SlideAudit<'_> {
     pub fn run(deck: &PptxDeck) -> Result<AuditReport> {
         let mut findings = vec![];
+        let mut fonts = cosmic_text::FontSystem::new();
         for slide in deck.slides() {
             let resolved = deck.slide_resolved(slide.slide_id)?;
             let mut audit = SlideAudit {
@@ -85,8 +87,27 @@ impl SlideAudit<'_> {
                 findings: &mut findings,
                 content: false,
             };
-            for shape in deck.shapes(slide.slide_id)? {
-                audit.shape(&shape)
+            let shapes = deck.shapes(slide.slide_id)?;
+            for shape in &shapes {
+                audit.shape(shape)
+            }
+            let scene = crate::render::SlideScene::from_parts(
+                deck,
+                slide.slide_id,
+                &mut fonts,
+                &resolved.slide,
+                &shapes,
+            )?;
+            for overflow in scene.overflows {
+                audit.add(
+                    Some(overflow.shape_id),
+                    "text_overflow",
+                    &format!(
+                        "Text height {:.2} pt exceeds the {:.2} pt inner box by {:.2} pt",
+                        overflow.content_height_pt, overflow.box_height_pt, overflow.overflow_pt
+                    ),
+                    None,
+                );
             }
             let notes = deck
                 .notes(slide.slide_id)?
@@ -246,7 +267,7 @@ impl SlideAudit<'_> {
             .find(|p| p.shape_id == id)
             .map_or(&self.inherit.default_style, |p| &p.styles);
         for p in &body.paragraphs {
-            let base = &cascade.levels[p.level as usize];
+            let base = &cascade.levels[usize::from(p.level).min(8)];
             for r in &p.runs {
                 if r.text.trim().is_empty() {
                     continue;
