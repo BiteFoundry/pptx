@@ -1,6 +1,7 @@
 //! Live slide previews shared by the docked drawer and its narrow-screen overlay.
 use super::{
-    chrome::{columns, rows, Chrome, Slot},
+    chrome::{columns, pane_active, rows, Chrome, Slot},
+    icons::paint_action_icon,
     ActionId, StudioFrameView, StudioHit,
 };
 use crate::render::{render_slide_rgba, MediaCache};
@@ -100,57 +101,56 @@ pub fn paint_left(
         fonts,
         swash,
     };
-    let mut rail = columns(&mut area, view.layout.rail_cols);
+    let rail = columns(&mut area, view.layout.rail_cols);
     let [_, _, w, h] = cell_pixels(rail, slot.area, view.cell_px);
-    let height = if rail.height >= 10 { 2 } else { 1 };
-    rail.height = rail.height.min(height * 5);
-    slot.tile(view, rail, |bar| paint_rail(view, bar, rail, height));
+    slot.tile(view, rail, |bar| paint_rail(view, bar, rail));
     slot.surf.fill_rect([w - 1., 0., 1., h], p.hairline);
     if view.ui.filmstrip_open && !area.is_empty() {
         strip(view, thumbs, media, &mut slot, area);
     }
 }
 
-fn paint_rail(view: &StudioFrameView<'_>, bar: &mut Chrome<'_, '_>, mut rail: Rect, height: u16) {
-    let p = &view.palette;
-    bar.ctx.surf.clear(p.chrome_rail);
+fn paint_rail(view: &StudioFrameView<'_>, bar: &mut Chrome<'_, '_>, mut rail: Rect) {
     use ActionId::*;
-    use StudioHit::*;
-    for (hit, label, active) in [
-        (FilmstripToggle, "", view.ui.filmstrip_open),
-        (Action(ToggleNotesPane), "", view.ui.notes_open),
-        (Action(PlayFromCurrent), "F5", false),
-        (Action(ToggleTextUi), "F6", view.text_ui),
-        (Action(OpenHelp), "?", false),
-    ] {
-        let button = rows(&mut rail, height);
-        if button.is_empty() {
+    let p = view.palette;
+    bar.ctx.surf.clear(p.chrome_rail);
+    let tools = [
+        ToggleFilesDrawer,
+        ToggleFilmstrip,
+        ToggleNotesPane,
+        ToggleFormatDrawer,
+        ToggleReviewDrawer,
+        ToggleAuditDrawer,
+        PlayFromStart,
+        ToggleTextUi,
+        OpenHelp,
+    ];
+    let height = if rail.height >= tools.len() as u16 * 2 {
+        2
+    } else {
+        1
+    };
+    for id in tools {
+        if rail.is_empty() {
             break;
         }
-        bar.button(button, hit, label, active);
-        if label.is_empty() {
-            let [x, y, w, h] = bar.px(button);
-            let u = (w.min(h) / 14.).min(f32::from(view.cell_px.1) / 10.);
-            let (x, y) = (x + w / 2. - 5. * u, y + h / 2. - 4. * u);
-            let ink = if active { p.accent } else { p.ink_soft };
-            bar.ctx
-                .surf
-                .stroke_rounded_rect([x, y, 10. * u, 8. * u], u, u, ink);
-            if hit == FilmstripToggle {
-                bar.ctx
-                    .surf
-                    .draw_line([x + 3. * u, y], [x + 3. * u, y + 8. * u], u, ink);
-            } else {
-                for dy in [3., 5.] {
-                    bar.ctx.surf.draw_line(
-                        [x + 2. * u, y + dy * u],
-                        [x + 8. * u, y + dy * u],
-                        u,
-                        ink,
-                    );
-                }
-            }
+        let r = rows(&mut rail, height);
+        let hit = if id == ToggleFilmstrip {
+            StudioHit::FilmstripToggle
+        } else {
+            StudioHit::Action(id)
+        };
+        let active = pane_active(view, id);
+        bar.register(r, hit);
+        if active || bar.hover == Some(hit) {
+            bar.pill(r, if active { p.accent_soft } else { p.btn_hover });
         }
+        paint_action_icon(
+            bar.ctx.surf,
+            bar.px(r),
+            id,
+            if active { p.accent } else { p.ink_soft },
+        );
     }
 }
 
@@ -165,7 +165,7 @@ pub fn paint_filmstrip_overlay(
     hits: &mut HitMap<StudioHit>,
 ) {
     if let Some(area) = view.layout.filmstrip_overlay {
-        hits.push(area, StudioHit::FilmstripToggle);
+        hits.push(area, StudioHit::ModalCard);
         let mut slot = Slot {
             area,
             surf,
@@ -192,12 +192,15 @@ fn strip(
     slot.surf.fill_rect([x + w - 1., y, 1., h], p.border);
     let (cw, ch) = (f32::from(view.cell_px.0), f32::from(view.cell_px.1));
     let size = &view.deck.summary().slide_size;
+    if size.cx_emu <= 0 || size.cy_emu <= 0 {
+        return;
+    }
     let aspect = size.cx_emu as f32 / size.cy_emu as f32;
     let gutter = (view.deck.slides().len().to_string().len() as u16 + 1).max(3);
     let available = w - f32::from(gutter + 1) * cw;
     let tw = available.min((h - ch).max(ch) * aspect).floor();
     let th = (tw / aspect).round();
-    if tw < 1. || th < 1. {
+    if !(tw >= 1. && th >= 1.) {
         return;
     }
     let card_rows = (th / ch).ceil() as u16 + 1;
@@ -272,6 +275,7 @@ fn strip(
         let [left, top, ..] = px(card);
         let left = left + ((available - tw) / 2.).floor();
         let top = top + ((f32::from(card_rows) * ch - th) / 2.).floor();
+        slot.surf.shadow([left, top, tw, th], 1.);
         if let Some(pix) = thumbs.get_or_render(
             view.deck,
             view.deck_epoch,
@@ -303,9 +307,9 @@ fn strip(
             });
         }
         let (line, color) = if active {
-            (2., p.accent)
+            (3., p.accent)
         } else {
-            (1., p.border_strong)
+            (1., p.border)
         };
         slot.surf.stroke_rounded_rect(
             [left - line / 2., top - line / 2., tw + line, th + line],
@@ -404,6 +408,12 @@ mod tests {
         app.perform_action(ActionId::NewSlide);
         let id = app.ui.selected_slide_id;
         let (hits, visible) = paint(&app);
+        assert!(hits
+            .find_rect(|h| *h == StudioHit::Action(ActionId::PlayFromStart))
+            .is_some());
+        assert!(hits
+            .find_rect(|h| *h == StudioHit::Action(ActionId::PlayFromCurrent))
+            .is_none());
         let target = hits
             .find_rect(|t| *t == StudioHit::FilmstripSlide(id))
             .unwrap();
@@ -434,6 +444,10 @@ mod tests {
         app.layout = StudioLayout::compute(Rect::new(2, 1, 80, 24), &app.ui);
         let overlay = app.layout.filmstrip_overlay.unwrap();
         let (hits, _) = paint(&app);
+        assert_eq!(
+            hits.hit(overlay.x, overlay.bottom() - 1),
+            Some(StudioHit::ModalCard)
+        );
         assert_eq!(
             hits.hit(overlay.x, overlay.y),
             Some(StudioHit::FilmstripSlide(id))

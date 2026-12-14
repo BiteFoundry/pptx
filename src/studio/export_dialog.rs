@@ -11,7 +11,7 @@ use bitefoundry_pixel_ui::{
     DrawCtx,
     UiFontRole::{Primary, Secondary},
 };
-use bitefoundry_tui_chrome::{centered_modal_rect, Editor};
+use bitefoundry_tui_chrome::centered_modal_rect;
 use bitefoundry_tui_mouse::HitMap;
 use ratatui::{
     crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind},
@@ -191,6 +191,10 @@ pub fn key(app: &mut StudioApp, key: KeyEvent) -> InputOutcome {
         matches!(key.code, BackTab | Up | Left) || key.modifiers.contains(KeyModifiers::SHIFT);
     let item = match key.code {
         Esc => CANCEL,
+        F(8) => {
+            app.perform_action(ActionId::ToggleLang);
+            return InputOutcome::Base;
+        }
         Tab | BackTab => (state.format_idx + if back { 3 } else { 1 }) % FORMATS.len(),
         Up | Down => export_hit_id(ExportHit::PdfLayout(cycle_index(
             &LAYOUTS,
@@ -204,7 +208,7 @@ pub fn key(app: &mut StudioApp, key: KeyEvent) -> InputOutcome {
         Char('s' | 'S') if ctrl && state.format_idx == 3 => SAVE_PDF,
         Enter => SUBMIT,
         _ => {
-            app.editor.edit(&mut app.draft, key, false);
+            app.editor.edit(&mut app.draft, key, true);
             state.output_path.clone_from(&app.draft);
             state.status_msg = None;
             return InputOutcome::Base;
@@ -226,8 +230,8 @@ pub fn handle_event(app: &mut StudioApp, event: &Event) -> Option<InputOutcome> 
         }
         Event::Mouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left) => {
             match app.hits.hit(m.column, m.row)? {
-                StudioHit::ModalItem(PATH) => {
-                    let r = app.hits.find_rect(|h| *h == StudioHit::ModalItem(PATH))?;
+                hit @ (StudioHit::ModalItem(PATH) | StudioHit::ModalInput) => {
+                    let r = app.hits.find_rect(|h| *h == hit)?;
                     app.editor.click(&app.draft, r, m.column, m.row, false);
                 }
                 StudioHit::ModalItem(i) => return Some(activate(app, i)),
@@ -251,17 +255,8 @@ pub fn paint(
     let p = view.palette;
     let ko = view.ui.ko;
     let mut bar = Chrome::new(view, area, ctx, hits);
-    bar.register(area, StudioHit::ModalBackdrop);
-    bar.ctx.surf.fill_rect(bar.px(area), [0, 0, 0, 105]);
     let card = centered_modal_rect(area, 72, 16);
-    let rect = bar.px(card);
-    bar.ctx.surf.shadow(rect, 10.);
-    bar.ctx
-        .surf
-        .fill_rounded_rect(rect, 10., p.surface_elevated);
-    bar.ctx
-        .surf
-        .stroke_rounded_rect(rect, 10., 1., p.popover_border);
+    bar.card(card, true);
     let mut body = card.inner(Margin::new(2, 1));
     let mut header = rows(&mut body, 2);
     let w = header.width.saturating_sub(6);
@@ -336,19 +331,15 @@ pub fn paint(
     };
     bar.label(rows(&mut body, 1), path_label, p.muted, Secondary);
     let field = rows(&mut body, 1);
-    bar.ctx
-        .surf
-        .fill_rounded_rect(bar.px(field), 4., p.chrome_bg);
-    let input = field.inner(Margin::new(1, 0));
-    bar.register(input, ModalItem(PATH));
+    let cursor = bar.field(view, field, view.draft, view.editor.caret);
     if view.draft.is_empty() {
-        bar.label(input, default_path(state.format_idx), p.muted, Secondary);
+        bar.label(
+            field.inner(Margin::new(1, 0)),
+            default_path(state.format_idx),
+            p.muted,
+            Secondary,
+        );
     }
-    let mut editor = Editor::new(false);
-    editor.caret = view.editor.caret;
-    let cursor = bar
-        .ctx
-        .input_strip(&mut editor, view.draft, input, area, view.cell_px, true);
     let hint = if ko {
         "Tab 형식   ↑↓ 레이아웃   Ctrl+←→ DPI   Ctrl+O 덮어쓰기"
     } else {
