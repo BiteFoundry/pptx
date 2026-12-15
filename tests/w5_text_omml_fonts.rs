@@ -1196,12 +1196,14 @@ fn columns_vertical_text_and_rotation() {
         .iter()
         .all(|op| !matches!(op, SceneOp::PushTransform(m) if m[1] != 0.)));
     let x = left(&stacked.runs[0]);
+    let mid = |r: &ShapedTextRun| r.baseline[0] + r.glyphs[0].x + r.glyphs[0].w / 2.;
+    let cx = mid(&stacked.runs[0]);
     assert!(
         x > LEFT + WIDTH - 2. * 18.,
         "the first column is on the right: {x}"
     );
     for pair in stacked.runs.windows(2) {
-        close(left(&pair[1]), x, 0.5);
+        close(mid(&pair[1]), cx, 0.5);
         close(pair[1].baseline[1] - pair[0].baseline[1], 18., 0.01);
     }
 }

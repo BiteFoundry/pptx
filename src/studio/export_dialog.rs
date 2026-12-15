@@ -392,14 +392,7 @@ pub fn key(app: &mut StudioApp, key: KeyEvent) -> InputOutcome {
                 FewerCopies
             }
         }
-        Up | Down => {
-            let mut next = cycle_index(&LAYOUTS, state.layout, back);
-            // The text view has no Handout 3 option.
-            if app.text_ui && LAYOUTS[next] == Layout::Handout3 {
-                next = cycle_index(&LAYOUTS, LAYOUTS[next], back);
-            }
-            PdfLayout(next)
-        }
+        Up | Down => PdfLayout(cycle_index(&LAYOUTS, state.layout, back)),
         Left | Right if ctrl || app.draft.is_empty() => Dpi(cycle_index(&DPI, state.dpi, back)),
         PageUp => PrevPage,
         PageDown => NextPage,
@@ -538,7 +531,7 @@ pub fn paint(
     bar.button(
         columns(&mut controls, w),
         hit(PdfLayout(cycle_index(&LAYOUTS, state.layout, false))),
-        &format!("↕ PDF · {layout}"),
+        &format!("PDF · {layout}"),
         matches!(state.format_idx, 0 | PRINT),
     );
     bar.button(
