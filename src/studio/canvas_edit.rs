@@ -1,7 +1,8 @@
 //! Slide-space interaction. Mouse motion only changes previews, never the package.
 use super::{
     chrome, clipboard, input::InputOutcome, popovers, ActionId, DragKind, EditMode,
-    InPlaceTextDraft, ResizeHandle, SnapGuide, StudioApp, StudioFrameView, StudioHit,
+    FormatPainterMode, InPlaceTextDraft, ResizeHandle, SnapGuide, StudioApp, StudioFrameView,
+    StudioHit,
 };
 use crate::render::{
     MediaCache, PlaceholderGuide, SceneAffine, SceneOp, ShapeHitBounds, SlideScene,
@@ -9,10 +10,11 @@ use crate::render::{
 use anyhow::{ensure, Context, Result};
 use bitefoundry_pixel_ui::{PixelSurface, UiFontRole};
 use bitefoundry_pptx::{
-    shapes::Affine2D, GraphicFrameKind, PlaceholderRef, PptxEdit, ShapeKind, ShapeNode, SlideSize,
-    TableData, TextBody, TextParagraph, TextRun, Transform2D,
+    shapes::Affine2D, BulletSpec, CustomPath, FillSpec, GraphicFrameKind, LineSpec, PlaceholderRef,
+    PptxEdit, ShapeGeom, ShapeKind, ShapeLock, ShapeNode, SlideSize, TableData, TextBody,
+    TextParagraph, TextRun, TextStyle, Transform2D,
 };
-use bitefoundry_tui_mouse::HitMap;
+use bitefoundry_tui_mouse::{ClickKind, HitMap};
 use cosmic_text::{FontSystem, SwashCache};
 use ratatui::{
     crossterm::event::{Event, KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind},
@@ -304,32 +306,30 @@ fn resize(mut x: Transform2D, handle: ResizeHandle, delta: Pt, lock: bool) -> Tr
     )
 }
 
-fn snap(app: &mut StudioApp, shapes: &[ShapeNode], ids: &BTreeSet<u32>, delta: &mut Pt) {
+/// Pull the moving marks (slide points, per axis) onto the slide or another shape within 4pt.
+fn snap(
+    app: &mut StudioApp,
+    shapes: &[ShapeNode],
+    ids: &BTreeSet<u32>,
+    marks: [Vec<f32>; 2],
+    delta: &mut Pt,
+) {
     let slide = slide_bounds(app);
-    let boxes = shapes
-        .iter()
-        .filter_map(|s| Some((s.id, Frame::new(&transform(s)?).bounds())));
-    let Some(group) = boxes
-        .clone()
-        .filter(|(id, _)| ids.contains(id))
-        .map(|(_, b)| b)
-        .reduce(Bounds::union)
-    else {
-        return;
-    };
-    let targets =
-        std::iter::once(slide).chain(boxes.filter(|(id, _)| !ids.contains(id)).map(|(_, b)| b));
+    let targets: Vec<Bounds> = std::iter::once(slide)
+        .chain(
+            shapes
+                .iter()
+                .filter(|s| !ids.contains(&s.id))
+                .filter_map(|s| Some(Frame::new(&transform(s)?).bounds())),
+        )
+        .collect();
     for (axis, d) in delta.iter_mut().enumerate() {
         let mut best = None;
-        for target in targets.clone() {
-            for pos in target.marks(axis) {
-                for mark in group.marks(axis) {
-                    let diff = pos - (mark + *d);
-                    if diff.abs() <= 4.
-                        && best.is_none_or(|(v, _): (f32, f32)| diff.abs() < v.abs())
-                    {
-                        best = Some((diff, pos));
-                    }
+        for pos in targets.iter().flat_map(|t| t.marks(axis)) {
+            for mark in &marks[axis] {
+                let diff = pos - (mark + *d);
+                if diff.abs() <= 4. && best.is_none_or(|(v, _): (f32, f32)| diff.abs() < v.abs()) {
+                    best = Some((diff, pos));
                 }
             }
         }
@@ -345,7 +345,57 @@ fn snap(app: &mut StudioApp, shapes: &[ShapeNode], ids: &BTreeSet<u32>, delta: &
     }
 }
 
-fn drag(app: &mut StudioApp, kind: DragKind, p: Pt, shift: bool, release: bool) -> Result<()> {
+/// Every shape with the children of each group after it.
+fn flat(shapes: &[ShapeNode]) -> Vec<&ShapeNode> {
+    let mut out = vec![];
+    for s in shapes {
+        out.push(s);
+        if let ShapeKind::Group { children, .. } = &s.kind {
+            out.extend(flat(children));
+        }
+    }
+    out
+}
+
+fn union(shapes: &[ShapeNode], ids: &BTreeSet<u32>) -> Option<Bounds> {
+    flat(shapes)
+        .into_iter()
+        .filter(|s| ids.contains(&s.id))
+        .filter_map(|s| Some(Frame::new(&transform(s)?).bounds()))
+        .reduce(Bounds::union)
+}
+
+fn frame_of(b: Bounds) -> Transform2D {
+    let emu = |v: f32| (v * EMU).round() as i64;
+    Transform2D {
+        off_x: emu(b.lo[0]),
+        off_y: emu(b.lo[1]),
+        ext_cx: emu(b.hi[0] - b.lo[0]),
+        ext_cy: emu(b.hi[1] - b.lo[1]),
+        ..Default::default()
+    }
+}
+
+/// Place `x` where it sits in `from` after `from` became `to`.
+fn scale_into(mut x: Transform2D, from: &Transform2D, to: &Transform2D) -> Transform2D {
+    let k = |a: i64, b: i64| a as f64 / b.max(1) as f64;
+    let (sx, sy) = (k(to.ext_cx, from.ext_cx), k(to.ext_cy, from.ext_cy));
+    x.off_x = to.off_x + ((x.off_x - from.off_x) as f64 * sx).round() as i64;
+    x.off_y = to.off_y + ((x.off_y - from.off_y) as f64 * sy).round() as i64;
+    x.ext_cx = (x.ext_cx as f64 * sx).round() as i64;
+    x.ext_cy = (x.ext_cy as f64 * sy).round() as i64;
+    x
+}
+
+fn drag(
+    app: &mut StudioApp,
+    kind: DragKind,
+    p: Pt,
+    mods: KeyModifiers,
+    release: bool,
+) -> Result<()> {
+    let shift = mods.contains(KeyModifiers::SHIFT);
+    let snapping = app.ui.snap_enabled && !mods.contains(KeyModifiers::ALT);
     let slide_id = app.ui.selected_slide_id;
     let a = app.manip.anchor_pt;
     let mut ids = selection(app);
@@ -356,9 +406,24 @@ fn drag(app: &mut StudioApp, kind: DragKind, p: Pt, shift: bool, release: bool) 
     if release {
         app.manip.drag = None;
     }
+    match kind {
+        DragKind::TableCellSelect(id, r0, c0) => {
+            if let Some((_, r, c)) = hit_cell(app.ensure_scene(slide_id)?, id, p) {
+                app.ui.table_selection = Some((id, (r0, c0), (r, c)));
+            }
+            return Ok(());
+        }
+        DragKind::DrawShape(preset) if release => return draw_shape(app, preset, a, p, shift),
+        DragKind::DrawShape(_) | DragKind::Pan => return Ok(()),
+        _ => {}
+    }
     if p == a {
         if release && !shift && kind == DragKind::Move && ids.len() > 1 {
             select(app, app.ui.selected_shape_id);
+        }
+        if release {
+            // Drop a live preview that ended where it began.
+            app.scene = None;
         }
         return Ok(());
     }
@@ -370,7 +435,7 @@ fn drag(app: &mut StudioApp, kind: DragKind, p: Pt, shift: bool, release: bool) 
     if kind == DragKind::Marquee {
         let r = Bounds::new(a, p);
         let scene = app.ensure_scene(slide_id)?;
-        for s in shapes {
+        for s in shapes.iter().filter(|s| !s.locks.no_select) {
             if scene
                 .hit_bounds
                 .iter()
@@ -382,16 +447,90 @@ fn drag(app: &mut StudioApp, kind: DragKind, p: Pt, shift: bool, release: bool) 
         select(app, ids);
         return Ok(());
     }
-    let mut delta = [p[0] - a[0], p[1] - a[1]];
-    if kind == DragKind::Move {
-        snap(app, &shapes, &ids, &mut delta);
+    if let DragKind::AdjustHandle(_)
+    | DragKind::Vertex(..)
+    | DragKind::ConnectorEnd { .. }
+    | DragKind::TableRowBorder(..)
+    | DragKind::TableColBorder(..) = kind
+    {
+        let id = match kind {
+            DragKind::TableRowBorder(id, _) | DragKind::TableColBorder(id, _) => Some(id),
+            _ => app.ui.selected_shape_id,
+        };
+        let mut node = id
+            .and_then(|id| super::selected_shape(shapes.clone(), id))
+            .context("Select a shape")?;
+        let reach = 8. / app.viewport.scale_px_per_pt.max(1e-3);
+        let changed = match kind {
+            DragKind::AdjustHandle(i) => adjust(&mut node, i, p),
+            DragKind::Vertex(path, i) => move_vertex(&mut node, path, i, p),
+            DragKind::ConnectorEnd { start } => connect(
+                &mut node,
+                &shapes,
+                start,
+                p,
+                shift,
+                snapping.then_some(reach),
+            ),
+            _ => resize_table(&mut node, kind, a, p),
+        };
+        return match changed {
+            Some(()) => reshape(app, node, release),
+            None => Ok(()),
+        };
     }
-    for s in shapes.iter().filter(|s| ids.contains(&s.id)) {
+    let nodes = flat(&shapes);
+    let multi = ids.len() > 1;
+    let mut delta = [p[0] - a[0], p[1] - a[1]];
+    match kind {
+        DragKind::Move => {
+            if shift {
+                // Keep the dominant direction only.
+                delta[usize::from(delta[0].abs() > delta[1].abs())] = 0.;
+            }
+            if let Some(group) = union(&shapes, &ids).filter(|_| snapping) {
+                let marks = [0, 1].map(|axis| match shift && delta[axis] == 0. {
+                    true => vec![],
+                    false => group.marks(axis).to_vec(),
+                });
+                snap(app, &shapes, &ids, marks, &mut delta);
+            }
+        }
+        DragKind::Resize(h) if !multi && snapping && !shift => {
+            let one = nodes
+                .iter()
+                .find(|s| ids.contains(&s.id))
+                .and_then(|s| transform(s));
+            if let Some(x) = one.filter(|x| x.rot_60k == 0) {
+                let at = Frame::new(&x).handle(h);
+                let [u, v] = axes(h);
+                let marks = [(u, at[0]), (v, at[1])].map(|(on, m)| match on == 0. {
+                    true => vec![],
+                    false => vec![m],
+                });
+                snap(app, &shapes, &ids, marks, &mut delta);
+            }
+        }
+        _ => {}
+    }
+    let scaled = match (kind, union(&shapes, &ids)) {
+        (DragKind::Resize(h), Some(b)) if multi => {
+            let from = frame_of(b);
+            Some((from, resize(from, h, delta, shift)))
+        }
+        _ => None,
+    };
+    for s in nodes.iter().filter(|s| ids.contains(&s.id)) {
         let Some(mut x) = transform(s) else { continue };
         match kind {
-            DragKind::Move => x = translate(x, delta),
-            DragKind::Resize(h) => x = resize(x, h, delta, shift),
-            DragKind::Rotate => {
+            DragKind::Move if !s.locks.no_move => x = translate(x, delta),
+            DragKind::Resize(h) if !s.locks.no_resize => {
+                x = match &scaled {
+                    Some((from, to)) => scale_into(x, from, to),
+                    None => resize(x, h, delta, shift),
+                }
+            }
+            DragKind::Rotate if !s.locks.no_rot => {
                 let frame = Frame::new(&x);
                 let [cx, cy] = map(frame.tx, [frame.w / 2., frame.h / 2.]);
                 let angle = |[u, v]: Pt| (v - cy).atan2(u - cx).to_degrees();
@@ -403,13 +542,20 @@ fn drag(app: &mut StudioApp, kind: DragKind, p: Pt, shift: bool, release: bool) 
                 x.rot_60k = (deg * 60000.).round() as i32;
                 app.manip.live_angle_deg = Some(deg);
             }
-            DragKind::Marquee => unreachable!(),
             _ => continue,
         }
         app.manip.previews.insert(s.id, x);
     }
     if release {
-        let edits = std::mem::take(&mut app.manip.previews)
+        let previews = std::mem::take(&mut app.manip.previews);
+        app.manip.snap_guides.clear();
+        app.manip.live_angle_deg = None;
+        if kind == DragKind::Move && mods.contains(KeyModifiers::CONTROL) {
+            // Ctrl+drag drops copies and leaves the originals.
+            let emu = |v: f32| (v * EMU).round() as i64;
+            return clipboard::duplicate_by(app, &ids, (emu(delta[0]), emu(delta[1])));
+        }
+        let edits = previews
             .into_iter()
             .map(|(shape_id, xfrm)| PptxEdit::MoveResizeRotateShape {
                 slide_id,
@@ -417,11 +563,422 @@ fn drag(app: &mut StudioApp, kind: DragKind, p: Pt, shift: bool, release: bool) 
                 xfrm,
             })
             .collect::<Vec<_>>();
-        app.manip.snap_guides.clear();
-        app.manip.live_angle_deg = None;
         apply(app, &edits, ids)?;
     }
     Ok(())
+}
+
+/// Show `node` in place of its shape while dragging, and commit it on release.
+fn reshape(app: &mut StudioApp, node: ShapeNode, release: bool) -> Result<()> {
+    if !release {
+        return preview_node(app, &node);
+    }
+    let slide_id = app.ui.selected_slide_id;
+    let id = node.id;
+    let edit = match &node.kind {
+        ShapeKind::GraphicFrame(GraphicFrameKind::Table(table)) => PptxEdit::SetTable {
+            slide_id,
+            shape_id: Some(id),
+            xfrm: node.raw_xfrm,
+            table: table.clone(),
+        },
+        ShapeKind::Connector { .. } => PptxEdit::UpdateConnector {
+            slide_id,
+            shape: Box::new(node),
+        },
+        _ => PptxEdit::UpdateShape {
+            slide_id,
+            shape: Box::new(node),
+        },
+    };
+    apply(app, &[edit], BTreeSet::from([id]))
+}
+
+fn preview_node(app: &mut StudioApp, node: &ShapeNode) -> Result<()> {
+    fn put(nodes: &mut [ShapeNode], node: &ShapeNode) {
+        for n in nodes {
+            if n.id == node.id {
+                n.clone_from(node);
+            } else if let ShapeKind::Group { children, .. } = &mut n.kind {
+                put(children, node);
+            }
+        }
+    }
+    let deck = app.session.deck();
+    let slide = app.ui.selected_slide_id;
+    let mut shapes = deck.shapes(slide)?;
+    put(&mut shapes, node);
+    let inherit = deck.slide_resolved(slide)?.slide;
+    let scene = SlideScene::from_parts(deck, slide, &mut app.fonts.fonts, &inherit, &shapes)?;
+    app.scene = Some((app.deck_epoch, slide, scene));
+    Ok(())
+}
+
+/// Arm the canvas so the next press and drag draws a `preset` shape.
+pub fn begin_draw_shape(app: &mut StudioApp, preset: &'static str) {
+    app.ui.table_cell = None;
+    app.ui.selected_shape_id = None;
+    app.manip = super::DirectManipState {
+        drag: Some(DragKind::DrawShape(preset)),
+        anchor_pt: [f32::NAN; 2],
+        current_pt: [f32::NAN; 2],
+        ..Default::default()
+    };
+}
+
+fn draw_shape(app: &mut StudioApp, preset: &str, a: Pt, p: Pt, shift: bool) -> Result<()> {
+    let slide_id = app.current_slide_id().context("No slide selected")?;
+    let mut d = [p[0] - a[0], p[1] - a[1]];
+    if shift {
+        let side = d[0].abs().max(d[1].abs());
+        d = d.map(|v| side.copysign(v));
+    }
+    // A click without a drag drops the default size.
+    let (lo, size) = if d[0].abs() < 2. && d[1].abs() < 2. {
+        (a, [144., 90.])
+    } else {
+        (
+            [a[0].min(a[0] + d[0]), a[1].min(a[1] + d[1])],
+            d.map(f32::abs),
+        )
+    };
+    let emu = |v: f32| (v * EMU).round() as i64;
+    let xfrm = Transform2D {
+        off_x: emu(lo[0]),
+        off_y: emu(lo[1]),
+        ext_cx: emu(size[0]),
+        ext_cy: emu(size[1]),
+        ..Default::default()
+    };
+    let mut edit = super::add_shape(slide_id, xfrm, ActionId::InsertRect, rounded_text());
+    if let PptxEdit::AddShape { shape, .. } = &mut edit {
+        if let ShapeKind::Shape { geom, .. } = &mut shape.kind {
+            *geom = Some(ShapeGeom::Preset {
+                name: preset.into(),
+                av_lst: vec![],
+            });
+        }
+    }
+    app.apply_deck_edits(&[edit], None)?;
+    let last = app.session.deck().shapes(slide_id)?.last().map(|s| s.id);
+    select(app, last);
+    Ok(())
+}
+
+fn guide(av: &[(String, String)], name: &str, default: f32) -> f32 {
+    av.iter()
+        .find(|(n, _)| n == name)
+        .and_then(|(_, f)| f.strip_prefix("val ")?.trim().parse().ok())
+        .unwrap_or(default)
+}
+
+/// The vertical factor of the star5 preset.
+const STAR: f32 = 1.10557;
+
+/// The yellow handles of a preset in its local points.
+fn adjust_points(name: &str, av: &[(String, String)], w: f32, h: f32) -> Vec<Pt> {
+    let ss = w.min(h);
+    let g = |n: &str, d: f32| guide(av, n, d) / 1e5;
+    match name {
+        "roundRect" => vec![[ss * g("adj", 16667.), 0.]],
+        "trapezoid" | "parallelogram" => vec![[ss * g("adj", 25000.), 0.]],
+        "chevron" => vec![[w - ss * g("adj", 50000.), 0.]],
+        "donut" => vec![[ss * g("adj", 25000.), h / 2.]],
+        "star5" => vec![[w / 2., h / 2. * STAR * (1. - 2. * g("adj", 19098.))]],
+        "rightArrow" => vec![
+            [0., h / 2. * (1. - g("adj1", 50000.))],
+            [w - ss * g("adj2", 50000.), 0.],
+        ],
+        "leftArrow" => vec![
+            [w, h / 2. * (1. - g("adj1", 50000.))],
+            [ss * g("adj2", 50000.), 0.],
+        ],
+        "upArrow" => vec![
+            [w / 2. * (1. - g("adj1", 50000.)), h],
+            [0., ss * g("adj2", 50000.)],
+        ],
+        "downArrow" => vec![
+            [w / 2. * (1. - g("adj1", 50000.)), 0.],
+            [0., h - ss * g("adj2", 50000.)],
+        ],
+        "wedgeRoundRectCallout" => vec![[
+            w / 2. + w * g("adj1", -20833.),
+            h / 2. + h * g("adj2", 62500.),
+        ]],
+        _ => vec![],
+    }
+}
+
+/// The guide values that put handle `i` of a preset at local point `[x, y]`.
+fn adjust_values(name: &str, i: usize, [x, y]: Pt, w: f32, h: f32) -> Vec<(&'static str, f32)> {
+    let (w, h) = (w.max(1e-3), h.max(1e-3));
+    let ss = w.min(h);
+    let k = |v: f32| v / ss * 1e5;
+    match (name, i) {
+        ("roundRect" | "donut", _) => vec![("adj", k(x).clamp(0., 50000.))],
+        ("trapezoid", _) => vec![("adj", k(x).clamp(0., 50000. * w / ss))],
+        ("parallelogram", _) => vec![("adj", k(x).clamp(0., 1e5 * w / ss))],
+        ("chevron", _) => vec![("adj", k(w - x).clamp(0., 1e5 * w / ss))],
+        ("star5", _) => vec![(
+            "adj",
+            ((1. - y / (h / 2. * STAR)) * 50000.).clamp(0., 50000.),
+        )],
+        ("rightArrow" | "leftArrow", 0) => vec![("adj1", ((1. - 2. * y / h) * 1e5).clamp(0., 1e5))],
+        ("rightArrow", _) => vec![("adj2", k(w - x).clamp(0., 1e5 * w / ss))],
+        ("leftArrow", _) => vec![("adj2", k(x).clamp(0., 1e5 * w / ss))],
+        ("upArrow" | "downArrow", 0) => vec![("adj1", ((1. - 2. * x / w) * 1e5).clamp(0., 1e5))],
+        ("upArrow", _) => vec![("adj2", k(y).clamp(0., 1e5 * h / ss))],
+        ("downArrow", _) => vec![("adj2", k(h - y).clamp(0., 1e5 * h / ss))],
+        ("wedgeRoundRectCallout", _) => {
+            vec![("adj1", (x / w - 0.5) * 1e5), ("adj2", (y / h - 0.5) * 1e5)]
+        }
+        _ => vec![],
+    }
+}
+
+fn adjust(node: &mut ShapeNode, i: usize, p: Pt) -> Option<()> {
+    let frame = Frame::new(&transform(node)?);
+    let local = map(frame.tx.invert()?, p);
+    let ShapeKind::Shape {
+        geom: Some(ShapeGeom::Preset { name, av_lst }),
+        ..
+    } = &mut node.kind
+    else {
+        return None;
+    };
+    for (g, v) in adjust_values(name, i, local, frame.w, frame.h) {
+        let fmla = format!("val {}", v.round() as i64);
+        match av_lst.iter_mut().find(|(n, _)| n == g) {
+            Some(entry) => entry.1 = fmla,
+            None => av_lst.push((g.into(), fmla)),
+        }
+    }
+    Some(())
+}
+
+/// Numeric `a:pt` tags of a custom path, with their byte ranges.
+fn path_points(xml: &str) -> Vec<(std::ops::Range<usize>, Pt)> {
+    let mut out = vec![];
+    let mut from = 0;
+    while let Some(i) = xml[from..].find("<a:pt ") {
+        let start = from + i;
+        let Some(len) = xml[start..].find("/>") else {
+            break;
+        };
+        let end = start + len + 2;
+        let tag = &xml[start..end];
+        let num = |name: &str| {
+            let key = format!(" {name}=\"");
+            let at = tag.find(&key)? + key.len();
+            tag[at..].split('"').next()?.parse::<f32>().ok()
+        };
+        if let (Some(x), Some(y)) = (num("x"), num("y")) {
+            out.push((start..end, [x, y]));
+        }
+        from = end;
+    }
+    out
+}
+
+fn path_scale(x: &Transform2D, path: &CustomPath) -> Pt {
+    [
+        x.ext_cx as f32 / EMU / path.w.unwrap_or(x.ext_cx).max(1) as f32,
+        x.ext_cy as f32 / EMU / path.h.unwrap_or(x.ext_cy).max(1) as f32,
+    ]
+}
+
+/// Freeform vertices as path index, point index and local points.
+fn vertices(node: &ShapeNode) -> Vec<(usize, usize, Pt)> {
+    let (
+        Some(x),
+        ShapeKind::Shape {
+            geom: Some(ShapeGeom::Custom { paths, .. }),
+            ..
+        },
+    ) = (transform(node), &node.kind)
+    else {
+        return vec![];
+    };
+    let mut out = vec![];
+    for (i, path) in paths.iter().enumerate() {
+        let [sx, sy] = path_scale(&x, path);
+        for (j, (_, [px, py])) in path_points(&path.xml_cmds).into_iter().enumerate() {
+            out.push((i, j, [px * sx, py * sy]));
+        }
+    }
+    out
+}
+
+fn move_vertex(node: &mut ShapeNode, path: usize, i: usize, p: Pt) -> Option<()> {
+    let x = transform(node)?;
+    let [lx, ly] = map(Frame::new(&x).tx.invert()?, p);
+    let ShapeKind::Shape {
+        geom: Some(ShapeGeom::Custom { paths, .. }),
+        ..
+    } = &mut node.kind
+    else {
+        return None;
+    };
+    let path = paths.get_mut(path)?;
+    let [sx, sy] = path_scale(&x, path);
+    let (range, _) = path_points(&path.xml_cmds).into_iter().nth(i)?;
+    let (w, h) = (path.w.unwrap_or(x.ext_cx), path.h.unwrap_or(x.ext_cy));
+    let to = [
+        ((lx / sx).round() as i64).clamp(0, w),
+        ((ly / sy).round() as i64).clamp(0, h),
+    ];
+    path.xml_cmds
+        .replace_range(range, &format!(r#"<a:pt x="{}" y="{}"/>"#, to[0], to[1]));
+    Some(())
+}
+
+/// Both ends of a connector, start first.
+fn ends(x: &Transform2D) -> [Pt; 2] {
+    let f = Frame::new(x);
+    [map(f.tx, [0., 0.]), map(f.tx, [f.w, f.h])]
+}
+
+/// Move one end of a connector to `p`, onto a connection site within `snap` points.
+fn connect(
+    node: &mut ShapeNode,
+    shapes: &[ShapeNode],
+    start: bool,
+    p: Pt,
+    shift: bool,
+    snap: Option<f32>,
+) -> Option<()> {
+    let mut x = transform(node)?;
+    let [s, e] = ends(&x);
+    let fixed = if start { e } else { s };
+    let mut end = p;
+    if shift {
+        let (dx, dy) = (p[0] - fixed[0], p[1] - fixed[1]);
+        let step = std::f32::consts::FRAC_PI_4;
+        let angle = (dy.atan2(dx) / step).round() * step;
+        let len = dx.hypot(dy);
+        end = [fixed[0] + len * angle.cos(), fixed[1] + len * angle.sin()];
+    }
+    let mut link = None;
+    if let Some(mut best) = snap {
+        for s in shapes
+            .iter()
+            .filter(|s| s.id != node.id && !matches!(s.kind, ShapeKind::Connector { .. }))
+        {
+            let Some(sx) = transform(s) else { continue };
+            for site in 0..4 {
+                let (u, v) = bitefoundry_pptx::shapes::connection_site_point(&sx, site);
+                let q = [u as f32 / EMU, v as f32 / EMU];
+                let d = (q[0] - p[0]).hypot(q[1] - p[1]);
+                if d <= best {
+                    (best, end, link) = (d, q, Some((s.id, site)));
+                }
+            }
+        }
+    }
+    let [a, b] = if start { [end, fixed] } else { [fixed, end] };
+    let emu = |v: f32| (v * EMU).round() as i64;
+    x.off_x = emu(a[0].min(b[0]));
+    x.off_y = emu(a[1].min(b[1]));
+    x.ext_cx = emu((a[0] - b[0]).abs());
+    x.ext_cy = emu((a[1] - b[1]).abs());
+    x.flip_h = b[0] < a[0];
+    x.flip_v = b[1] < a[1];
+    x.rot_60k = 0;
+    node.raw_xfrm = Some(x);
+    let ShapeKind::Connector {
+        start_cxn, end_cxn, ..
+    } = &mut node.kind
+    else {
+        return None;
+    };
+    *if start { start_cxn } else { end_cxn } = link;
+    Some(())
+}
+
+/// Column and row edges of a rendered table in its cells' space, and that space.
+fn table_lines(scene: &SlideScene, id: u32) -> Option<(Transform, [Vec<f32>; 2])> {
+    let cells: Vec<_> = scene
+        .table_cells
+        .iter()
+        .filter(|c| c.shape_id == id)
+        .collect();
+    let tx = matrix(cells.first()?.transform);
+    let edges = |axis: usize| {
+        let index = |c: &&&crate::render::TableCellHit| if axis == 0 { c.col } else { c.row };
+        let n = cells.iter().map(|c| index(&c)).max()? + 1;
+        let mut out: Vec<f32> = (0..n)
+            .map(|i| {
+                cells
+                    .iter()
+                    .filter(|c| index(c) == i)
+                    .map(|c| c.rect_pt[axis])
+                    .fold(f32::NAN, f32::min)
+            })
+            .collect();
+        out.push(
+            cells
+                .iter()
+                .map(|c| c.rect_pt[axis] + c.rect_pt[axis + 2])
+                .fold(f32::NAN, f32::max),
+        );
+        Some(out)
+    };
+    Some((tx, [edges(0)?, edges(1)?]))
+}
+
+/// The border of table `id` within `tol` points of `pt`, and the size before it.
+fn border_at(scene: &SlideScene, id: u32, pt: Pt, tol: Pt) -> Option<(DragKind, f32)> {
+    let (tx, [xs, ys]) = table_lines(scene, id)?;
+    let [x, y] = map(tx.invert()?, pt);
+    let inside =
+        |v: f32, lines: &[f32], t: f32| v >= lines[0] - t && v <= lines[lines.len() - 1] + t;
+    if !inside(x, &xs, tol[0]) || !inside(y, &ys, tol[1]) {
+        return None;
+    }
+    let near = |v: f32, lines: &[f32], t: f32| {
+        (1..lines.len())
+            .filter(|&k| (lines[k] - v).abs() <= t && (lines[k] - lines[k - 1]).is_finite())
+            .min_by(|&i, &j| (lines[i] - v).abs().total_cmp(&(lines[j] - v).abs()))
+    };
+    if let Some(k) = near(y, &ys, tol[1]) {
+        return Some((DragKind::TableRowBorder(id, k), ys[k] - ys[k - 1]));
+    }
+    near(x, &xs, tol[0]).map(|k| (DragKind::TableColBorder(id, k), xs[k] - xs[k - 1]))
+}
+
+fn resize_table(node: &mut ShapeNode, kind: DragKind, a: Pt, p: Pt) -> Option<()> {
+    const MIN: i64 = 127_000;
+    let mut x = transform(node)?;
+    let inv = Frame::new(&x).tx.invert()?;
+    let (la, lp) = (map(inv, a), map(inv, p));
+    let ShapeKind::GraphicFrame(GraphicFrameKind::Table(t)) = &mut node.kind else {
+        return None;
+    };
+    match kind {
+        DragKind::TableRowBorder(_, k) => {
+            let row = t.rows.get_mut(k.checked_sub(1)?)?;
+            row.height_emu = (((BORDER.get() + lp[1] - la[1]) * EMU).round() as i64).max(MIN);
+            x.ext_cy = t.rows.iter().map(|r| r.height_emu).sum();
+        }
+        DragKind::TableColBorder(_, k) => {
+            let d = ((lp[0] - la[0]) * EMU).round() as i64;
+            let i = k.checked_sub(1)?;
+            let left = *t.cols_emu.get(i)?;
+            match t.cols_emu.get(k).copied() {
+                // An inner border trades width between its two columns.
+                Some(right) => {
+                    let d = d.max(MIN - left).min(right - MIN);
+                    t.cols_emu[i] += d;
+                    t.cols_emu[k] -= d;
+                }
+                None => t.cols_emu[i] = (left + d).max(MIN),
+            }
+            x.ext_cx = t.cols_emu.iter().sum();
+        }
+        _ => return None,
+    }
+    node.raw_xfrm = Some(x);
+    Some(())
 }
 
 fn arrange(
@@ -520,8 +1077,17 @@ fn reorder(
 
 pub fn perform_action(app: &mut StudioApp, action: ActionId) -> Result<()> {
     use ActionId::*;
-    if matches!(action, Copy | Cut | Paste) {
-        return clipboard::perform_action(app, action);
+    match action {
+        Copy | Cut | Paste => return clipboard::perform_action(app, action),
+        FlipH | FlipV => return flip_selected(app, action == FlipH),
+        Rotate90Cw | Rotate90Ccw => return rotate_selected_90(app, action == Rotate90Cw),
+        ToggleLock => return toggle_lock_selected(app),
+        ToggleNumbering => return edit_paragraphs(app, toggle_numbering),
+        IndentIncrease | IndentDecrease => {
+            let delta = if action == IndentIncrease { 1 } else { -1 };
+            return edit_paragraphs(app, |ps| shift_level(ps, delta));
+        }
+        _ => {}
     }
     let slide_id = app.current_slide_id().context("No slide selected")?;
     let mut ids = selection(app);
@@ -571,6 +1137,203 @@ pub fn perform_action(app: &mut StudioApp, action: ActionId) -> Result<()> {
         _ => anyhow::bail!("Unsupported canvas command"),
     };
     apply(app, &edits, ids)
+}
+
+/// Apply `f` to every selected frame; rotations skip rotation-locked shapes.
+fn transform_selected(
+    app: &mut StudioApp,
+    rotates: bool,
+    f: impl Fn(&mut Transform2D),
+) -> Result<()> {
+    let slide_id = app.ui.selected_slide_id;
+    let ids = selection(app);
+    ensure!(!ids.is_empty(), "Select a shape");
+    let edits: Vec<_> = flat(&app.session.deck().shapes(slide_id)?)
+        .into_iter()
+        .filter(|s| ids.contains(&s.id) && !(rotates && s.locks.no_rot))
+        .filter_map(|s| {
+            let mut xfrm = transform(s)?;
+            f(&mut xfrm);
+            Some(PptxEdit::MoveResizeRotateShape {
+                slide_id,
+                shape_id: s.id,
+                xfrm,
+            })
+        })
+        .collect();
+    ensure!(!edits.is_empty(), "The selected shapes are locked");
+    apply(app, &edits, ids)
+}
+
+/// Mirror the selection; a rotated shape keeps its look mirrored.
+pub fn flip_selected(app: &mut StudioApp, horizontal: bool) -> Result<()> {
+    transform_selected(app, false, |x| {
+        if horizontal {
+            x.flip_h = !x.flip_h;
+        } else {
+            x.flip_v = !x.flip_v;
+        }
+        x.rot_60k = (21_600_000 - x.rot_60k).rem_euclid(21_600_000);
+    })
+}
+
+pub fn rotate_selected_90(app: &mut StudioApp, clockwise: bool) -> Result<()> {
+    let step = if clockwise { 5_400_000 } else { -5_400_000 };
+    transform_selected(app, true, |x| {
+        x.rot_60k = (x.rot_60k + step).rem_euclid(21_600_000)
+    })
+}
+
+/// Lock position, size and rotation of the selection, or unlock it when all are locked.
+pub fn toggle_lock_selected(app: &mut StudioApp) -> Result<()> {
+    let slide_id = app.ui.selected_slide_id;
+    let ids = selection(app);
+    let shapes = app.session.deck().shapes(slide_id)?;
+    let chosen: Vec<&ShapeNode> = flat(&shapes)
+        .into_iter()
+        .filter(|s| ids.contains(&s.id))
+        .collect();
+    ensure!(!chosen.is_empty(), "Select a shape");
+    let lock = !chosen.iter().all(|s| s.locks.no_move);
+    let edits: Vec<_> = chosen
+        .iter()
+        .map(|s| PptxEdit::SetShapeLock {
+            slide_id,
+            shape_id: s.id,
+            lock: ShapeLock {
+                no_move: lock,
+                no_resize: lock,
+                no_rot: lock,
+                ..s.locks
+            },
+        })
+        .collect();
+    apply(app, &edits, ids)
+}
+
+/// Text style of the first run, fill and outline.
+type Format = (
+    Option<TextStyle>,
+    Option<FillSpec>,
+    Option<Option<LineSpec>>,
+);
+
+fn format_of(node: &ShapeNode) -> Format {
+    match &node.kind {
+        ShapeKind::Shape {
+            fill, line, text, ..
+        } => (
+            text.as_ref()
+                .and_then(|t| {
+                    t.paragraphs
+                        .iter()
+                        .flat_map(|p| &p.runs)
+                        .find(|r| !r.line_break)
+                })
+                .map(|r| r.style.clone()),
+            Some(fill.clone()),
+            Some(line.as_deref().cloned()),
+        ),
+        ShapeKind::Connector { line, .. } => (None, None, Some(line.as_deref().cloned())),
+        ShapeKind::Group { children, .. } => children.first().map(format_of).unwrap_or_default(),
+        _ => (None, None, None),
+    }
+}
+
+/// Pick up the selected shape's format for the next click, or for every click until Esc.
+pub fn capture_format(app: &mut StudioApp, locked: bool) -> Result<()> {
+    let id = app
+        .ui
+        .selected_shape_id
+        .context("Select the shape to copy formatting from")?;
+    let shapes = app.session.deck().shapes(app.ui.selected_slide_id)?;
+    let node = super::selected_shape(shapes, id).context("Select a shape")?;
+    PAINTER.set(Some(format_of(&node)));
+    app.ui.format_painter = if locked {
+        FormatPainterMode::Locked
+    } else {
+        FormatPainterMode::Single
+    };
+    Ok(())
+}
+
+/// Give shape `id` the captured format as one undo step.
+fn paint_format(app: &mut StudioApp, id: u32) -> Result<()> {
+    let slide_id = app.ui.selected_slide_id;
+    let shapes = app.session.deck().shapes(slide_id)?;
+    if PAINTER.with_borrow(Option::is_none) {
+        // The painter was armed from the ribbon: the source is still selected.
+        let source = app
+            .ui
+            .selected_shape_id
+            .and_then(|s| super::selected_shape(shapes.clone(), s))
+            .context("Select the shape to copy formatting from")?;
+        PAINTER.set(Some(format_of(&source)));
+    }
+    let (style, fill, line) = PAINTER.with_borrow(Clone::clone).unwrap_or_default();
+    let mut edits = vec![];
+    for mut node in leaves(shapes, &BTreeSet::from([id])) {
+        let shape_id = node.id;
+        match &mut node.kind {
+            ShapeKind::Shape {
+                fill: f,
+                line: l,
+                text,
+                ..
+            } => {
+                if let Some(v) = &fill {
+                    f.clone_from(v);
+                }
+                if let Some(v) = &line {
+                    *l = v.clone().map(Box::new);
+                }
+                let body = match (&style, text.as_deref_mut()) {
+                    (Some(st), Some(body)) => {
+                        for r in body.paragraphs.iter_mut().flat_map(|p| &mut p.runs) {
+                            r.style = st.clone();
+                        }
+                        Some(body.clone())
+                    }
+                    _ => None,
+                };
+                edits.push(PptxEdit::UpdateShape {
+                    slide_id,
+                    shape: Box::new(node),
+                });
+                if let Some(text) = body {
+                    edits.push(PptxEdit::SetText {
+                        slide_id,
+                        shape_id,
+                        text,
+                    });
+                }
+            }
+            ShapeKind::Connector { line: l, .. } => {
+                if let Some(v) = &line {
+                    *l = v.clone().map(Box::new);
+                }
+                edits.push(PptxEdit::UpdateConnector {
+                    slide_id,
+                    shape: Box::new(node),
+                });
+            }
+            _ => {}
+        }
+    }
+    ensure!(!edits.is_empty(), "Formatting applies to shapes and lines");
+    apply(app, &edits, BTreeSet::from([id]))?;
+    if app.ui.format_painter == FormatPainterMode::Single {
+        app.ui.format_painter = FormatPainterMode::Off;
+        PAINTER.set(None);
+    }
+    Ok(())
+}
+
+/// Paste text at the draft caret in the caret's style.
+pub(super) fn paste_into_draft(app: &mut StudioApp, text: &str) -> Result<()> {
+    text_input(app, &Event::Paste(text.replace("\r\n", "\n")))?;
+    settle_typing(app);
+    Ok(())
 }
 
 // Every offset in the editor, style map and shaped glyphs is a UTF-8 byte offset.
@@ -719,7 +1482,52 @@ fn refresh_text(app: &mut StudioApp, old_caret: usize) -> Result<()> {
         .sum();
     let end = d.plain.len() - suffix;
     let insert = app.draft[start..app.draft.len() - suffix].to_owned();
-    update_working(app, |body| splice_text(body, start, end, &insert))
+    edit_working(app, old_caret, |w| match w.typing.take() {
+        Some((at, style)) if at == start && start == end && !insert.contains('\n') => {
+            insert_styled(&mut w.body, start, &insert, style)
+        }
+        _ => splice_text(&mut w.body, start, end, &insert),
+    })
+}
+
+// Typed text after an empty-caret format toggle gets a run of its own.
+fn insert_styled(body: &mut TextBody, at: usize, text: &str, style: TextStyle) {
+    if body.paragraphs.is_empty() {
+        body.paragraphs.push(TextParagraph::default());
+    }
+    let (i, offset) = paragraph_at(body, at);
+    let p = &mut body.paragraphs[i];
+    let rest = split_runs(p, offset);
+    let blank = |r: &TextRun| {
+        r.text.is_empty() && !r.line_break && r.field_type.is_none() && r.equation.is_none()
+    };
+    p.runs.retain(|r| !blank(r));
+    p.runs.push(TextRun {
+        text: text.into(),
+        style,
+        ..Default::default()
+    });
+    p.runs.extend(rest.into_iter().filter(|r| !blank(r)));
+}
+
+// The run a caret at `at` continues: the one ending there, else the paragraph's first.
+fn style_at(body: &TextBody, at: usize) -> TextStyle {
+    let (i, mut offset) = paragraph_at(body, at);
+    let Some(p) = body.paragraphs.get(i) else {
+        return TextStyle::default();
+    };
+    for r in p.runs.iter().filter(|r| !r.line_break) {
+        let n = r.text.len();
+        if offset <= n {
+            return r.style.clone();
+        }
+        offset -= n;
+    }
+    p.runs
+        .last()
+        .map(|r| r.style.clone())
+        .or_else(|| p.end_para_rpr.as_deref().cloned())
+        .unwrap_or_default()
 }
 
 type Cell = (u32, usize, usize);
@@ -729,7 +1537,14 @@ struct Working {
     owner: usize,
     body: TextBody,
     guide: Option<PlaceholderGuide>,
+    /// Style for text typed next at this caret, set by an empty-caret format toggle.
+    typing: Option<(usize, TextStyle)>,
+    /// Local draft history: the body and caret before each change.
+    undo: Vec<(TextBody, usize)>,
+    redo: Vec<(TextBody, usize)>,
 }
+
+const HISTORY: usize = 64;
 
 impl Working {
     fn check_owner(&self, app: &StudioApp) -> Result<()> {
@@ -831,6 +1646,45 @@ fn preview(app: &mut StudioApp, id: u32, working: &Working) -> Result<()> {
     Ok(())
 }
 
+fn draft_for(id: u32, w: &Working, selection: Option<(usize, usize)>) -> InPlaceTextDraft {
+    let mut d = text_draft(id, &w.body);
+    d.selection = selection;
+    // The ribbon reads the last boundary at or before the caret, so a pending
+    // typing style is what it shows and what its toggles start from.
+    if let Some((_, style)) = &w.typing {
+        d.run_boundaries.push((0, style.clone()));
+    }
+    d
+}
+
+fn edit_working(
+    app: &mut StudioApp,
+    caret: usize,
+    change: impl FnOnce(&mut Working),
+) -> Result<()> {
+    let Some(d) = app.manip.text_draft.as_ref() else {
+        return Ok(());
+    };
+    let (id, selection) = (d.shape_id, d.selection);
+    WORKING.with_borrow_mut(|state| {
+        let Some(w) = state else { return Ok(()) };
+        w.check_owner(app)?;
+        let before = w.body.clone();
+        change(w);
+        if w.body != before {
+            if w.undo.len() == HISTORY {
+                w.undo.remove(0);
+            }
+            w.undo.push((before, caret));
+            w.redo.clear();
+        }
+        app.manip.text_draft = Some(draft_for(id, w, selection));
+        preview(app, id, w)
+    })
+}
+
+/// Formats the draft selection. An empty caret formats its paragraph and
+/// the text typed next instead of the whole box.
 pub(super) fn update_working(
     app: &mut StudioApp,
     change: impl FnOnce(&mut TextBody),
@@ -838,17 +1692,209 @@ pub(super) fn update_working(
     let Some(d) = app.manip.text_draft.as_ref() else {
         return Ok(());
     };
-    let id = d.shape_id;
-    let selection = d.selection;
-    WORKING.with_borrow_mut(|state| {
-        let Some(working) = state else { return Ok(()) };
-        working.check_owner(app)?;
-        change(&mut working.body);
-        let mut next = text_draft(id, &working.body);
-        next.selection = selection;
-        app.manip.text_draft = Some(next);
-        preview(app, id, working)
+    let caret = app.editor.caret;
+    if d.selection.is_some_and(|(a, b)| a != b) {
+        return edit_working(app, caret, |w| change(&mut w.body));
+    }
+    edit_working(app, caret, |w| {
+        if w.body.paragraphs.is_empty() {
+            w.body.paragraphs.push(TextParagraph::default());
+        }
+        let (i, _) = paragraph_at(&w.body, caret);
+        let base = style_at(&w.body, caret);
+        let current = match &w.typing {
+            Some((at, style)) if *at == caret => style.clone(),
+            _ => base.clone(),
+        };
+        let p = &w.body.paragraphs[i];
+        let mut probe = TextBody {
+            props: w.body.props.clone(),
+            paragraphs: vec![TextParagraph {
+                level: p.level,
+                style: p.style.clone(),
+                runs: vec![TextRun {
+                    text: " ".into(),
+                    style: current,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            xml_span: None,
+        };
+        change(&mut probe);
+        let Some(q) = probe.paragraphs.into_iter().next() else {
+            return;
+        };
+        let p = &mut w.body.paragraphs[i];
+        p.style = q.style;
+        p.level = q.level;
+        let next = q
+            .runs
+            .into_iter()
+            .next()
+            .map(|r| r.style)
+            .unwrap_or_default();
+        w.typing = (next != base).then_some((caret, next));
     })
+}
+
+/// The pending style for text typed next at the caret, if a toggle set one.
+pub fn typing_style() -> Option<TextStyle> {
+    WORKING.with_borrow(|w| w.as_ref().and_then(|w| w.typing.clone()).map(|(_, s)| s))
+}
+
+fn history(app: &mut StudioApp, redo: bool) -> Result<()> {
+    app.editor.flush();
+    let Some(id) = app.manip.text_draft.as_ref().map(|d| d.shape_id) else {
+        return Ok(());
+    };
+    let caret = app.editor.caret;
+    WORKING.with_borrow_mut(|state| {
+        let Some(w) = state else { return Ok(()) };
+        w.check_owner(app)?;
+        let (from, to) = if redo {
+            (&mut w.redo, &mut w.undo)
+        } else {
+            (&mut w.undo, &mut w.redo)
+        };
+        let Some((body, at)) = from.pop() else {
+            return Ok(());
+        };
+        to.push((std::mem::replace(&mut w.body, body), caret));
+        w.typing = None;
+        let d = draft_for(id, w, None);
+        app.draft.clone_from(&d.plain);
+        app.editor.caret = app.draft.floor_char_boundary(at.min(app.draft.len()));
+        app.manip.text_draft = Some(d);
+        preview(app, id, w)
+    })
+}
+
+// Drop a pending typing style once the caret leaves where it was set.
+fn settle_typing(app: &mut StudioApp) {
+    let caret = app.editor.caret;
+    let Some(d) = app.manip.text_draft.as_ref() else {
+        return;
+    };
+    let (id, selection) = (d.shape_id, d.selection);
+    WORKING.with_borrow_mut(|state| {
+        if let Some(w) = state.as_mut().filter(|w| {
+            w.typing
+                .as_ref()
+                .is_some_and(|(at, _)| *at != caret || selection.is_some_and(|(a, b)| a != b))
+        }) {
+            w.typing = None;
+            app.manip.text_draft = Some(draft_for(id, w, selection));
+        }
+    });
+}
+
+fn is_word(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn word_left(s: &str, at: usize) -> usize {
+    s[..at]
+        .trim_end_matches(|c| !is_word(c))
+        .trim_end_matches(is_word)
+        .len()
+}
+
+fn word_right(s: &str, at: usize) -> usize {
+    let rest = s[at..]
+        .trim_start_matches(is_word)
+        .trim_start_matches(|c: char| !is_word(c) && c != '\n');
+    s.len() - rest.len()
+}
+
+fn word_at(s: &str, at: usize) -> (usize, usize) {
+    let start = s[..at].trim_end_matches(is_word).len();
+    let end = s.len() - s[at..].trim_start_matches(is_word).len();
+    if start == end {
+        (at, at + s[at..].chars().next().map_or(0, char::len_utf8))
+    } else {
+        (start, end)
+    }
+}
+
+fn paragraph_span(s: &str, at: usize) -> (usize, usize) {
+    let start = s[..at].rfind('\n').map_or(0, |n| n + 1);
+    (start, s[at..].find('\n').map_or(s.len(), |n| at + n))
+}
+
+// Paragraph commands act on the draft's touched paragraphs, or on every
+// paragraph of the selected shapes (group members included).
+fn edit_paragraphs(app: &mut StudioApp, f: impl Fn(&mut [TextParagraph])) -> Result<()> {
+    if let Some(d) = &app.manip.text_draft {
+        let caret = app.editor.caret;
+        let (a, b) = d.selection.unwrap_or((caret, caret));
+        return edit_working(app, caret, |w| {
+            let first = paragraph_at(&w.body, a.min(b)).0;
+            let last = paragraph_at(&w.body, a.max(b)).0;
+            if let Some(ps) = w.body.paragraphs.get_mut(first..=last) {
+                f(ps);
+            }
+        });
+    }
+    let slide_id = app.ui.selected_slide_id;
+    let ids = selection(app);
+    ensure!(!ids.is_empty(), "Select a shape");
+    let mut edits = vec![];
+    for s in leaves(app.session.deck().shapes(slide_id)?, &ids) {
+        if let ShapeKind::Shape {
+            text: Some(mut body),
+            ..
+        } = s.kind
+        {
+            f(&mut body.paragraphs);
+            edits.push(PptxEdit::SetText {
+                slide_id,
+                shape_id: s.id,
+                text: *body,
+            });
+        }
+    }
+    ensure!(!edits.is_empty(), "Select a shape with text");
+    apply(app, &edits, ids)
+}
+
+// Selected shapes, with groups replaced by their members.
+fn leaves(nodes: Vec<ShapeNode>, ids: &BTreeSet<u32>) -> Vec<ShapeNode> {
+    fn walk(nodes: Vec<ShapeNode>, all: bool, ids: &BTreeSet<u32>, out: &mut Vec<ShapeNode>) {
+        for s in nodes {
+            let hit = all || ids.contains(&s.id);
+            match s.kind {
+                ShapeKind::Group { children, .. } => walk(children, hit, ids, out),
+                _ if hit => out.push(s),
+                _ => {}
+            }
+        }
+    }
+    let mut out = vec![];
+    walk(nodes, false, ids, &mut out);
+    out
+}
+
+fn shift_level(ps: &mut [TextParagraph], delta: i8) {
+    for p in ps {
+        p.level = p.level.saturating_add_signed(delta).min(8);
+    }
+}
+
+fn toggle_numbering(ps: &mut [TextParagraph]) {
+    let on = !ps
+        .first()
+        .is_some_and(|p| matches!(p.style.bullet, Some(BulletSpec::AutoNum { .. })));
+    for p in ps {
+        p.style.bullet = Some(if on {
+            BulletSpec::AutoNum {
+                scheme: "arabicPeriod".into(),
+                start_at: 1,
+            }
+        } else {
+            BulletSpec::None
+        });
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -958,13 +2004,16 @@ fn start_draft(app: &mut StudioApp, id: u32, guide: Option<PlaceholderGuide>) ->
         owner: app.session.deck().package().source_bytes().as_ptr().addr(),
         body: target.original.clone(),
         guide,
+        typing: None,
+        undo: vec![],
+        redo: vec![],
     };
     app.manip = Default::default();
-    if working.guide.is_some() {
-        preview(app, id, &working)?;
-    } else {
+    if working.guide.is_none() {
         select(app, [id]);
     }
+    // Build the draft scene now so the first frame already shows the editor.
+    preview(app, id, &working)?;
     app.manip.text_draft = Some(d);
     WORKING.set(Some(working));
     Ok(())
@@ -1201,11 +2250,30 @@ fn text_input(app: &mut StudioApp, event: &Event) -> Result<()> {
             let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
             let shift = k.modifiers.contains(KeyModifiers::SHIFT);
             match k.code {
-                Esc => return finish_text(app, true),
+                Esc => return finish_text(app, false),
+                Enter if shift && !ctrl => paste = Some("\n".into()),
                 Enter if ctrl || app.ui.table_cell.is_some() => return finish_text(app, true),
                 Enter => paste = Some("\n".into()),
                 Tab | BackTab if app.ui.table_cell.is_some() => {
                     return advance_cell(app, shift || k.code == BackTab)
+                }
+                Tab | BackTab => {
+                    let delta = if shift || k.code == BackTab { -1 } else { 1 };
+                    return edit_paragraphs(app, |ps| shift_level(ps, delta));
+                }
+                Char('z' | 'Z') if ctrl => return history(app, shift),
+                Char('y' | 'Y') if ctrl => return history(app, true),
+                Backspace | Delete if ctrl && range.is_empty() => {
+                    app.editor.flush();
+                    let at = app.editor.caret;
+                    let span = if k.code == Backspace {
+                        word_left(&app.draft, at)..at
+                    } else {
+                        at..word_right(&app.draft, at)
+                    };
+                    app.editor.caret = span.start;
+                    app.draft.replace_range(span.clone(), "");
+                    return refresh_text(app, span.start);
                 }
                 F(8) => {
                     app.perform_action(ActionId::ToggleLang);
@@ -1235,6 +2303,15 @@ fn text_input(app: &mut StudioApp, event: &Event) -> Result<()> {
                 Left | Right | Home | End | Up | Down => {
                     if matches!(k.code, Up | Down) {
                         vertical(app, id, k.code == Down)?;
+                    } else if ctrl {
+                        app.editor.flush();
+                        let at = app.draft.floor_char_boundary(app.editor.caret);
+                        app.editor.caret = match k.code {
+                            Left => word_left(&app.draft, at),
+                            Right => word_right(&app.draft, at),
+                            Home => 0,
+                            _ => app.draft.len(),
+                        };
                     } else {
                         app.editor.edit(&mut app.draft, *k, true);
                     }
@@ -1277,6 +2354,214 @@ fn hit_cell(scene: &SlideScene, id: u32, pt: Pt) -> Option<Cell> {
     })
 }
 
+/// Ribbon and mini-toolbar text commands act on the open draft and its
+/// selection instead of committing it first.
+pub fn keeps_draft(hit: Option<StudioHit>) -> bool {
+    use ActionId::*;
+    match hit {
+        Some(StudioHit::MiniToolbarAction(_)) => true,
+        Some(StudioHit::Action(id)) => matches!(
+            id,
+            ToggleBold
+                | ToggleItalic
+                | ToggleUnderline
+                | ToggleStrikethrough
+                | ToggleSubscript
+                | ToggleSuperscript
+                | FontSizeUp
+                | FontSizeDown
+                | ToggleBullets
+                | ToggleNumbering
+                | CycleAlign
+                | IndentIncrease
+                | IndentDecrease
+                | ClearFormatting
+        ),
+        _ => false,
+    }
+}
+
+thread_local! {
+    // Pan drag: start pixel, start pan and points per pixel on each axis.
+    static PAN: std::cell::Cell<(Pt, Pt, Pt)> = const { std::cell::Cell::new(([0.; 2], [0.; 2], [0.; 2])) };
+    // Space was pressed: the next canvas drag pans.
+    static HAND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // The selection came from a click, so the mini toolbar floats over it.
+    static MINI: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // The freeform whose points are being edited.
+    static POINTS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    // Rendered size of the table row or column whose border is dragged.
+    static BORDER: std::cell::Cell<f32> = const { std::cell::Cell::new(0.) };
+    static PAINTER: std::cell::RefCell<Option<Format>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Lay the slide out again after a zoom or pan, keeping the pan inside the overflow.
+fn place(app: &mut StudioApp) {
+    let size = &app.session.deck().summary().slide_size;
+    let (w, h) = (size.cx_emu as f32 / EMU, size.cy_emu as f32 / EMU);
+    let mut v = super::SlideViewport::compute(
+        app.layout.canvas,
+        app.ui.last_cell_px,
+        w,
+        h,
+        app.ui.zoom,
+        app.ui.zoom_fit,
+    );
+    if !app.ui.zoom_fit {
+        let s = v.scale_px_per_pt.max(1e-6);
+        for axis in 0..2 {
+            let room = ((v.slide_rect_px[axis + 2] - v.canvas_px[axis + 2]) / 2.).max(0.) / s;
+            app.ui.pan_pt[axis] = app.ui.pan_pt[axis].clamp(-room, room);
+            v.slide_rect_px[axis] -= app.ui.pan_pt[axis] * s;
+        }
+    }
+    app.viewport = v;
+}
+
+/// Zoom by `factor` keeping the slide point under `px` in place.
+fn zoom_at(app: &mut StudioApp, px: Pt, factor: f32) {
+    let q = app.viewport.px_to_pt(px);
+    let zoom = if app.ui.zoom_fit { 1. } else { app.ui.zoom };
+    app.ui.zoom = (zoom * factor).max(0.1);
+    app.ui.zoom_fit = false;
+    app.ui.pan_pt = [0.; 2];
+    place(app);
+    let at = app.viewport.pt_to_px(q);
+    let s = app.viewport.scale_px_per_pt.max(1e-6);
+    app.ui.pan_pt = [(at[0] - px[0]) / s, (at[1] - px[1]) / s];
+    place(app);
+}
+
+fn pan_by(app: &mut StudioApp, axis: usize, d: f32) {
+    app.ui.pan_pt[axis] += d;
+    place(app);
+}
+
+fn begin_pan(app: &mut StudioApp, px: Pt, factor: Pt) {
+    PAN.set((px, app.ui.pan_pt, factor));
+    app.manip.drag = Some(DragKind::Pan);
+}
+
+/// Zoom, scroll and pan gestures on the canvas.
+fn viewport(app: &mut StudioApp, m: MouseEvent, hit: Option<StudioHit>, px: Pt) -> Option<bool> {
+    use MouseEventKind::*;
+    let canvas = matches!(
+        hit,
+        Some(
+            StudioHit::CanvasShape(_)
+                | StudioHit::CanvasStage
+                | StudioHit::Placeholder(_)
+                | StudioHit::TableCell(..)
+        )
+    );
+    let ctrl = m.modifiers.contains(KeyModifiers::CONTROL);
+    let shift = m.modifiers.contains(KeyModifiers::SHIFT);
+    let zoomed = !app.ui.zoom_fit;
+    let s = app.viewport.scale_px_per_pt.max(1e-6);
+    let step = 24.;
+    match m.kind {
+        Drag(_) | Up(_) if app.manip.drag == Some(DragKind::Pan) => {
+            let (start, from, k) = PAN.get();
+            app.ui.pan_pt = [
+                from[0] + (px[0] - start[0]) * k[0],
+                from[1] + (px[1] - start[1]) * k[1],
+            ];
+            place(app);
+            if matches!(m.kind, Up(_)) {
+                app.manip.drag = None;
+                HAND.set(false);
+            }
+        }
+        ScrollUp | ScrollDown if ctrl && canvas => {
+            zoom_at(app, px, if m.kind == ScrollUp { 1.1 } else { 1. / 1.1 })
+        }
+        ScrollUp | ScrollDown if zoomed && canvas => {
+            let d = if m.kind == ScrollUp { -step } else { step };
+            pan_by(app, usize::from(!shift), d);
+        }
+        ScrollLeft | ScrollRight if zoomed && canvas => {
+            pan_by(app, 0, if m.kind == ScrollLeft { -step } else { step })
+        }
+        Down(MouseButton::Middle) if zoomed && canvas => begin_pan(app, px, [-1. / s; 2]),
+        Down(MouseButton::Left) if zoomed && hit == Some(StudioHit::CanvasScrollbarH) => {
+            let w = app.viewport.slide_w_pt / app.viewport.canvas_px[2].max(1.);
+            begin_pan(app, px, [w, 0.]);
+        }
+        Down(MouseButton::Left) if zoomed && hit == Some(StudioHit::CanvasScrollbarV) => {
+            let h = app.viewport.slide_h_pt / app.viewport.canvas_px[3].max(1.);
+            begin_pan(app, px, [0., h]);
+        }
+        Down(MouseButton::Left) if zoomed && canvas && HAND.get() => {
+            begin_pan(app, px, [-1. / s; 2])
+        }
+        _ => return None,
+    }
+    Some(true)
+}
+
+/// A handle of the single selection under `pt`: a table border, a yellow
+/// adjustment handle, a freeform point or a connector end.
+fn grab(
+    app: &mut StudioApp,
+    shapes: &[ShapeNode],
+    ids: &BTreeSet<u32>,
+    pt: Pt,
+    radius: f32,
+) -> Result<Option<DragKind>> {
+    let nodes = flat(shapes);
+    let mut chosen = nodes.into_iter().filter(|s| ids.contains(&s.id));
+    let (Some(node), None) = (chosen.next(), chosen.next()) else {
+        return Ok(None);
+    };
+    let Some(x) = transform(node) else {
+        return Ok(None);
+    };
+    let reach = radius / app.viewport.scale_px_per_pt.max(1e-6);
+    let near = |q: Pt| (q[0] - pt[0]).hypot(q[1] - pt[1]) <= reach;
+    let frame = Frame::new(&x);
+    Ok(match &node.kind {
+        ShapeKind::GraphicFrame(GraphicFrameKind::Table(_)) => {
+            let tol = border_tolerance(app);
+            let found = border_at(
+                app.ensure_scene(app.ui.selected_slide_id)?,
+                node.id,
+                pt,
+                tol,
+            );
+            found.map(|(kind, size)| {
+                BORDER.set(size);
+                kind
+            })
+        }
+        ShapeKind::Shape {
+            geom: Some(ShapeGeom::Preset { name, av_lst }),
+            ..
+        } => adjust_points(name, av_lst, frame.w, frame.h)
+            .into_iter()
+            .position(|q| near(map(frame.tx, q)))
+            .map(DragKind::AdjustHandle),
+        ShapeKind::Shape {
+            geom: Some(ShapeGeom::Custom { .. }),
+            ..
+        } if POINTS.get() == Some(node.id) => vertices(node)
+            .into_iter()
+            .find(|&(_, _, q)| near(map(frame.tx, q)))
+            .map(|(path, i, _)| DragKind::Vertex(path, i)),
+        ShapeKind::Connector { .. } if !node.locks.no_move => {
+            let [a, b] = ends(&x);
+            (near(a) || near(b)).then_some(DragKind::ConnectorEnd { start: near(a) })
+        }
+        _ => None,
+    })
+}
+
+/// Border reach: 4px, or half a terminal cell since clicks arrive at cell centers.
+fn border_tolerance(app: &StudioApp) -> Pt {
+    let s = app.viewport.scale_px_per_pt.max(1e-6);
+    let (w, h) = app.ui.last_cell_px;
+    [(w as f32 / 2.).max(4.) / s, (h as f32 / 2.).max(4.) / s]
+}
+
 fn mouse(app: &mut StudioApp, m: MouseEvent) -> Result<bool> {
     use MouseButton::{Left, Right};
     use MouseEventKind::{Down, Drag, Up};
@@ -1290,13 +2575,67 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> Result<bool> {
     ];
     let pt = app.viewport.px_to_pt(pixel);
     let slide = app.ui.selected_slide_id;
+    if app.ui.format_painter == FormatPainterMode::Off {
+        PAINTER.set(None);
+    }
+    if let Some(done) = viewport(app, m, hit, pixel) {
+        return Ok(done);
+    }
+    let canvas = matches!(
+        hit,
+        Some(
+            StudioHit::CanvasShape(_)
+                | StudioHit::CanvasStage
+                | StudioHit::Placeholder(_)
+                | StudioHit::TableCell(..)
+        )
+    );
+    if matches!(app.manip.drag, Some(DragKind::DrawShape(_))) && app.manip.anchor_pt[0].is_nan() {
+        // An armed shape tool waits for the press that starts the outline.
+        return Ok(match m.kind {
+            Down(Left) if canvas => {
+                app.manip.anchor_pt = pt;
+                app.manip.current_pt = pt;
+                true
+            }
+            Down(_) => {
+                app.manip.drag = None;
+                false
+            }
+            _ => false,
+        });
+    }
     if let Some(draft) = &app.manip.text_draft {
+        if keeps_draft(hit) {
+            if let (Down(Left), Some(StudioHit::Action(id) | StudioHit::MiniToolbarAction(id))) =
+                (m.kind, hit)
+            {
+                app.perform_action(id);
+                return Ok(true);
+            }
+            return Ok(false);
+        }
         if !matches!(m.kind, Down(Left | Right) | Drag(Left)) {
             return Ok(false);
         }
         let id = draft.shape_id;
         let anchor = draft.selection.map_or(app.editor.caret, |(a, _)| a);
         let cell = app.ui.table_cell;
+        let tol = border_tolerance(app);
+        let scene = app.ensure_scene(slide)?;
+        if let (Down(Left), Some(_)) = (m.kind, cell) {
+            // A border just outside the edited cell resizes the table.
+            let own = hit_cell(scene, id, pt) == cell;
+            if let Some((kind, size)) = border_at(scene, id, pt, tol).filter(|_| !own) {
+                finish_text(app, true)?;
+                select(app, [id]);
+                BORDER.set(size);
+                app.manip.drag = Some(kind);
+                app.manip.anchor_pt = pt;
+                app.manip.current_pt = pt;
+                return Ok(true);
+            }
+        }
         let scene = app.ensure_scene(slide)?;
         let same = match hit {
             Some(StudioHit::CanvasShape(other)) => other == id && cell.is_none(),
@@ -1309,12 +2648,45 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> Result<bool> {
         if m.kind == Down(Right) || (m.kind == Down(Left) && !same) {
             finish_text(app, true)?;
         } else {
+            let other = match hit {
+                Some(StudioHit::TableCell(i, r, c)) if i == id => Some((r, c)),
+                _ => scene
+                    .table_cells
+                    .iter()
+                    .any(|c| c.shape_id == id)
+                    .then(|| hit_cell(scene, id, pt).map(|(_, r, c)| (r, c)))
+                    .flatten(),
+            };
+            if let (Some((_, r0, c0)), Some((r1, c1)), Drag(Left)) = (cell, other, m.kind) {
+                if (r0, c0) != (r1, c1) {
+                    // Leaving the cell turns the drag into a cell-range selection.
+                    finish_text(app, true)?;
+                    select(app, [id]);
+                    app.ui.table_cell = Some((id, r0, c0));
+                    app.ui.table_selection = Some((id, (r0, c0), (r1, c1)));
+                    app.manip.drag = Some(DragKind::TableCellSelect(id, r0, c0));
+                    return Ok(true);
+                }
+            }
             if let Some(at) = caret_at(scene, id, cell, pt) {
+                let clicks = if m.kind == Down(Left) {
+                    app.clicks.record(pos)
+                } else {
+                    ClickKind::Single
+                };
                 app.editor.flush();
-                app.editor.caret = app.draft.floor_char_boundary(at);
+                let at = app.draft.floor_char_boundary(at);
+                let span = match clicks {
+                    ClickKind::Double => Some(word_at(&app.draft, at)),
+                    ClickKind::Triple => Some(paragraph_span(&app.draft, at)),
+                    _ => None,
+                };
+                app.editor.caret = span.map_or(at, |(_, end)| end);
                 if let Some(d) = &mut app.manip.text_draft {
-                    d.selection =
-                        (shift || m.kind == Drag(Left)).then_some((anchor, app.editor.caret));
+                    d.selection = match span {
+                        Some(span) => Some(span),
+                        None => (shift || m.kind == Drag(Left)).then_some((anchor, at)),
+                    };
                 }
             }
             return Ok(true);
@@ -1322,7 +2694,10 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> Result<bool> {
     }
     if let Some(kind) = app.manip.drag {
         if matches!(m.kind, Drag(Left) | Up(Left)) {
-            drag(app, kind, pt, shift, m.kind == Up(Left))?;
+            if m.kind == Drag(Left) {
+                MINI.set(false);
+            }
+            drag(app, kind, pt, m.modifiers, m.kind == Up(Left))?;
             return Ok(true);
         }
     }
@@ -1338,23 +2713,26 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> Result<bool> {
             return Ok(true);
         }
     }
-    if !matches!(m.kind, Down(Left | Right))
-        || !matches!(
-            hit,
-            Some(
-                StudioHit::CanvasShape(_)
-                    | StudioHit::CanvasStage
-                    | StudioHit::Placeholder(_)
-                    | StudioHit::TableCell(..)
-            )
-        )
-    {
+    if !matches!(m.kind, Down(Left | Right)) || !canvas {
         return Ok(false);
+    }
+    MINI.set(false);
+    if m.kind == Down(Left) {
+        app.ui.table_selection = None;
     }
     let mut ids = selection(app);
     let mut active = app.ui.selected_shape_id;
     let double = app.clicks.record(pos).is_double();
     let shapes = app.session.deck().shapes(slide)?;
+    let radius = ((w as f32).hypot(h as f32) / 2.).max(7.);
+    if m.kind == Down(Left) && !app.text_ui {
+        if let Some(kind) = grab(app, &shapes, &ids, pt, radius)? {
+            app.manip.drag = Some(kind);
+            app.manip.anchor_pt = pt;
+            app.manip.current_pt = pt;
+            return Ok(true);
+        }
+    }
     let mut kind = None;
     let raw = match hit {
         Some(StudioHit::CanvasShape(id) | StudioHit::TableCell(id, ..)) => Some(id),
@@ -1370,16 +2748,26 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> Result<bool> {
         }
         _ if app.text_ui => None,
         _ => {
-            if ids.len() == 1 && m.kind == Down(Left) {
-                if let Some(x) = shapes
-                    .iter()
-                    .find(|s| ids.contains(&s.id))
-                    .and_then(transform)
-                {
-                    // A terminal reports cell centers, even for a click on a tiny square.
-                    let radius = (w as f32).hypot(h as f32) / 2.;
-                    kind = Frame::new(&x).hit(pt, app.viewport.scale_px_per_pt, radius.max(7.));
-                }
+            let chosen: Vec<&ShapeNode> = flat(&shapes)
+                .into_iter()
+                .filter(|s| ids.contains(&s.id))
+                .collect();
+            let frame = match chosen.len() {
+                0 => None,
+                1 => transform(chosen[0]),
+                _ => union(&shapes, &ids).map(frame_of),
+            };
+            if let Some(x) = frame.filter(|_| m.kind == Down(Left)) {
+                // A terminal reports cell centers, even for a click on a tiny square.
+                let no_rot = chosen.len() > 1 || chosen.iter().any(|s| s.locks.no_rot);
+                let no_resize = chosen.iter().any(|s| s.locks.no_resize);
+                kind = Frame::new(&x)
+                    .hit(pt, app.viewport.scale_px_per_pt, radius)
+                    .filter(|k| match k {
+                        DragKind::Rotate => !no_rot,
+                        DragKind::Resize(_) => !no_resize,
+                        _ => true,
+                    });
             }
             if app.viewport.px_to_norm(pixel).is_some() {
                 let scene = app.ensure_scene(slide)?;
@@ -1402,10 +2790,44 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> Result<bool> {
             }
         }
     };
-    let id = raw.and_then(|child| shapes.iter().find(|s| owns(s, child)).map(|s| s.id));
+    let top = raw.and_then(|child| shapes.iter().find(|s| owns(s, child)));
+    let group = app
+        .ui
+        .group_edit_id
+        .filter(|g| top.is_some_and(|t| t.id == *g));
+    if group.is_none() && kind.is_none() {
+        app.ui.group_edit_id = None;
+    }
+    let member = |t: &ShapeNode| match (&t.kind, raw) {
+        (ShapeKind::Group { children, .. }, Some(child)) => children
+            .iter()
+            .find(|c| owns(c, child))
+            .filter(|c| !c.locks.no_select)
+            .map(|c| c.id),
+        _ => None,
+    };
+    // Inside an entered group a click picks its member.
+    let id = match (group, top) {
+        (Some(_), Some(t)) => member(t),
+        (None, Some(t)) if !t.locks.no_select => Some(t.id),
+        _ => None,
+    };
+    let enter = top.filter(|_| group.is_none()).and_then(member);
+    let found = raw.and_then(|r| flat(&shapes).into_iter().find(|s| s.id == r).cloned());
+    let custom = id.and_then(|id| flat(&shapes).into_iter().find(|s| s.id == id).cloned());
+    if id != POINTS.get() {
+        POINTS.set(None);
+    }
+    if let (Down(Left), None, Some(id)) = (m.kind, kind, id) {
+        if app.ui.format_painter != FormatPainterMode::Off {
+            paint_format(app, id)?;
+            app.clicks.reset();
+            return Ok(true);
+        }
+    }
     app.ui.table_cell = match (hit, raw) {
         (Some(StudioHit::TableCell(i, r, c)), _) => Some((i, r, c)),
-        (_, Some(i)) if !app.text_ui && kind.is_none() && !shift => {
+        (_, Some(i)) if !app.text_ui && kind.is_none() && !shift && group.is_none() => {
             hit_cell(app.ensure_scene(slide)?, i, pt)
         }
         _ => None,
@@ -1429,15 +2851,31 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> Result<bool> {
     if kind.is_none() {
         if let Some(id) = id {
             let target = raw.unwrap();
+            let again = double && !shift && ids.len() == 1 && active == Some(id);
+            if let (true, Some(child)) = (again, enter) {
+                app.ui.group_edit_id = Some(id);
+                app.ui.table_cell = None;
+                select(app, [child]);
+                app.clicks.reset();
+                return Ok(true);
+            }
+            let freeform = custom.is_some_and(|s| {
+                matches!(
+                    s.kind,
+                    ShapeKind::Shape {
+                        geom: Some(ShapeGeom::Custom { .. }),
+                        ..
+                    }
+                )
+            });
+            if again && freeform && POINTS.get() != Some(id) {
+                POINTS.set(Some(id));
+                app.clicks.reset();
+                return Ok(true);
+            }
             if !shift
                 && (app.ui.table_cell.is_some()
-                    || (double
-                        && ids.len() == 1
-                        && active == Some(id)
-                        && matches!(
-                            super::selected_shape(shapes, target).map(|s| s.kind),
-                            Some(ShapeKind::Shape { .. })
-                        )))
+                    || (again && found.is_some_and(|s| matches!(s.kind, ShapeKind::Shape { .. }))))
             {
                 begin_text(app, target, (!app.text_ui).then_some(pt))?;
                 return Ok(true);
@@ -1460,6 +2898,7 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> Result<bool> {
             kind = Some(DragKind::Marquee);
         }
     }
+    MINI.set(kind == Some(DragKind::Move) && ids.len() == 1 && !app.text_ui);
     app.ui.selected_shape_id = active;
     app.manip = super::DirectManipState {
         selected_ids: ids,
@@ -1489,14 +2928,31 @@ fn route(app: &mut StudioApp, event: &Event) -> Result<bool> {
             }
             // The shared Editor may also have received a paste from the text UI.
             refresh_text(app, app.editor.caret)?;
-            if let Event::Mouse(m) = event {
-                return mouse(app, *m);
-            }
-            text_input(app, event)?;
-            return Ok(true);
+            let handled = if let Event::Mouse(m) = event {
+                mouse(app, *m)?
+            } else {
+                text_input(app, event)?;
+                true
+            };
+            settle_typing(app);
+            return Ok(handled);
         }
         EditMode::Normal => {}
         _ => return Ok(false),
+    }
+    if let Event::Key(k) = event {
+        MINI.set(false);
+        HAND.set(k.code == Char(' ') && k.modifiers.is_empty() && !app.ui.zoom_fit);
+        if HAND.get() {
+            return Ok(true);
+        }
+        if k.code == Esc {
+            POINTS.set(None);
+            if matches!(app.manip.drag, Some(DragKind::DrawShape(_))) {
+                app.manip.drag = None;
+                return Ok(true);
+            }
+        }
     }
     match event {
         Event::Paste(s) => clipboard::paste_plain(app, s)?,
@@ -1554,7 +3010,7 @@ fn route(app: &mut StudioApp, event: &Event) -> Result<bool> {
                     .deck()
                     .shapes(slide_id)?
                     .iter()
-                    .filter(|s| ids.contains(&s.id))
+                    .filter(|s| ids.contains(&s.id) && !s.locks.no_move)
                     .filter_map(|s| {
                         Some(PptxEdit::MoveResizeRotateShape {
                             slide_id,
@@ -1623,6 +3079,23 @@ fn paint_text(
             if let Some(path) = polygon([[x, y], [r, y], [r, b], [x, b]].map(project)) {
                 surf.fill_path(&path, [54, 140, 255, 82]);
             }
+        }
+    }
+    if let Some(pre) = view
+        .preedit
+        .as_deref()
+        .filter(|p| !p.is_empty() && view.draft[..at].ends_with(*p))
+    {
+        // Underline the composing syllable where it sits, rotated with the shape.
+        let from = at - pre.len();
+        for g in glyphs.iter().filter(|g| g.start < at && g.end > from) {
+            let y = g.top + g.height - 1.;
+            surf.draw_line(
+                project([g.x, y]),
+                project([g.right, y]),
+                1.5,
+                view.palette.accent,
+            );
         }
     }
     let [left, top, ..] = cell_rect(scene, view.ui.table_cell).unwrap_or(b.local_rect_pt);
@@ -1761,12 +3234,297 @@ fn paint_selection(view: &StudioFrameView<'_>, scene: &SlideScene, surf: &mut Pi
             start[axis] += 9.;
         }
     }
-    if state.drag == Some(DragKind::Marquee) {
+    let drawing =
+        matches!(state.drag, Some(DragKind::DrawShape(_))) && !state.anchor_pt[0].is_nan();
+    if state.drag == Some(DragKind::Marquee) || drawing {
         let r = Bounds::new(local(view, state.anchor_pt), local(view, state.current_pt));
         let rect = [r.lo[0], r.lo[1], r.hi[0] - r.lo[0], r.hi[1] - r.lo[1]];
         surf.fill_rect(rect, [52, 139, 255, 44]);
-        surf.stroke_rounded_rect(rect, 0., 1., accent);
+        surf.stroke_rounded_rect(rect, 0., if drawing { 1.5 } else { 1. }, accent);
     }
+    if !single && state.text_draft.is_none() {
+        let union = scene
+            .hit_bounds
+            .iter()
+            .filter(|b| state.selected_ids.contains(&b.shape_id))
+            .map(|b| {
+                let [_, _, w, h] = b.local_rect_pt;
+                let own = Frame {
+                    tx: matrix(b.transform),
+                    w,
+                    h,
+                };
+                state
+                    .previews
+                    .get(&b.shape_id)
+                    .map_or(own, Frame::new)
+                    .bounds()
+            })
+            .reduce(Bounds::union);
+        if let Some(u) = union {
+            let frame = Frame::new(&frame_of(u));
+            let handle = |h| local(view, frame.handle(h));
+            if let Some(outline) = polygon([NW, NE, SE, SW].map(handle)) {
+                surf.stroke_path(&outline, 1., accent);
+            }
+            for h in HANDLES {
+                let [x, y] = handle(h).map(f32::round);
+                surf.fill_rect([x - 4., y - 4., 8., 8.], accent);
+                surf.fill_rect([x - 2., y - 2., 4., 4.], [255; 4]);
+            }
+        }
+    }
+    if let Some((id, (r0, c0), (r1, c1))) = view.ui.table_selection {
+        let (rows, cols) = (r0.min(r1)..=r0.max(r1), c0.min(c1)..=c0.max(c1));
+        for c in scene
+            .table_cells
+            .iter()
+            .filter(|c| c.shape_id == id && rows.contains(&c.row) && cols.contains(&c.col))
+        {
+            let [x, y, w, h] = c.rect_pt;
+            let corners = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]]
+                .map(|p| local(view, map(matrix(c.transform), p)));
+            if let Some(path) = polygon(corners) {
+                surf.fill_path(&path, [54, 140, 255, 60]);
+            }
+        }
+    }
+    if let Some(g) = view.ui.group_edit_id {
+        if let Some(b) = scene.hit_bounds.iter().find(|b| b.shape_id == g) {
+            let [_, _, w, h] = b.local_rect_pt;
+            let frame = Frame {
+                tx: matrix(b.transform),
+                w,
+                h,
+            };
+            let c = [NW, NE, SE, SW, NW].map(|h| local(view, frame.handle(h)));
+            for edge in c.windows(2) {
+                dashed(surf, edge[0], edge[1], accent);
+            }
+        }
+    }
+    if single && state.text_draft.is_none() {
+        let node = view.ui.selected_shape_id.and_then(|id| {
+            super::selected_shape(view.deck.shapes(view.ui.selected_slide_id).ok()?, id)
+        });
+        if let Some(node) = node {
+            paint_handles(view, scene, surf, &node);
+        }
+    }
+}
+
+fn dashed(surf: &mut PixelSurface<'_>, a: Pt, b: Pt, color: [u8; 4]) {
+    let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+    let at = |s: f32| {
+        [
+            a[0] + (b[0] - a[0]) * s / len,
+            a[1] + (b[1] - a[1]) * s / len,
+        ]
+    };
+    let mut t = 0.;
+    while t < len {
+        surf.draw_line(at(t), at((t + 5.).min(len)), 1.5, color);
+        t += 9.;
+    }
+}
+
+/// Yellow adjustment handles, freeform points, connector ends and table border grips.
+fn paint_handles(
+    view: &StudioFrameView<'_>,
+    scene: &SlideScene,
+    surf: &mut PixelSurface<'_>,
+    node: &ShapeNode,
+) {
+    let state = view.manip;
+    let accent = view.palette.accent;
+    let Some(x) = state
+        .previews
+        .get(&node.id)
+        .copied()
+        .or_else(|| transform(node))
+    else {
+        return;
+    };
+    let frame = Frame::new(&x);
+    match &node.kind {
+        ShapeKind::Shape {
+            geom: Some(ShapeGeom::Preset { name, av_lst }),
+            ..
+        } => {
+            for (i, q) in adjust_points(name, av_lst, frame.w, frame.h)
+                .into_iter()
+                .enumerate()
+            {
+                let p = match state.drag {
+                    Some(DragKind::AdjustHandle(j)) if i == j => state.current_pt,
+                    _ => map(frame.tx, q),
+                };
+                let [x, y] = local(view, p);
+                surf.fill_circle(x, y, 5., [60, 48, 0, 255]);
+                surf.fill_circle(x, y, 4., [255, 204, 0, 255]);
+            }
+        }
+        ShapeKind::Shape {
+            geom: Some(ShapeGeom::Custom { .. }),
+            ..
+        } if POINTS.get() == Some(node.id) => {
+            for (_, _, q) in vertices(node) {
+                let [x, y] = local(view, map(frame.tx, q)).map(f32::round);
+                surf.fill_rect([x - 3., y - 3., 6., 6.], [20, 20, 20, 255]);
+                surf.fill_rect([x - 2., y - 2., 4., 4.], [255; 4]);
+            }
+        }
+        ShapeKind::Connector { .. } => {
+            for p in ends(&x) {
+                let [x, y] = local(view, p);
+                surf.fill_circle(x, y, 5., accent);
+                surf.fill_circle(x, y, 3., [255; 4]);
+            }
+        }
+        ShapeKind::GraphicFrame(GraphicFrameKind::Table(_)) => {
+            // Grips outside the top and left edges mark the draggable borders.
+            let Some((tx, [xs, ys])) = table_lines(scene, node.id) else {
+                return;
+            };
+            let s = view.viewport.scale_px_per_pt.max(1e-6);
+            let grip = 6. / s;
+            for &cx in &xs[1..] {
+                let a = local(view, map(tx, [cx, ys[0] - grip]));
+                let b = local(view, map(tx, [cx, ys[0]]));
+                surf.draw_line(a, b, 2., accent);
+            }
+            for &cy in &ys[1..] {
+                let a = local(view, map(tx, [xs[0] - grip, cy]));
+                let b = local(view, map(tx, [xs[0], cy]));
+                surf.draw_line(a, b, 2., accent);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Thumbs along the bottom and right canvas edges while the zoomed slide overflows.
+fn paint_scrollbars(
+    view: &StudioFrameView<'_>,
+    surf: &mut PixelSurface<'_>,
+    hits: &mut HitMap<StudioHit>,
+) {
+    if view.ui.zoom_fit {
+        return;
+    }
+    let vp = view.viewport;
+    let area = view.layout.canvas;
+    for axis in 0..2 {
+        let (start, size) = (vp.canvas_px[axis], vp.canvas_px[axis + 2]);
+        let (from, total) = (vp.slide_rect_px[axis], vp.slide_rect_px[axis + 2]);
+        if total <= size + 0.5 {
+            continue;
+        }
+        let len = (size * size / total).clamp(12f32.min(size), size);
+        let pos = ((start - from) / total * size).clamp(0., size - len);
+        let (rect, cells, hit) = if axis == 0 {
+            (
+                [pos, vp.canvas_px[3] - 6., len, 4.],
+                Rect::new(area.x, area.bottom() - 1, area.width, 1),
+                StudioHit::CanvasScrollbarH,
+            )
+        } else {
+            (
+                [vp.canvas_px[2] - 6., pos, 4., len],
+                Rect::new(area.right() - 1, area.y, 1, area.height),
+                StudioHit::CanvasScrollbarV,
+            )
+        };
+        surf.fill_rounded_rect(rect, 2., view.palette.border_strong);
+        hits.push(cells, hit);
+    }
+}
+
+const MINI_ACTIONS: [ActionId; 9] = {
+    use ActionId::*;
+    [
+        ToggleBold,
+        ToggleItalic,
+        ToggleUnderline,
+        FontSizeUp,
+        FontSizeDown,
+        TextColor,
+        ShapeFill,
+        ToggleBullets,
+        FormatPainter,
+    ]
+};
+
+/// Common formatting above a text selection or a shape picked with the mouse.
+fn paint_mini_toolbar(
+    view: &StudioFrameView<'_>,
+    scene: &SlideScene,
+    slot: &mut chrome::Slot<'_, '_>,
+) {
+    let id = match &view.manip.text_draft {
+        Some(d) if d.selection.is_some_and(|(a, b)| a != b) => d.shape_id,
+        None if MINI.get()
+            && view.manip.drag.is_none()
+            && view.manip.selected_ids.len() == 1
+            && !view.text_ui =>
+        {
+            match view.ui.selected_shape_id {
+                Some(id) => id,
+                None => return,
+            }
+        }
+        _ => return,
+    };
+    let Some(b) = scene.hit_bounds.iter().find(|b| b.shape_id == id) else {
+        return;
+    };
+    let [_, _, w, h] = b.local_rect_pt;
+    let bounds = Frame {
+        tx: matrix(b.transform),
+        w,
+        h,
+    }
+    .bounds();
+    let (cw, ch) = (
+        f32::from(view.cell_px.0.max(1)),
+        f32::from(view.cell_px.1.max(1)),
+    );
+    let [l, t] = view.viewport.pt_to_px(bounds.lo);
+    let bottom = view.viewport.pt_to_px(bounds.hi)[1];
+    let area = view.layout.canvas;
+    let width = (3 * MINI_ACTIONS.len() as u16).min(area.width);
+    let col =
+        ((l / cw).max(0.) as u16).clamp(area.x, area.right().saturating_sub(width).max(area.x));
+    let above = (t / ch).max(0.) as u16;
+    let row = if above >= area.y + 2 {
+        above - 2
+    } else {
+        ((bottom / ch).max(0.) as u16 + 1).clamp(area.y, area.bottom().saturating_sub(1))
+    };
+    let rect = Rect::new(col, row, width, 1);
+    let ink = view.palette.ink;
+    slot.tile(view, rect, |bar| {
+        bar.ctx
+            .surf
+            .fill_rounded_rect(bar.px(rect), 6., view.palette.surface_elevated);
+        for (i, id) in MINI_ACTIONS.into_iter().enumerate() {
+            let r = Rect::new(rect.x + 3 * i as u16, rect.y, 3, 1);
+            if r.right() > rect.right() {
+                break;
+            }
+            bar.register(r, StudioHit::MiniToolbarAction(id));
+            match id {
+                ActionId::FontSizeUp => bar.center(r, "A+", ink, UiFontRole::Secondary),
+                ActionId::FontSizeDown => bar.center(r, "A-", ink, UiFontRole::Secondary),
+                _ => {
+                    let [x, y, w, h] = bar.px(r);
+                    let s = w.min(h);
+                    let icon = [x + (w - s) / 2., y + (h - s) / 2., s, s];
+                    super::icons::paint_action_icon(bar.ctx.surf, icon, id, ink);
+                }
+            }
+        }
+    });
 }
 
 fn paint_guides(view: &StudioFrameView<'_>, scene: &SlideScene, slot: &mut chrome::Slot<'_, '_>) {
@@ -1912,10 +3670,13 @@ pub fn paint_canvas_stage(
             },
         );
         paint_selection(view, scene, surf);
+        paint_scrollbars(view, surf, hits);
     }
-    if let Some(draft) = &view.manip.text_draft {
-        return paint_text(view, scene, surf, draft);
-    }
+    let cursor = view
+        .manip
+        .text_draft
+        .as_ref()
+        .and_then(|draft| paint_text(view, scene, surf, draft));
     let mut slot = chrome::Slot {
         area,
         surf,
@@ -1923,6 +3684,12 @@ pub fn paint_canvas_stage(
         swash,
         hits,
     };
+    if !popovers::active(view) {
+        paint_mini_toolbar(view, scene, &mut slot);
+    }
+    if view.manip.text_draft.is_some() {
+        return cursor;
+    }
     if let Some(angle) = view.manip.live_angle_deg {
         let [x, y] = view.viewport.pt_to_px(view.manip.current_pt);
         let (w, h) = (area.width.min(9), area.height.min(2));
@@ -2013,7 +3780,7 @@ mod tests {
         assert!(!app.dirty);
         press(&mut app, Enter, KeyModifiers::NONE)?;
         assert_eq!(app.draft, "한글\n");
-        press(&mut app, Esc, KeyModifiers::NONE)?;
+        press(&mut app, Enter, KeyModifiers::CONTROL)?;
         let shapes = app.session.deck().shapes(slide)?;
         assert_eq!(shapes.len(), 1);
         assert_eq!(shapes[0].raw_xfrm, None);
@@ -2104,9 +3871,11 @@ mod tests {
         begin_text(&mut app, id, None)?;
         let before = app.inline_target.as_ref().unwrap().original.clone();
         assert_eq!(app.draft, "Hello");
+        // An empty caret only styles what is typed next; select the text first.
+        press(&mut app, Char('a'), KeyModifiers::CONTROL)?;
         apply_text_format(&mut app, TextFormatPatch::Italic(true))?;
         assert_eq!(app.inline_target.as_ref().unwrap().original, before);
-        press(&mut app, Esc, KeyModifiers::NONE)?;
+        press(&mut app, Enter, KeyModifiers::CONTROL)?;
         assert_eq!(app.ui.selected_shape_id, Some(id));
         assert_eq!(app.manip.selected_ids, BTreeSet::from([id]));
         let shape = app.session.deck().shapes(slide)?.remove(0);
