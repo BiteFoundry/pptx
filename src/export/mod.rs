@@ -17,8 +17,17 @@ pub enum PdfLayout {
     Deck,
     Notes,
     Handout2,
+    Handout3,
     Handout4,
     Handout6,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PaperSize {
+    #[default]
+    Letter,
+    A4,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,6 +37,9 @@ pub struct ExportOptions {
     pub layout: PdfLayout,
     pub overwrite: bool,
     pub slide_ids: Option<Vec<u32>>,
+    pub skip_hidden: bool,
+    pub paper_size: PaperSize,
+    pub landscape: bool,
 }
 
 impl Default for ExportOptions {
@@ -37,6 +49,9 @@ impl Default for ExportOptions {
             layout: PdfLayout::Deck,
             overwrite: false,
             slide_ids: None,
+            skip_hidden: false,
+            paper_size: PaperSize::Letter,
+            landscape: false,
         }
     }
 }

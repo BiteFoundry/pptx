@@ -792,3 +792,101 @@ fn faux_bold_and_italic_survive_rotation_and_clips() {
     .0;
     assert!(wide as f32 > thin as f32 * 1.1, "{wide} {thin}");
 }
+
+#[test]
+fn scene_wires_inner_shadow_soft_edge_reflection_and_compound_arrow_lines() {
+    let inner = shape(
+        2,
+        r#"<a:solidFill><a:srgbClr val="EEEEEE"/></a:solidFill>
+        <a:effectLst><a:innerShdw blurRad="50800" dist="76200" dir="2700000"><a:srgbClr val="000000"/></a:innerShdw></a:effectLst>"#,
+    );
+    let soft = shape(
+        3,
+        r#"<a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>
+        <a:effectLst><a:softEdge rad="152400"/></a:effectLst>"#,
+    );
+    let refl = shape(
+        4,
+        r#"<a:solidFill><a:srgbClr val="0000FF"/></a:solidFill>
+        <a:effectLst><a:reflection dist="0" dir="5400000" stA="60000" endA="0" endPos="50000"/></a:effectLst>"#,
+    );
+    let line = r#"<p:cxnSp><p:nvCxnSpPr><p:cNvPr id="5" name="conn"/><p:cNvCxnSpPr/><p:nvPr/></p:nvCxnSpPr>
+        <p:spPr><a:xfrm><a:off x="3810000" y="508000"/><a:ext cx="1270000" cy="0"/></a:xfrm>
+        <a:prstGeom prst="line"/><a:ln w="76200" cmpd="dbl"><a:solidFill><a:srgbClr val="112233"/></a:solidFill>
+        <a:tailEnd type="triangle" w="med" len="med"/></a:ln></p:spPr></p:cxnSp>"#;
+    let d = deck(&format!("{inner}{soft}{refl}{line}"), &[]);
+    let scene = SlideScene::build(&d, 256, &mut FontSystem::new()).unwrap();
+    let has_inner = scene.ops.iter().any(|op| {
+        matches!(
+            op,
+            SceneOp::EffectLayer {
+                effect: SceneEffect::InnerShadow { .. },
+                ..
+            }
+        )
+    });
+    assert!(has_inner, "expected InnerShadow EffectLayer");
+    let groups = scene
+        .ops
+        .iter()
+        .filter(|op| matches!(op, SceneOp::FilteredGroup { .. }))
+        .count();
+    assert_eq!(groups, 2, "expected softEdge and reflection FilteredGroups");
+
+    let range = &scene.shape_op_ranges[&5];
+    let bands: Vec<&[PathCmd]> = scene.ops[range.clone()]
+        .iter()
+        .filter_map(|op| match op {
+            SceneOp::StrokePath { path, .. } => Some(path.as_slice()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bands.len(), 2, "cmpd=dbl should emit 2 stroke bands");
+    for band in bands {
+        let max_x = band
+            .iter()
+            .filter_map(|c| match *c {
+                PathCmd::MoveTo(x, _) | PathCmd::LineTo(x, _) => Some(x),
+                _ => None,
+            })
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_x < 99.0,
+            "arrow shaft band should stop short of tip, got {max_x}"
+        );
+    }
+
+    let img = render(&d);
+    let inner_corner = at(&img, 3., 13.);
+    let inner_center = at(&img, 45., 45.);
+    assert!(
+        inner_corner[0] + 30 < inner_center[0],
+        "inner shadow should darken top-left: corner={inner_corner:?} center={inner_center:?}"
+    );
+    let soft_edge_px = at(&img, 100.5, 40.);
+    let soft_center_px = at(&img, 140., 40.);
+    assert!(
+        soft_edge_px[1] > soft_center_px[1] + 80,
+        "soft edge should fade toward white: edge={soft_edge_px:?} center={soft_center_px:?}"
+    );
+    let refl_px = at(&img, 240., 75.);
+    let far_px = at(&img, 240., 140.);
+    assert!(
+        refl_px[2] > 200 && refl_px[0] + 40 < far_px[0],
+        "reflection should tint below shape: refl={refl_px:?} far={far_px:?}"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = dir.path().join("effects.pdf");
+    pptx_cli::export::export_pdf(
+        &d,
+        &pdf,
+        &pptx_cli::export::ExportOptions {
+            overwrite: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let pdf_bytes = std::fs::read(&pdf).unwrap();
+    assert!(pdf_bytes.starts_with(b"%PDF") && pdf_bytes.len() > 500);
+}

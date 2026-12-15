@@ -10,7 +10,10 @@ pub mod text_layout;
 pub use geom_paths::{GeomResult, PathCmd, PathFillMode, StyledPath};
 pub use raster::{render_scene_to_surface, render_slide_rgba};
 pub use scene::*;
-pub use text_layout::{font_is_pdf_embeddable, TextBoxMeasure};
+pub use text_layout::{
+    font_is_pdf_embeddable, load_embedded_fonts, EmbeddedFontReport, EmbeddedFontStatus,
+    TextBoxMeasure,
+};
 
 use bitefoundry_pptx::{CropRect, PptxDeck};
 use cosmic_text::{fontdb, FontSystem};
@@ -466,9 +469,9 @@ fn mul(a: u8, b: u8) -> u8 {
     ((u16::from(a) * u16::from(b) + 127) / 255) as u8
 }
 
-/// Pixels of a canvas covering `r` points.
+/// Pixels of a canvas covering `r` points, capped at the 4096 px raster limit.
 fn canvas_size(r: [f32; 4], scale: f32) -> [u32; 2] {
-    [r[2], r[3]].map(|v| (v * scale).ceil().max(1.) as u32)
+    [r[2], r[3]].map(|v| (v * scale).ceil().clamp(1., 4096.) as u32)
 }
 
 /// Maps path points moved by `offset` onto the canvas of `r`.
@@ -569,6 +572,11 @@ pub fn effect_pixmap(
             blur_pt,
             offset,
         } => (color, 0., offset, blur_pt / 2.),
+        SceneEffect::InnerShadow {
+            color,
+            blur_pt,
+            offset,
+        } => return inner_shadow_pixmap(path, color, blur_pt, offset, scale),
         SceneEffect::Glow { color, radius_pt } => (color, radius_pt / 2., [0.; 2], radius_pt / 2.),
     };
     let pad = spread + blur + 1. / scale;

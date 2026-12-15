@@ -48,17 +48,21 @@ pub(super) fn selected<'a>(
     options: &ExportOptions,
 ) -> Result<Vec<&'a SlideInfo>> {
     let slides = deck.slides();
+    let keep = |s: &&SlideInfo| !(options.skip_hidden && s.hidden);
     let Some(ids) = &options.slide_ids else {
-        return Ok(slides.iter().collect());
+        return Ok(slides.iter().filter(keep).collect());
     };
     let mut by_id: HashMap<_, _> = slides.iter().map(|s| (s.slide_id, s)).collect();
-    ids.iter()
-        .map(|id| {
-            by_id
-                .remove(id)
-                .ok_or_else(|| bad(format!("Unknown or repeated slide ID {id}")))
-        })
-        .collect()
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let slide = by_id
+            .remove(id)
+            .ok_or_else(|| bad(format!("Unknown or repeated slide ID {id}")))?;
+        if keep(&slide) {
+            out.push(slide);
+        }
+    }
+    Ok(out)
 }
 
 fn parent(path: &Path) -> &Path {
@@ -615,6 +619,46 @@ fn replay(
                     }
                 }
             }
+            SceneOp::FilteredGroup {
+                rect_pt,
+                outline,
+                soft_edge_pt,
+                reflection,
+                ops,
+            } => {
+                let mut media = MediaCache::default();
+                let mut swash = SwashCache::new();
+                let mut hasher = std::hash::DefaultHasher::new();
+                std::hash::Hasher::write(&mut hasher, deck.package().source_bytes());
+                if let Some((layer, s, reflected)) = render::raster::rasterize_filtered_group(
+                    *rect_pt,
+                    outline,
+                    *soft_edge_pt,
+                    reflection.as_ref(),
+                    ops,
+                    2.,
+                    deck,
+                    std::hash::Hasher::finish(&hasher),
+                    &mut media,
+                    &mut fonts.system,
+                    &mut swash,
+                ) {
+                    let mut emit = |pix: tiny_skia::Pixmap, [x, y]: [f32; 2]| {
+                        let r = [x, y, pix.width() as f32 / s, pix.height() as f32 / s];
+                        if let Some(img) = pix
+                            .encode_png()
+                            .ok()
+                            .and_then(|png| Image::from_png(png.into(), true).ok())
+                        {
+                            draw_image(surface, Some(img), r, None, 1.);
+                        }
+                    };
+                    if let Some((rpix, rr)) = reflected {
+                        emit(rpix, [rr[0], rr[1]]);
+                    }
+                    emit(layer, [rect_pt[0], rect_pt[1]]);
+                }
+            }
             SceneOp::DrawImage {
                 media_part,
                 rect_pt,
@@ -727,6 +771,7 @@ pub fn export_pdf(
     let per_page = match layout {
         PdfLayout::Deck | PdfLayout::Notes => 1,
         PdfLayout::Handout2 => 2,
+        PdfLayout::Handout3 => 3,
         PdfLayout::Handout4 => 4,
         PdfLayout::Handout6 => 6,
     };

@@ -679,6 +679,7 @@ pub fn run(scope: &PathScope, path: &Path, name: &str, a: &Value) -> Result<Valu
             layout: get::<Option<_>>(a, "layout")?.unwrap_or_default(),
             slide_ids: get(a, "slide_ids")?,
             overwrite: a["overwrite"] == true,
+            ..Default::default()
         };
         let deck = session.deck();
         if name == "print" {

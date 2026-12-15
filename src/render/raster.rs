@@ -1,6 +1,7 @@
 //! Replay point-space operations onto a pixel surface.
 use super::{
-    crop_box, geom_paths::to_tiny_skia_path, pattern_tile, scene::*, tile_rects, MediaCache,
+    crop_box, geom_paths::to_tiny_skia_path, pattern_tile, reflection_pixmap, scene::*, soft_edge,
+    tile_rects, MediaCache, PathCmd, Reflection,
 };
 use bitefoundry_pixel_ui::{
     linear_gradient, radial_gradient, rgba_to_premultiplied_pixmap, snapped_glyph, PixelSurface,
@@ -281,8 +282,7 @@ pub fn render_scene_to_surface(
     let Some(dst) = Rect::from_xywh(x, y, w, h) else {
         return;
     };
-    let mut tx = Transform::from_row(w / scene.width_pt, 0., 0., h / scene.height_pt, x, y);
-    let mut transforms = vec![];
+    let tx = Transform::from_row(w / scene.width_pt, 0., 0., h / scene.height_pt, x, y);
     let Some(mut mask) = Mask::new(surf.width(), surf.height()) else {
         return;
     };
@@ -292,8 +292,40 @@ pub fn render_scene_to_surface(
         false,
         Transform::identity(),
     );
+    let direct_clip = Some([x, y, x + w, y + h].map(|v| v.round() as i32));
+    render_ops(
+        &scene.ops,
+        deck,
+        deck_epoch,
+        media,
+        fonts,
+        swash,
+        surf,
+        tx,
+        mask,
+        direct_clip,
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Internal op replay shares caller-owned render state and layer clip"
+)]
+fn render_ops(
+    ops: &[SceneOp],
+    deck: &PptxDeck,
+    deck_epoch: u64,
+    media: &mut MediaCache,
+    fonts: &mut FontSystem,
+    swash: &mut SwashCache,
+    surf: &mut PixelSurface<'_>,
+    mut tx: Transform,
+    mut mask: Mask,
+    direct_clip: Option<[i32; 4]>,
+) {
+    let mut transforms = vec![];
     let mut clips = vec![];
-    for op in &scene.ops {
+    for op in ops {
         match op {
             SceneOp::PushTransform([a, b, c, d, e, f]) => {
                 transforms.push(tx);
@@ -399,6 +431,47 @@ pub fn render_scene_to_surface(
                     );
                 }
             }
+            SceneOp::FilteredGroup {
+                rect_pt,
+                outline,
+                soft_edge_pt,
+                reflection,
+                ops,
+            } => {
+                let scale = px_per_pt(tx);
+                if let Some((layer, s, reflected)) = rasterize_filtered_group(
+                    *rect_pt,
+                    outline,
+                    *soft_edge_pt,
+                    reflection.as_ref(),
+                    ops,
+                    scale,
+                    deck,
+                    deck_epoch,
+                    media,
+                    fonts,
+                    swash,
+                ) {
+                    if let Some((rpix, [rx, ry, ..])) = reflected {
+                        let map = Transform::from_row(1. / s, 0., 0., 1. / s, rx, ry);
+                        surf.draw_pixmap(
+                            rpix.as_ref(),
+                            tx.pre_concat(map),
+                            FilterQuality::Bilinear,
+                            1.,
+                            Some(&mask),
+                        );
+                    }
+                    let map = Transform::from_row(1. / s, 0., 0., 1. / s, rect_pt[0], rect_pt[1]);
+                    surf.draw_pixmap(
+                        layer.as_ref(),
+                        tx.pre_concat(map),
+                        FilterQuality::Bilinear,
+                        1.,
+                        Some(&mask),
+                    );
+                }
+            }
             SceneOp::DrawImage {
                 media_part,
                 rect_pt,
@@ -440,18 +513,69 @@ pub fn render_scene_to_surface(
                 );
             }
             SceneOp::DrawText { runs, .. } => {
-                let direct = (clips.is_empty()
-                    && tx.kx == 0.
-                    && tx.ky == 0.
-                    && tx.sx == tx.sy
-                    && tx.sx > 0.)
-                    .then(|| [x, y, x + w, y + h].map(|v| v.round() as i32));
+                let direct = direct_clip.filter(|_| {
+                    clips.is_empty() && tx.kx == 0. && tx.ky == 0. && tx.sx == tx.sy && tx.sx > 0.
+                });
                 for run in runs {
                     text(surf, run, fonts, swash, tx, &mask, direct);
                 }
             }
         }
     }
+}
+
+/// Render a `FilteredGroup` into a local offscreen pixmap, returning the layer,
+/// effective pixels per point, and optional reflection pixmap with point rect.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shared offscreen filter helper for both raster and PDF sinks"
+)]
+#[expect(
+    clippy::type_complexity,
+    reason = "Tuple mirrors effect_pixmap output without introducing a one-off struct"
+)]
+pub(crate) fn rasterize_filtered_group(
+    rect_pt: [f32; 4],
+    outline: &[PathCmd],
+    soft_edge_pt: Option<f32>,
+    reflection: Option<&Reflection>,
+    ops: &[SceneOp],
+    scale: f32,
+    deck: &PptxDeck,
+    deck_epoch: u64,
+    media: &mut MediaCache,
+    fonts: &mut FontSystem,
+    swash: &mut SwashCache,
+) -> Option<(Pixmap, f32, Option<(Pixmap, [f32; 4])>)> {
+    let [rx, ry, rw, rh] = rect_pt;
+    if !(rw > 0. && rh > 0. && scale > 0.) {
+        return None;
+    }
+    let s = scale.min(4096. / rw).min(4096. / rh);
+    let pw = (rw * s).ceil().clamp(1., 4096.) as u32;
+    let ph = (rh * s).ceil().clamp(1., 4096.) as u32;
+    let mut layer = Pixmap::new(pw, ph)?;
+    let mut full_mask = Mask::new(pw, ph)?;
+    full_mask.data_mut().fill(255);
+    let mut layer_surf = PixelSurface::new(layer.data_mut(), pw, ph);
+    let local_tx = Transform::from_row(s, 0., 0., s, -rx * s, -ry * s);
+    render_ops(
+        ops,
+        deck,
+        deck_epoch,
+        media,
+        fonts,
+        swash,
+        &mut layer_surf,
+        local_tx,
+        full_mask,
+        None,
+    );
+    if let Some(rad) = soft_edge_pt {
+        soft_edge(&mut layer, rect_pt, outline, rad, s);
+    }
+    let reflected = reflection.and_then(|r| reflection_pixmap(&layer, rect_pt, r, s));
+    Some((layer, s, reflected))
 }
 
 pub fn render_slide_rgba(
