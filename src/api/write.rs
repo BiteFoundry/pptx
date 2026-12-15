@@ -6,10 +6,13 @@ use crate::{
     session::{DeckSession, SaveOptions},
 };
 use bitefoundry_pptx::{
-    tables, ChartEditPayload, ChartGrouping, ChartKind, ChartSeriesData, ColorSpec, CommentAnchor,
-    EditOptions, FillSpec, HyperlinkAction, PptxDeck, PptxEdit, SectionInfo, ShapeGeom, ShapeKind,
-    ShapeNode, TableCell, TableData, TableRow, TextBody, TextParagraph, TextRun, TextStyle,
-    Transform2D,
+    media::{mime_for, sniff_image, sniff_media},
+    tables, AnimationClass, AnimationNode, AnimationTrigger, BulletSpec, ChartDataLabelSpec,
+    ChartEditPayload, ChartGrouping, ChartKind, ChartLegendSpec, ChartSeriesData, ColorSpec,
+    CommentAnchor, CropRect, EditOptions, FillSpec, HyperlinkAction, LineEndSpec, LineSpec,
+    MediaInput, MediaKind, PictureEffects, PptxDeck, PptxEdit, SectionInfo, ShapeGeom, ShapeKind,
+    ShapeLock, ShapeNode, SlideSize, TableCell, TableData, TableRow, TextAlign, TextAnchor,
+    TextBody, TextParagraph, TextRun, TextStyle, Transform2D,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -48,31 +51,159 @@ fn fill(s: &str) -> Result<FillSpec> {
 }
 
 fn style(a: &Value) -> Result<TextStyle> {
+    let flag =
+        |key: &str, on: &str, off: &str| a[key].as_bool().map(|b| if b { on } else { off }.into());
+    let font = a["font"].as_str().map(String::from);
     Ok(TextStyle {
         fill: a["color"].as_str().map(fill).transpose()?,
         size_100pt: a["size_pt"].as_f64().map(|v| (100. * v).round() as u32),
         bold: a["bold"].as_bool(),
+        italic: a["italic"].as_bool(),
+        underline: flag("underline", "sng", "none"),
+        strike: flag("strike", "sngStrike", "noStrike"),
+        latin: font.clone(),
+        ea: font,
         ..Default::default()
     })
 }
 
+/// Apply `align`, `bullet` and `level` to a paragraph.
+fn paragraph(a: &Value, p: &mut TextParagraph) -> Result<()> {
+    if let Some(v) = a["align"].as_str() {
+        p.style.align = Some(match v {
+            "left" => TextAlign::Left,
+            "center" => TextAlign::Center,
+            "right" => TextAlign::Right,
+            "justify" => TextAlign::Justified,
+            _ => return Err(bad(format!("unknown align: {v}"))),
+        })
+    }
+    if let Some(v) = a["bullet"].as_str() {
+        p.style.bullet = Some(match v {
+            "none" => BulletSpec::None,
+            "bullet" => BulletSpec::Char("\u{2022}".into()),
+            "number" => BulletSpec::AutoNum {
+                scheme: "arabicPeriod".into(),
+                start_at: 1,
+            },
+            _ => return Err(bad(format!("unknown bullet: {v}"))),
+        })
+    }
+    if let Some(level) = get::<Option<u8>>(a, "level")? {
+        if level > 8 {
+            return Err(bad("level must be 0 to 8"));
+        }
+        p.level = level
+    }
+    Ok(())
+}
+
+/// Patch the run and paragraph formatting `a` names onto existing text.
+fn restyle(a: &Value, body: &mut TextBody) -> Result<()> {
+    let patch = style(a)?;
+    for p in &mut body.paragraphs {
+        paragraph(a, p)?;
+        for run in &mut p.runs {
+            let s = &mut run.style;
+            s.bold = patch.bold.or(s.bold);
+            s.italic = patch.italic.or(s.italic);
+            s.size_100pt = patch.size_100pt.or(s.size_100pt);
+            for (to, from) in [
+                (&mut s.underline, &patch.underline),
+                (&mut s.strike, &patch.strike),
+                (&mut s.latin, &patch.latin),
+                (&mut s.ea, &patch.ea),
+            ] {
+                if from.is_some() {
+                    to.clone_from(from)
+                }
+            }
+            if let Some(f) = &patch.fill {
+                s.fill = Some(f.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn body(a: &Value) -> Result<TextBody> {
     let style = style(a)?;
-    let paragraphs = get::<String>(a, "text")?
-        .split('\n')
-        .map(|line| TextParagraph {
+    let mut paragraphs = vec![];
+    for line in get::<String>(a, "text")?.split('\n') {
+        let mut p = TextParagraph {
             runs: vec![TextRun {
                 text: line.into(),
                 style: style.clone(),
                 ..Default::default()
             }],
             ..Default::default()
-        })
-        .collect();
+        };
+        paragraph(a, &mut p)?;
+        paragraphs.push(p);
+    }
     Ok(TextBody {
         paragraphs,
         ..Default::default()
     })
+}
+
+const DASHES: &str =
+    "solid dot dash lgDash dashDot lgDashDot lgDashDotDot sysDash sysDot sysDashDot sysDashDotDot";
+
+/// Apply the outline color from `color_key`, `line_width_pt`, `dash`, `head_end` and `tail_end`.
+fn line(a: &Value, color_key: &str, line: &mut Option<Box<LineSpec>>) -> Result<()> {
+    let keys = [color_key, "line_width_pt", "dash", "head_end", "tail_end"];
+    if keys.iter().all(|k| a.get(k).is_none()) {
+        return Ok(());
+    }
+    let l = line.get_or_insert_with(|| {
+        Box::new(LineSpec {
+            fill: FillSpec::Solid(ColorSpec::Srgb([0; 3], vec![])),
+            width_emu: Some(12700),
+            ..Default::default()
+        })
+    });
+    if let Some(c) = a[color_key].as_str() {
+        l.fill = fill(c)?
+    }
+    if let Some(pt) = a["line_width_pt"].as_f64() {
+        l.width_emu = Some((pt * 12700.).round() as i64)
+    }
+    if let Some(d) = a["dash"].as_str() {
+        // lg-dash-dot becomes lgDashDot.
+        let mut words = d.split('-');
+        let name = words.next().unwrap_or_default().to_owned()
+            + &words
+                .map(|w| {
+                    w.get(..1).unwrap_or_default().to_uppercase() + w.get(1..).unwrap_or_default()
+                })
+                .collect::<String>();
+        if !DASHES.split(' ').any(|x| x == name) {
+            return Err(bad(format!("unknown dash: {d}")));
+        }
+        l.dash = Some(name)
+    }
+    for (key, end) in [("head_end", &mut l.head), ("tail_end", &mut l.tail)] {
+        if let Some(kind) = a[key].as_str() {
+            if !["none", "triangle", "stealth", "diamond", "oval", "arrow"].contains(&kind) {
+                return Err(bad(format!("unknown {key}: {kind}")));
+            }
+            *end = (kind != "none").then(|| LineEndSpec {
+                kind: kind.into(),
+                width: None,
+                length: None,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// A PNG fallback for an SVG picture, sized to the frame's aspect ratio.
+fn svg_fallback(svg: &[u8], frame: Option<Transform2D>) -> Result<Vec<u8>> {
+    let (cx, cy) = frame.map_or((1, 1), |t| (t.ext_cx.max(1), t.ext_cy.max(1)));
+    let px = |v: i64| ((v as f64 * 1024. / cx.max(cy) as f64).round() as u32).clamp(64, 1024);
+    crate::render::svg_to_png_bytes(svg, px(cx), px(cy))
+        .map_err(|e| bad(format!("SVG fallback: {e}")))
 }
 
 fn transform(a: &Value, base: Option<Transform2D>) -> Result<Transform2D> {
@@ -136,31 +267,132 @@ fn shape(scope: &PathScope, deck: &PptxDeck, action: &str, a: &Value) -> Result<
             slide_id,
             shape_id: id()?,
         },
-        "picture" => {
-            let path = scope.resolve(&get::<String>(a, "picture_path")?)?;
-            let bytes = read_bounded(&path, 64 * 1024 * 1024)?;
-            if let Some(shape_id) = get(a, "shape_id")? {
-                UpdatePicture {
-                    slide_id,
-                    shape_id,
-                    bytes: Some(bytes),
-                    crop: None,
-                    svg_bytes: None,
-                    alt_title: None,
-                    alt_desc: None,
-                    effects: None,
-                }
-            } else {
-                AddPicture {
-                    slide_id,
+        "lock" => {
+            let s = existing()?;
+            let on = a["lock"].as_bool().unwrap_or(true);
+            SetShapeLock {
+                slide_id,
+                shape_id: s.id,
+                lock: ShapeLock {
+                    no_move: on,
+                    no_resize: on,
+                    no_rot: on,
+                    ..s.locks
+                },
+            }
+        }
+        "smartart-text" => UpdateSmartArtText {
+            slide_id,
+            shape_id: id()?,
+            model_id: get(a, "model_id")?,
+            text: get(a, "text")?,
+        },
+        "media" => {
+            let raw = get::<String>(a, "media_path")?;
+            let bytes = read_bounded(&scope.resolve(&raw)?, 256 * 1024 * 1024)?;
+            let name = Path::new(&raw)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned());
+            let ext = Path::new(&raw).extension().and_then(|e| e.to_str());
+            let (kind, mime) = match sniff_media(&bytes) {
+                Some(f) => (f.kind, f.mime),
+                None => match ext.and_then(mime_for) {
+                    Some(m) if m.starts_with("audio/") => (MediaKind::Audio, m),
+                    Some(m) if m.starts_with("video/") => (MediaKind::Video, m),
+                    _ => return Err(bad("media_path is not audio or video")),
+                },
+            };
+            let poster = match a["picture_path"].as_str() {
+                Some(raw) => read_bounded(&scope.resolve(raw)?, 64 * 1024 * 1024)?,
+                None => svg_fallback(
+                    br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 9"><rect width="16" height="9" fill="#333"/><path d="M6.5 2.5v4l3.5-2z" fill="#fff"/></svg>"##,
+                    Some(xfrm()?),
+                )?,
+            };
+            AddMedia {
+                slide_id,
+                xfrm: xfrm()?,
+                media: MediaInput {
+                    kind,
                     bytes,
-                    xfrm: xfrm()?,
-                    alt_desc: get(a, "alt_desc")?,
-                    svg_bytes: None,
-                    alt_title: None,
-                    crop: None,
-                    effects: Default::default(),
+                    mime: Some(mime.into()),
+                    poster,
+                    name,
+                },
+            }
+        }
+        "picture" => {
+            let old = get::<Option<u32>>(a, "shape_id")?
+                .map(|_| existing())
+                .transpose()?;
+            let frame = match &old {
+                Some(s) if a.get("xfrm").is_none() => s.raw_xfrm.or(s.effective_xfrm),
+                _ => Some(xfrm()?),
+            };
+            let (bytes, svg_bytes) = match a["picture_path"].as_str() {
+                Some(raw) => {
+                    let path = scope.resolve(raw)?;
+                    let bytes = read_bounded(&path, 64 * 1024 * 1024)?;
+                    let svg = path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+                        || sniff_image(&bytes).is_some_and(|i| i.mime == "image/svg+xml");
+                    if svg {
+                        (Some(svg_fallback(&bytes, frame)?), Some(bytes))
+                    } else {
+                        (Some(bytes), None)
+                    }
                 }
+                None => (None, None),
+            };
+            let crop = a
+                .get("crop")
+                .map(|c| -> Result<CropRect> {
+                    let side = |k| get::<Option<i32>>(c, k).map(Option::unwrap_or_default);
+                    Ok(CropRect {
+                        left: side("left")?,
+                        top: side("top")?,
+                        right: side("right")?,
+                        bottom: side("bottom")?,
+                    })
+                })
+                .transpose()?;
+            let effects = |mut e: PictureEffects| {
+                if let Some(g) = a["grayscale"].as_bool() {
+                    e.grayscale = g
+                }
+                if let Some(o) = a["opacity"].as_f64() {
+                    e.alpha_mod_fix = (o < 1.).then(|| (o * 100_000.).round() as i32)
+                }
+                e
+            };
+            match old {
+                Some(s) => {
+                    let ShapeKind::Picture { effects: e, .. } = s.kind else {
+                        return Err(bad("shape is not a picture"));
+                    };
+                    UpdatePicture {
+                        slide_id,
+                        shape_id: s.id,
+                        bytes,
+                        svg_bytes,
+                        crop,
+                        alt_title: get(a, "alt_title")?,
+                        alt_desc: get(a, "alt_desc")?,
+                        effects: (a.get("grayscale").is_some() || a.get("opacity").is_some())
+                            .then(|| effects(e)),
+                    }
+                }
+                None => AddPicture {
+                    slide_id,
+                    bytes: bytes.ok_or_else(|| bad("missing picture_path"))?,
+                    svg_bytes,
+                    xfrm: xfrm()?,
+                    alt_title: get(a, "alt_title")?,
+                    alt_desc: get(a, "alt_desc")?,
+                    crop,
+                    effects: effects(Default::default()),
+                },
             }
         }
         _ => {
@@ -218,9 +450,11 @@ fn shape(scope: &PathScope, deck: &PptxDeck, action: &str, a: &Value) -> Result<
                 geom,
                 fill: f,
                 text,
+                line: outline,
                 ..
             } = &mut s.kind
             {
+                line(a, "line_color", outline)?;
                 if action == "add" || a.get("preset").is_some() {
                     *geom = Some(ShapeGeom::Preset {
                         name: a["preset"].as_str().unwrap_or("rect").into(),
@@ -233,20 +467,16 @@ fn shape(scope: &PathScope, deck: &PptxDeck, action: &str, a: &Value) -> Result<
                 if a.get("text").is_some() {
                     *text = Some(Box::new(body(a)?))
                 } else if let Some(body) = text {
-                    let patch = style(a)?;
-                    for run in body.paragraphs.iter_mut().flat_map(|p| &mut p.runs) {
-                        run.style.bold = patch.bold.or(run.style.bold);
-                        run.style.size_100pt = patch.size_100pt.or(run.style.size_100pt);
-                        if let Some(f) = &patch.fill {
-                            run.style.fill = Some(f.clone());
-                        }
-                    }
+                    restyle(a, body)?
                 }
             }
-            if let ShapeKind::Connector { line, .. } = &mut s.kind {
-                if let Some(c) = a["color"].as_str() {
-                    line.get_or_insert_with(Default::default).fill = fill(c)?;
-                }
+            if let ShapeKind::Connector { line: outline, .. } = &mut s.kind {
+                let key = if a.get("line_color").is_some() {
+                    "line_color"
+                } else {
+                    "color"
+                };
+                line(a, key, outline)?;
             }
             if action == "connector" {
                 let ShapeKind::Connector {
@@ -291,6 +521,19 @@ fn frame_transform(
     transform(a, base)
 }
 
+fn chart_kind(name: &str) -> Result<ChartKind> {
+    use ChartKind::*;
+    const KINDS: [ChartKind; 21] = [
+        Col, Bar, Line, Area, Pie, Doughnut, Scatter, Bubble, Radar, Stock, OfPie, Bar3D, Line3D,
+        Area3D, Pie3D, Waterfall, Treemap, Sunburst, Funnel, Histogram, BoxWhisker,
+    ];
+    super::schemas::CHART_KINDS
+        .split_whitespace()
+        .position(|k| k == name)
+        .map(|i| KINDS[i])
+        .ok_or_else(|| bad(format!("unknown chart kind: {name}")))
+}
+
 fn chart(deck: &PptxDeck, action: &str, a: &Value) -> Result<PptxEdit> {
     let slide_id = get(a, "slide_id")?;
     if action == "delete" {
@@ -300,15 +543,7 @@ fn chart(deck: &PptxDeck, action: &str, a: &Value) -> Result<PptxEdit> {
         });
     }
     let shape_id: Option<u32> = get(a, "shape_id")?;
-    let kind = a["kind"].as_str().map(|k| match k {
-        "bar" => ChartKind::Bar,
-        "line" => ChartKind::Line,
-        "area" => ChartKind::Area,
-        "pie" => ChartKind::Pie,
-        "doughnut" => ChartKind::Doughnut,
-        "scatter" => ChartKind::Scatter,
-        _ => ChartKind::Col,
-    });
+    let kind = a["kind"].as_str().map(chart_kind).transpose()?;
     let grouping = a["grouping"].as_str().map(|g| match g {
         "clustered" => ChartGrouping::Clustered,
         "stacked" => ChartGrouping::Stacked,
@@ -320,6 +555,16 @@ fn chart(deck: &PptxDeck, action: &str, a: &Value) -> Result<PptxEdit> {
         grouping,
         title: get(a, "title")?,
         style: get(a, "style")?,
+        legend: a["legend"].as_str().map(|p| ChartLegendSpec {
+            position: (p != "none").then(|| p.into()),
+            overlay: false,
+            delete: p == "none",
+        }),
+        data_labels: a["data_labels"].as_bool().map(|on| ChartDataLabelSpec {
+            show_value: on,
+            delete: !on,
+            ..Default::default()
+        }),
         ..Default::default()
     };
     if let Some(rows) = a["series"].as_array() {
@@ -343,13 +588,18 @@ fn chart(deck: &PptxDeck, action: &str, a: &Value) -> Result<PptxEdit> {
                 values: get(r, "values")?,
                 categories: get::<Option<_>>(r, "categories")?.unwrap_or_default(),
                 x_values: get::<Option<_>>(r, "x_values")?.unwrap_or_default(),
+                bubble_sizes: get::<Option<_>>(r, "bubble_sizes")?.unwrap_or_default(),
                 color: r["color"].as_str().map(color).transpose()?,
                 ..Default::default()
             };
-            if actual == ChartKind::Scatter && !data.categories.is_empty()
-                || actual != ChartKind::Scatter && !data.x_values.is_empty()
-            {
-                return Err(bad("use x_values for scatter, categories otherwise"));
+            let xy = matches!(actual, ChartKind::Scatter | ChartKind::Bubble);
+            if xy && !data.categories.is_empty() || !xy && !data.x_values.is_empty() {
+                return Err(bad(
+                    "use x_values for scatter and bubble, categories otherwise",
+                ));
+            }
+            if actual != ChartKind::Bubble && !data.bubble_sizes.is_empty() {
+                return Err(bad("bubble_sizes need a bubble chart"));
             }
             series.push(data)
         }
@@ -485,15 +735,156 @@ fn table(deck: &PptxDeck, action: &str, a: &Value) -> Result<PptxEdit> {
                     .ok_or_else(|| bad("cell out of bounds"))?
                     .text = body(a)?;
             }
+            "style" => {}
             _ => return Err(bad("unknown table action")),
         }
         t
     };
+    let mut table = table;
+    table_style(a, &mut table)?;
     Ok(PptxEdit::SetTable {
         slide_id,
         shape_id,
         xfrm: Some(xfrm),
         table,
+    })
+}
+
+/// Table options, then cell styles for the cells in `row` and `col`, or all cells.
+fn table_style(a: &Value, t: &mut TableData) -> Result<()> {
+    if let Some(v) = a["style_id"].as_str() {
+        t.style_id = Some(v.into())
+    }
+    if let Some(v) = a["header_row"].as_bool() {
+        t.first_row = v
+    }
+    if let Some(v) = a["band_rows"].as_bool() {
+        t.band_row = v
+    }
+    let row: Option<usize> = get(a, "row")?;
+    let col: Option<usize> = get(a, "col")?;
+    if row.is_some_and(|r| r >= t.rows.len()) || col.is_some_and(|c| c >= t.cols_emu.len()) {
+        return Err(bad("cell out of bounds"));
+    }
+    if let Some(h) = get::<Option<i64>>(a, "row_height_emu")? {
+        for (i, r) in t.rows.iter_mut().enumerate() {
+            if row.is_none_or(|n| n == i) {
+                r.height_emu = h
+            }
+        }
+    }
+    if let Some(cx) = get::<Option<i64>>(a, "col_width_emu")? {
+        for (i, w) in t.cols_emu.iter_mut().enumerate() {
+            if col.is_none_or(|n| n == i) {
+                *w = cx
+            }
+        }
+    }
+    let fill = a["fill"].as_str().map(fill).transpose()?;
+    let anchor = a["valign"].as_str().map(|v| match v {
+        "top" => TextAnchor::Top,
+        "middle" => TextAnchor::Center,
+        _ => TextAnchor::Bottom,
+    });
+    for (r, cells) in t.rows.iter_mut().enumerate() {
+        for (c, cell) in cells.cells.iter_mut().enumerate() {
+            if row.is_some_and(|n| n != r) || col.is_some_and(|n| n != c) {
+                continue;
+            }
+            if let Some(f) = &fill {
+                cell.fill = f.clone()
+            }
+            if anchor.is_some() {
+                cell.anchor.clone_from(&anchor)
+            }
+            for p in &mut cell.text.paragraphs {
+                paragraph(a, p)?
+            }
+            if a.get("line_color").is_some() || a.get("line_width_pt").is_some() {
+                for side in ["lnL", "lnR", "lnT", "lnB"] {
+                    let mut l = cell.borders.remove(side).map(Box::new);
+                    line(a, "line_color", &mut l)?;
+                    cell.borders.insert(side.into(), *l.unwrap());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn slide_size(preset: &str) -> Result<SlideSize> {
+    let (cx_emu, cy_emu, kind) = match preset {
+        "16:9" => (12_192_000, 6_858_000, None),
+        "4:3" => (9_144_000, 6_858_000, Some("screen4x3")),
+        "16:10" => (9_144_000, 5_715_000, Some("screen16x10")),
+        "a4" => (9_906_000, 6_858_000, Some("A4")),
+        "letter" => (9_144_000, 6_858_000, Some("letter")),
+        size => {
+            let (w, h) = size
+                .split_once('x')
+                .ok_or_else(|| bad("size preset: 16:9, 4:3, 16:10, a4, letter or WxH EMU"))?;
+            (w.parse().map_err(bad)?, h.parse().map_err(bad)?, None)
+        }
+    };
+    Ok(SlideSize {
+        cx_emu,
+        cy_emu,
+        kind: kind.map(Into::into),
+    })
+}
+
+/// Add an effect for `shape_id`, or edit or reorder the effect `ctn_id`.
+fn animation(deck: &PptxDeck, a: &Value) -> Result<PptxEdit> {
+    let slide_id = get(a, "slide_id")?;
+    let existing = deck.slide_animations(slide_id)?;
+    let ctn_id: Option<u32> = get(a, "ctn_id")?;
+    let order: Option<usize> = get(a, "index")?;
+    let mut node = match ctn_id {
+        Some(id) => existing
+            .into_iter()
+            .find(|n| n.ctn_id == id)
+            .ok_or_else(|| bad("animation ctn_id not found"))?,
+        None => AnimationNode {
+            order: existing.len(),
+            duration_ms: 500,
+            ..Default::default()
+        },
+    };
+    let edits = ["preset", "trigger", "shape_id"]
+        .iter()
+        .any(|k| a.get(k).is_some());
+    if let (Some(ctn_id), Some(order), false) = (ctn_id, order, edits) {
+        return Ok(PptxEdit::ReorderAnimation {
+            slide_id,
+            ctn_id,
+            order,
+        });
+    }
+    if let Some(p) = a["preset"].as_str().or(ctn_id.is_none().then_some("fade")) {
+        (node.class, node.preset_id) = match p {
+            "fade" => (AnimationClass::Entrance, 10),
+            "pulse" => (AnimationClass::Emphasis, 26),
+            "fade-out" => (AnimationClass::Exit, 10),
+            _ => return Err(bad(format!("unknown animation preset: {p}"))),
+        };
+        node.preset_subtype = 0;
+    }
+    if let Some(t) = a["trigger"].as_str() {
+        node.trigger = match t {
+            "with" => AnimationTrigger::WithPrev,
+            "after" => AnimationTrigger::AfterPrev,
+            _ => AnimationTrigger::OnClick,
+        }
+    }
+    match get(a, "shape_id")? {
+        Some(id) => node.target_shape_id = id,
+        None if ctn_id.is_none() => return Err(bad("missing shape_id")),
+        None => {}
+    }
+    node.order = order.unwrap_or(node.order);
+    Ok(PptxEdit::UpsertAnimation {
+        slide_id,
+        animation: node,
     })
 }
 
@@ -565,6 +956,34 @@ fn plan(
             slide_id: slide()?,
             layout_part: get(a, "layout_part")?,
         },
+        ("slide", "size") => SetSlideSize(slide_size(&get::<String>(a, "preset")?)?),
+        ("slide", "header-footer") => {
+            let slide_id = get(a, "slide_id")?;
+            let mut spec = deck.header_footer(slide_id)?;
+            if let Some(v) = get::<Option<String>>(a, "footer")? {
+                spec.ftr = !v.is_empty();
+                spec.ftr_text = spec.ftr.then_some(v);
+            }
+            if let Some(v) = get::<Option<String>>(a, "date")? {
+                spec.dt = !v.is_empty();
+                spec.dt_text = spec.dt.then_some(v);
+            }
+            if let Some(v) = a["slide_number"].as_bool() {
+                spec.sld_num = v
+            }
+            SetHeaderFooter { slide_id, spec }
+        }
+        ("slide", "animation") => return animation(deck, a),
+        ("slide", "delete-animation") => DeleteAnimation {
+            slide_id: slide()?,
+            ctn_id: get(a, "ctn_id")?,
+        },
+        ("slide", "master") => UpdateMasterLayout {
+            part: get(a, "layout_part")?,
+            name: get(a, "name")?,
+            background: a["fill"].as_str().map(fill).transpose()?,
+            shapes: vec![],
+        },
         ("slide", "transition") | ("transition", _) => SetTransition {
             slide_id: slide()?,
             transition: get(a, "transition")?,
@@ -590,6 +1009,11 @@ fn plan(
             id: get(a, "id")?,
             resolved: a["resolved"].as_bool().unwrap_or(true),
         },
+        ("comment", "edit") => EditComment {
+            slide_id: slide()?,
+            id: get(a, "id")?,
+            text: get(a, "text")?,
+        },
         ("comment", "delete") => DeleteComment {
             slide_id: slide()?,
             id: get(a, "id")?,
@@ -613,11 +1037,29 @@ fn plan(
         },
         ("shape", _) => return shape(scope, deck, action, a),
         ("chart", _) => return chart(deck, action, a),
-        ("text", "set") => SetText {
-            slide_id: slide()?,
-            shape_id: shape_id()?,
-            text: body(a)?,
-        },
+        ("text", "set") => {
+            let (slide_id, shape_id) = (slide()?, shape_id()?);
+            let text = if a.get("text").is_some() {
+                body(a)?
+            } else {
+                let shape =
+                    find(deck.shapes(slide_id)?, shape_id).ok_or_else(|| bad("shape not found"))?;
+                let ShapeKind::Shape {
+                    text: Some(text), ..
+                } = shape.kind
+                else {
+                    return Err(bad("shape has no text to restyle"));
+                };
+                let mut text = *text;
+                restyle(a, &mut text)?;
+                text
+            };
+            SetText {
+                slide_id,
+                shape_id,
+                text,
+            }
+        }
         ("text", "replace") | ("replace", _) => ReplaceText {
             find: get(a, "find")?,
             replace: get(a, "replace")?,
@@ -679,7 +1121,9 @@ pub fn run(scope: &PathScope, path: &Path, name: &str, a: &Value) -> Result<Valu
             layout: get::<Option<_>>(a, "layout")?.unwrap_or_default(),
             slide_ids: get(a, "slide_ids")?,
             overwrite: a["overwrite"] == true,
-            ..Default::default()
+            skip_hidden: a["skip_hidden"] == true,
+            paper_size: get::<Option<_>>(a, "paper_size")?.unwrap_or_default(),
+            landscape: a["landscape"] == true,
         };
         let deck = session.deck();
         if name == "print" {
@@ -697,6 +1141,8 @@ pub fn run(scope: &PathScope, path: &Path, name: &str, a: &Value) -> Result<Valu
         return match a["format"].as_str() {
             Some("pdf") => Ok(json!(export::export_pdf(deck, dest()?, &options)?)),
             Some("png") => Ok(json!(export::export_pngs(deck, dest()?, &options)?)),
+            Some("html") => Ok(json!(export::export_html_deck(deck, dest()?, &options)?)),
+            Some("svg") => Ok(json!(export::export_svg_slides(deck, dest()?, &options)?)),
             _ => Ok(json!(export::export_markdown(
                 deck,
                 out.as_deref(),

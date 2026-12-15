@@ -5,7 +5,8 @@ use crate::{
     session::DeckSession,
 };
 use bitefoundry_pptx::{
-    media::sniff_image, CommentEntry, CommentFormat, GraphicFrameKind, PptxDeck, ShapeKind,
+    media::{mime_for, sniff_image, sniff_media},
+    CommentEntry, CommentFormat, GraphicFrameKind, MediaKind, PptxDeck, ShapeKind, ShapeLock,
     ShapeNode, SlideInfo, Theme, WorkingParts,
 };
 use serde_json::{json, Value};
@@ -13,6 +14,9 @@ use std::path::Path;
 
 fn shape(s: &ShapeNode) -> Value {
     let mut v = json!({"shape_id":s.id,"name":s.name,"xfrm":s.effective_xfrm,"alt_desc":s.alt_desc,"alt_title":s.alt_title});
+    if s.locks != ShapeLock::default() {
+        v["locks"] = json!(s.locks);
+    }
     v["kind"] = match &s.kind {
         ShapeKind::Shape { text, .. } => {
             v["text"] = json!(text.as_deref().map(plain));
@@ -22,11 +26,35 @@ fn shape(s: &ShapeNode) -> Value {
             v["children"] = json!(children.iter().map(shape).collect::<Vec<_>>());
             json!("group")
         }
-        ShapeKind::Picture { .. } => json!("picture"),
+        ShapeKind::Picture { media, .. } => {
+            if let Some(m) = media {
+                let kind = match m.kind {
+                    MediaKind::Audio => "audio",
+                    MediaKind::Video => "video",
+                };
+                v["media"] = json!({"kind":kind,"mime":m.mime});
+            }
+            json!("picture")
+        }
         ShapeKind::Connector { .. } => json!("connector"),
         ShapeKind::GraphicFrame(GraphicFrameKind::Chart(c)) => {
             v["chart"] = json!(c);
             json!("chart")
+        }
+        ShapeKind::GraphicFrame(GraphicFrameKind::SmartArt { nodes, .. }) => {
+            v["nodes"] = nodes
+                .iter()
+                .map(|n| json!({"model_id":n.model_id,"text":n.text}))
+                .collect();
+            json!("smartart")
+        }
+        ShapeKind::GraphicFrame(GraphicFrameKind::Ole(o)) => {
+            v["prog_id"] = json!(o.prog_id);
+            json!("ole")
+        }
+        ShapeKind::Ink { strokes, .. } => {
+            v["strokes"] = json!(strokes.len());
+            json!("ink")
         }
         ShapeKind::GraphicFrame(GraphicFrameKind::Table(t)) => {
             v["rows"] = json!(t
@@ -93,8 +121,13 @@ fn media(deck: &PptxDeck) -> Result<Value> {
         .iter()
         .filter(|p| p.starts_with("ppt/media/"))
     {
-        let image = sniff_image(&parts.read(part)?);
-        media.push(json!({"part_path":part,"mime":image.map(|i|i.mime),"width":image.map(|i|i.width),
+        let bytes = parts.read(part)?;
+        let image = sniff_image(&bytes);
+        let mime = image
+            .map(|i| i.mime)
+            .or_else(|| sniff_media(&bytes).map(|m| m.mime))
+            .or_else(|| part.rsplit_once('.').and_then(|(_, ext)| mime_for(ext)));
+        media.push(json!({"part_path":part,"mime":mime,"width":image.map(|i|i.width),
             "height":image.map(|i|i.height),"slide_ids":references.remove(part).unwrap_or_default()}));
     }
     Ok(json!({"media":media}))
@@ -220,6 +253,9 @@ fn preview(
             ShapeKind::GraphicFrame(GraphicFrameKind::Chart(c)) => {
                 ("chart", c.title.as_deref().map(excerpt))
             }
+            ShapeKind::GraphicFrame(GraphicFrameKind::SmartArt { .. }) => ("smartart", None),
+            ShapeKind::GraphicFrame(GraphicFrameKind::Ole(_)) => ("ole", None),
+            ShapeKind::Ink { .. } => ("ink", None),
             _ => ("graphic", None),
         };
         let item = json!({"shape_id":s.id,"name":excerpt(&s.name),"kind":kind,"bounds":s.effective_xfrm.or(s.raw_xfrm),"text":text});
@@ -360,10 +396,17 @@ pub fn run(path: &Path, name: &str, a: &Value, max: usize) -> Result<Value> {
     let mut used = 0;
     for (i, s) in slides.iter().enumerate().skip(offset) {
         let id = s.slide_id;
-        let item = json!({"slide_id":id,"index":s.index,"title":s.title,"hidden":s.hidden,
+        let mut item = json!({"slide_id":id,"index":s.index,"title":s.title,"hidden":s.hidden,
            "notes":deck.notes(id)?.map(|n|plain(&n.body)),
             "shapes":deck.shapes(id)?.iter().map(shape).collect::<Vec<_>>()
         });
+        if let Some(t) = deck.slide_transition(id)? {
+            item["transition"] = json!(t);
+        }
+        let animations = deck.slide_animations(id)?;
+        if !animations.is_empty() {
+            item["animations"] = json!(animations);
+        }
         let encoded = item.to_string();
         let next = (i + 1 < slides.len()).then_some(i + 1);
         let size = encoded.chars().count() + usize::from(i != offset);
