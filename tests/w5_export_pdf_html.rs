@@ -657,7 +657,10 @@ fn markup_deck() -> Result<PptxDeck> {
     let shadow = r#"<a:solidFill><a:srgbClr val="C00000"/></a:solidFill><a:effectLst><a:outerShdw blurRad="50800" dist="38100" dir="2700000"><a:srgbClr val="000000"><a:alpha val="40000"/></a:srgbClr></a:outerShdw></a:effectLst>"#;
     let soft = r#"<a:solidFill><a:srgbClr val="2E75B6"/></a:solidFill><a:effectLst><a:softEdge rad="63500"/></a:effectLst>"#;
     let gradient = r#"<a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="FF0000"/></a:gs><a:gs pos="100000"><a:srgbClr val="0000FF"/></a:gs></a:gsLst><a:lin ang="0"/></a:gradFill><a:ln w="38100"><a:solidFill><a:srgbClr val="00B050"/></a:solidFill><a:prstDash val="dash"/></a:ln>"#;
-    let markup = para(">", r#"&lt;script&gt;x&amp;"y"&lt;/script&gt;"#);
+    let markup = para(
+        r#" sz="1000">"#,
+        r#"&lt;script&gt;x&amp;"y"&lt;/script&gt;"#,
+    );
     let shapes = [
         shape(100, [40, 40], pattern, ""),
         shape(101, [220, 40], shadow, ""),
@@ -826,7 +829,12 @@ fn renamed_font(fs_type: u16) -> Option<(String, Vec<u8>)> {
     ];
     let mut faces: Vec<_> = db
         .faces()
-        .filter(|f| f.index == 0)
+        .filter(|f| {
+            f.index == 0
+                && f.weight == cosmic_text::Weight::NORMAL
+                && f.style == cosmic_text::Style::Normal
+                && f.stretch == cosmic_text::Stretch::Normal
+        })
         .filter_map(|f| Some((f, f.families.first()?.0.clone())))
         .filter(|(_, name)| {
             name.len() >= 5 && name.chars().all(|c| c.is_ascii_alphabetic() || c == ' ')
@@ -927,7 +935,15 @@ fn restricted_deck_fonts_are_drawn_as_outlines_and_reported() -> Result<()> {
         return Ok(());
     };
     let (result, pdf) = to_pdf(&font_deck(&family, open)?, Default::default())?;
-    assert!(pdf.contains("+Qz"), "the embeddable deck font is embedded");
+    let base_fonts: Vec<_> = pdf
+        .match_indices("/BaseFont")
+        .map(|(i, _)| &pdf[i..(i + 40).min(pdf.len())])
+        .collect();
+    assert!(
+        pdf.contains("+Qz"),
+        "the embeddable deck font ({family}) is embedded; substituted={:?}, base_fonts={base_fonts:?}",
+        result.substituted_fonts
+    );
     assert!(!result.substituted_fonts.contains(&family));
     let (result, pdf) = to_pdf(&font_deck(&family, restricted)?, Default::default())?;
     assert!(
