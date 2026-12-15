@@ -180,6 +180,8 @@ pub struct SlideAudit<'a> {
     inherit: &'a Inheritance,
     styles: &'a TableStyleSet,
     findings: &'a mut Vec<Finding>,
+    /// Whether the scene can draw an image part, by part, for the whole deck.
+    readable: &'a mut HashMap<String, bool>,
     content: bool,
     /// Shape `lstStyle` cascades by shape ID.
     lists: HashMap<u32, TextStyleCascade>,
@@ -191,35 +193,54 @@ pub struct SlideAudit<'a> {
 
 impl SlideAudit<'_> {
     pub fn run(deck: &PptxDeck) -> Result<AuditReport> {
+        Self::run_with_fonts(deck, &mut FontSystem::new(), None)
+            .map(|r| r.expect("uncancelled audit"))
+    }
+
+    /// [SlideAudit::run] with the caller's fonts. None once `cancel` returns true.
+    pub(crate) fn run_with_fonts(
+        deck: &PptxDeck,
+        fonts: &mut FontSystem,
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<Option<AuditReport>> {
+        let cancelled = || cancel.is_some_and(|c| c());
         let mut findings = vec![];
-        let mut fonts = FontSystem::new();
-        load_embedded_fonts(deck, fonts.db_mut());
+        // Stage 3C: switch to render::text_layout::load_and_inspect_embedded_fonts
+        let loaded = load_embedded_fonts(deck, fonts.db_mut());
+        let installed: HashSet<String> = fonts
+            .db()
+            .faces()
+            .flat_map(|f| f.families.iter().map(|(n, _)| n.to_ascii_lowercase()))
+            .collect();
         let styles = deck.table_styles()?.unwrap_or_default();
         let mut checked = HashSet::new();
+        let mut readable = HashMap::new();
         for slide in deck.slides() {
-            let resolved = deck.slide_resolved(slide.slide_id)?;
+            if cancelled() {
+                return Ok(None);
+            }
+            let (shapes, inherit) = deck.shapes_with_inheritance(slide.slide_id)?;
             let mut audit = SlideAudit {
                 deck,
                 slide,
                 size: &deck.summary().slide_size,
-                inherit: &resolved.slide,
+                inherit: &inherit,
                 styles: &styles,
                 findings: &mut findings,
+                readable: &mut readable,
                 content: false,
                 lists: HashMap::new(),
                 cards: vec![],
                 families: vec![],
             };
             let links = audit.slide_xml()?;
-            let shapes = deck.shapes(slide.slide_id)?;
             for shape in &shapes {
                 audit.shape(shape, Affine2D::identity())
             }
             for (id, message) in links {
                 audit.add(id, "broken_link", &message, None)
             }
-            let scene =
-                SlideScene::from_parts(deck, slide.slide_id, &mut fonts, &resolved.slide, &shapes)?;
+            let scene = SlideScene::from_parts(deck, slide.slide_id, fonts, &inherit, &shapes)?;
             for overflow in scene.overflows {
                 audit.add(
                     Some(overflow.shape_id),
@@ -232,13 +253,9 @@ impl SlideAudit<'_> {
                 );
             }
             for (family, id) in std::mem::take(&mut audit.families) {
-                let known = |name: &str| name.eq_ignore_ascii_case(&family);
                 if checked.insert(family.to_lowercase())
-                    && !STOCK_FACES.iter().any(|f| known(f))
-                    && !fonts
-                        .db()
-                        .faces()
-                        .any(|f| f.families.iter().any(|(n, _)| known(n)))
+                    && !STOCK_FACES.iter().any(|f| f.eq_ignore_ascii_case(&family))
+                    && !installed.contains(&family.to_ascii_lowercase())
                 {
                     audit.add(
                         Some(id),
@@ -269,13 +286,25 @@ impl SlideAudit<'_> {
                 }
             }
         }
-        // A fresh database decodes every embedded face, installed or not.
+        if cancelled() {
+            return Ok(None);
+        }
+        // A fresh database decodes every embedded face, installed or not. The
+        // load above already did when it found none of them installed.
+        let embedded = if loaded
+            .iter()
+            .any(|f| matches!(f.status, EmbeddedFontStatus::AlreadyAvailable))
+        {
+            load_embedded_fonts(deck, &mut fontdb::Database::new())
+        } else {
+            loaded
+        };
         let (slide_id, slide_index) = deck
             .slides()
             .first()
             .map_or((0, 0), |s| (s.slide_id, s.index));
         let mut seen = BTreeSet::new();
-        for font in load_embedded_fonts(deck, &mut fontdb::Database::new()) {
+        for font in embedded {
             let why = match font.status {
                 EmbeddedFontStatus::UnsupportedMtx => {
                     "is compressed with MicroType Express, which is not decoded"
@@ -299,7 +328,7 @@ impl SlideAudit<'_> {
             }
         }
         let info = findings.iter().filter(|f| f.severity == "info").count();
-        Ok(AuditReport {
+        Ok(Some(AuditReport {
             checks_run: CHECKS.map(String::from).into(),
             fidelity_checks_run: FIDELITY_CHECKS.map(String::from).into(),
             summary: Summary {
@@ -308,7 +337,7 @@ impl SlideAudit<'_> {
                 info,
             },
             findings,
-        })
+        }))
     }
 
     fn add(
@@ -568,7 +597,7 @@ impl SlideAudit<'_> {
     }
 
     /// Why the scene draws a placeholder card, or nothing, for an element.
-    fn fallback(&self, kind: &ShapeKind) -> Option<String> {
+    fn fallback(&mut self, kind: &ShapeKind) -> Option<String> {
         Some(match kind {
             ShapeKind::Picture {
                 part_path,
@@ -613,13 +642,15 @@ impl SlideAudit<'_> {
 
     /// Whether the scene can draw an image part: a vector part it converts, or a
     /// raster the renderer decodes.
-    fn readable(&self, part: &str) -> bool {
-        vector_media(self.deck, part).is_some()
-            || self
-                .deck
-                .package()
-                .read_part(part)
-                .is_ok_and(|b| decode(&b).is_some())
+    fn readable(&mut self, part: &str) -> bool {
+        let deck = self.deck;
+        *self.readable.entry(part.into()).or_insert_with(|| {
+            vector_media(deck, part).is_some()
+                || deck
+                    .package()
+                    .read_part(part)
+                    .is_ok_and(|b| decode(&b).is_some())
+        })
     }
 
     /// The fill a shape draws: its own, its placeholder's, then `p:style`'s.

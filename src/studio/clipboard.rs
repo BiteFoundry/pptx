@@ -11,8 +11,8 @@ use bitefoundry_pptx::{
     },
     shapes::next_shape_id,
     xml_util::scan,
-    BulletSpec, GraphicFrameKind, HyperlinkAction, PptxDeck, PptxEdit, ShapeKind, ShapeNode,
-    TextBody, TextParagraph, TextRun, TextStyle, WorkingParts,
+    BulletSpec, EditReplay, GraphicFrameKind, HyperlinkAction, PackagePatch, PptxDeck, PptxEdit,
+    PptxError, ShapeKind, ShapeNode, TextBody, TextParagraph, TextRun, TextStyle, WorkingParts,
 };
 use std::{
     cell::RefCell,
@@ -129,13 +129,16 @@ pub struct ShapeClip {
 }
 
 impl ShapeClip {
-    fn capture(deck: &PptxDeck, nodes: Vec<ShapeNode>) -> Result<Self> {
+    /// `with_media`: keep picture bytes, which a paste without a snapshot needs.
+    fn capture(deck: &PptxDeck, nodes: Vec<ShapeNode>, with_media: bool) -> Result<Self> {
         let mut media = std::collections::BTreeMap::new();
         let mut stack: Vec<_> = nodes.iter().collect();
         while let Some(node) = stack.pop() {
             match &node.kind {
                 ShapeKind::Group { children, .. } => stack.extend(children),
-                ShapeKind::Picture { part_path, .. } if !media.contains_key(part_path) => {
+                ShapeKind::Picture { part_path, .. }
+                    if with_media && !media.contains_key(part_path) =>
+                {
                     media.insert(part_path.clone(), deck.package().read_part(part_path)?);
                 }
                 _ => {}
@@ -419,7 +422,7 @@ impl<C: ClipboardIo> StudioClipboard<C> {
                 let html: String = shapes.iter().flat_map(text_of).map(body_to_html).collect();
                 let top: Vec<u32> = shapes.iter().map(|s| s.id).collect();
                 let snapshot = extract_shape_snapshot(deck, slide_id, &top).ok();
-                let shapes = ShapeClip::capture(deck, shapes)?;
+                let shapes = ShapeClip::capture(deck, shapes, snapshot.is_none())?;
                 if action == Cut && snapshot.is_none() {
                     paste_shapes_edits(deck, slide_id, &shapes)?;
                 }
@@ -547,20 +550,7 @@ fn paste_snapshot(
 ) -> Result<()> {
     let source = PptxDeck::from_bytes(snapshot.to_vec(), Default::default())?;
     let from = source.slides().first().context("Empty clipboard")?.slide_id;
-    let edits: Vec<_> = source
-        .shapes(from)?
-        .iter()
-        .filter_map(|s| {
-            let mut xfrm = transform(s)?;
-            xfrm.off_x += dx;
-            xfrm.off_y += dy;
-            Some(PptxEdit::MoveResizeRotateShape {
-                slide_id: from,
-                shape_id: s.id,
-                xfrm,
-            })
-        })
-        .collect();
+    let edits = moved_by(from, &source.shapes(from)?, |_| true, (dx, dy));
     let (patch, _) = source.apply_edits(&edits, &Default::default())?;
     let moved = source.save_patched_to_bytes(&patch)?;
     let (patch, replay) =
@@ -573,6 +563,46 @@ fn paste_snapshot(
     app.apply_session_patch(patch, replay, Some("Paste"))?;
     select(app, ids);
     Ok(())
+}
+
+/// Moves of the `shapes` `pick` accepts by `(dx, dy)` EMU.
+fn moved_by(
+    slide_id: u32,
+    shapes: &[ShapeNode],
+    pick: impl Fn(u32) -> bool,
+    (dx, dy): (i64, i64),
+) -> Vec<PptxEdit> {
+    shapes
+        .iter()
+        .filter(|s| pick(s.id))
+        .filter_map(|s| {
+            let mut xfrm = transform(s)?;
+            xfrm.off_x += dx;
+            xfrm.off_y += dy;
+            Some(PptxEdit::MoveResizeRotateShape {
+                slide_id,
+                shape_id: s.id,
+                xfrm,
+            })
+        })
+        .collect()
+}
+
+/// `next`, made on the deck `first` leaves, folded into `first` as one step.
+fn merge(first: &mut (PackagePatch, EditReplay), (patch, replay): (PackagePatch, EditReplay)) {
+    for (part, bytes) in patch.modified {
+        match first.0.added.get_mut(&part) {
+            Some(added) => *added = bytes,
+            None => drop(first.0.modified.insert(part, bytes)),
+        }
+    }
+    for delta in replay.deltas {
+        match first.1.deltas.iter_mut().find(|d| d.part == delta.part) {
+            Some(d) => d.after = delta.after,
+            None => first.1.deltas.push(delta),
+        }
+    }
+    first.1.deltas.retain(|d| d.before != d.after);
 }
 
 /// Copy the selected top-level shapes `offset` EMU away as one undo step.
@@ -590,8 +620,26 @@ pub(super) fn duplicate_by(
         .filter(|id| ids.contains(id))
         .collect();
     ensure!(!top.is_empty(), "Select a shape");
-    let snapshot = extract_shape_snapshot(deck, slide, &top)?;
-    paste_snapshot(app, slide, &snapshot, offset)
+    let mut done = match deck.duplicate_shapes(slide, &top, &Default::default()) {
+        Ok(done) => done,
+        // Markup the in-place copy does not know travels through a snapshot.
+        Err(PptxError::Unsupported(_)) => {
+            let snapshot = extract_shape_snapshot(deck, slide, &top)?;
+            return paste_snapshot(app, slide, &snapshot, offset);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let new: Vec<u32> = (done.1.notes.iter())
+        .filter_map(|n| n.strip_prefix("shape ")?.parse().ok())
+        .collect();
+    if offset != (0, 0) {
+        let copy = deck.apply_patch_in_memory(&done.0)?;
+        let edits = moved_by(slide, &copy.shapes(slide)?, |id| new.contains(&id), offset);
+        merge(&mut done, copy.apply_edits(&edits, &Default::default())?);
+    }
+    app.apply_session_patch(done.0, done.1, Some("Paste"))?;
+    select(app, new);
+    Ok(())
 }
 
 /// Ctrl+D. Repeating it right after moving the copy repeats that displacement.
@@ -1021,4 +1069,48 @@ fn pasting_a_copied_bitmap_adds_a_picture() -> Result<()> {
     assert_eq!((x.ext_cx, x.ext_cy), (40 * 9525, 20 * 9525));
     assert!(deck.package().read_part(part_path)?.starts_with(b"\x89PNG"));
     Ok(())
+}
+
+#[cfg(test)]
+mod duplicate_tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_is_one_in_memory_step_at_the_offset() -> Result<()> {
+        for offset in [(91440, 45720), (0, 0)] {
+            let mut app = StudioApp::blank(false, false)?;
+            let slide = app.ui.selected_slide_id;
+            app.perform_action(ActionId::InsertRect);
+            let shape = app.session.deck().shapes(slide)?.remove(0);
+            let before = transform(&shape).unwrap();
+            duplicate_by(&mut app, &BTreeSet::from([shape.id]), offset)?;
+            let shapes = app.session.deck().shapes(slide)?;
+            let [_, copy] = &shapes[..] else {
+                panic!("{shapes:?}")
+            };
+            assert_ne!(copy.id, shape.id);
+            assert_eq!(selection(&app), BTreeSet::from([copy.id]));
+            let after = transform(copy).unwrap();
+            assert_eq!(
+                (after.off_x, after.off_y, after.ext_cx),
+                (
+                    before.off_x + offset.0,
+                    before.off_y + offset.1,
+                    before.ext_cx
+                )
+            );
+            assert_eq!(app.session.undo_label(), Some("Paste"));
+            assert!(app.session.undo()?);
+            assert_ne!(app.session.undo_label(), Some("Paste"));
+            let ids: Vec<u32> = app
+                .session
+                .deck()
+                .shapes(slide)?
+                .iter()
+                .map(|s| s.id)
+                .collect();
+            assert_eq!(ids, [shape.id]);
+        }
+        Ok(())
+    }
 }
