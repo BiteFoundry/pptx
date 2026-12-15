@@ -1,4 +1,4 @@
-use super::geom::{RightDrawerState, StudioUiState};
+use super::geom::{RightDrawerState, StudioUiState, ViewMode};
 use ratatui::layout::Rect;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +29,8 @@ impl StudioLayout {
     }
 
     pub fn with_drawer(area: Rect, ui: &StudioUiState, drawer: Option<&RightDrawerState>) -> Self {
-        if ui.slideshow.is_some() {
+        // Focus shows the slide alone, as the slideshow does.
+        if ui.slideshow.is_some() || ui.view_mode == ViewMode::Focus {
             return Self {
                 canvas: area,
                 ..Self::default()
@@ -48,7 +49,10 @@ impl StudioLayout {
         let top = Rect::new(area.x, area.y, w, title_rows + ribbon_rows);
         let rows = remaining - ribbon_rows;
         let rail_cols = w.min(4 + u16::from(w >= 100));
-        let strip = if (w < 90 && ui.compact_filmstrip_open) || (w >= 90 && ui.filmstrip_open) {
+        // The sorter grid replaces the filmstrip; only the rail stays.
+        let sorter = ui.view_mode == ViewMode::SlideSorter;
+        let open = (w < 90 && ui.compact_filmstrip_open) || (w >= 90 && ui.filmstrip_open);
+        let strip = if open && !sorter {
             ui.filmstrip_width
                 .unwrap_or(match w {
                     200.. => 34,
@@ -82,7 +86,8 @@ impl StudioLayout {
             }
         }
         let width = available - right_drawer.width;
-        let notes_rows = if ui.notes_open && width > 0 && rows.saturating_sub(4) >= ui.notes_rows {
+        let notes = ui.notes_open && ui.view_mode == ViewMode::Normal;
+        let notes_rows = if notes && width > 0 && rows.saturating_sub(4) >= ui.notes_rows {
             ui.notes_rows
         } else {
             0
@@ -244,6 +249,86 @@ fn exact_partition_in_studio_and_show() {
                         ..Default::default()
                     }
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn exact_partition_in_every_view_mode() {
+    use ViewMode::*;
+    for (w, h) in [
+        (0, 0),
+        (2, 1),
+        (60, 20),
+        (80, 24),
+        (92, 25),
+        (120, 36),
+        (200, 60),
+    ] {
+        let area = Rect::new(3, 2, w, h);
+        for mode in [Normal, SlideSorter, SlideMaster, Focus] {
+            for (filmstrip_open, compact) in [(false, false), (true, true)] {
+                for (drawer, find) in [(false, 0), (true, 1), (true, 2)] {
+                    let mut ui = StudioUiState {
+                        view_mode: mode,
+                        filmstrip_open,
+                        compact_filmstrip_open: compact,
+                        notes_open: true,
+                        ..Default::default()
+                    };
+                    ui.find.open = find > 0;
+                    ui.find.replace_open = find > 1;
+                    let drawer = drawer.then(RightDrawerState::default);
+                    let l = StudioLayout::with_drawer(area, &ui, drawer.as_ref());
+                    let normal = StudioLayout::with_drawer(
+                        area,
+                        &StudioUiState {
+                            view_mode: Normal,
+                            ..ui.clone()
+                        },
+                        drawer.as_ref(),
+                    );
+                    let slots = [
+                        l.top,
+                        l.left,
+                        l.find_bar,
+                        l.canvas,
+                        l.notes,
+                        l.status,
+                        l.right_drawer,
+                    ];
+                    assert_eq!(slots.iter().map(|r| r.area()).sum::<u32>(), area.area());
+                    for (i, r) in slots.iter().enumerate() {
+                        assert!(r.is_empty() || r.intersection(area) == *r);
+                        assert!(slots[..i].iter().all(|s| r.intersection(*s).is_empty()));
+                    }
+                    match mode {
+                        Normal => {}
+                        Focus => assert_eq!(
+                            l,
+                            StudioLayout {
+                                canvas: area,
+                                ..Default::default()
+                            }
+                        ),
+                        SlideSorter => {
+                            assert_eq!((l.top, l.status), (normal.top, normal.status));
+                            assert_eq!(l.left.width, l.rail_cols);
+                            assert_eq!((l.filmstrip_overlay, l.filmstrip_divider_x), (None, None));
+                            assert_eq!((l.notes, l.notes_divider_y), (Rect::ZERO, None));
+                            assert_eq!(l.find_bar.height, normal.find_bar.height);
+                        }
+                        SlideMaster => {
+                            assert_eq!(
+                                (l.top, l.left, l.status),
+                                (normal.top, normal.left, normal.status)
+                            );
+                            assert_eq!(l.right_drawer, normal.right_drawer);
+                            assert_eq!((l.notes, l.notes_divider_y), (Rect::ZERO, None));
+                        }
+                    }
+                }
             }
         }
     }

@@ -27,6 +27,12 @@ pub enum SlideshowOutcome {
 
 use SlideshowOutcome::*;
 
+/// Advance transitions, builds and timings due by `now`. Stage 3B-1.
+pub fn tick(app: &mut StudioApp, now: std::time::Instant) -> SlideshowOutcome {
+    let _ = (app, now);
+    Ignored
+}
+
 pub fn advance_slide(app: &mut StudioApp, delta: isize) -> bool {
     let Some(show) = &app.ui.slideshow else {
         return false;

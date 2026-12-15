@@ -988,6 +988,7 @@ fn modal(
         hits.push(area, ModalBackdrop);
     }
     let (title, height) = match mode {
+        EditMode::ThemePicker => return, // Stage 3B-1
         EditMode::Confirm(spec) => {
             let layout = render_confirm_modal_with_layout(frame.buffer_mut(), area, spec, s);
             hits.push(layout.modal, ModalCard);
@@ -1330,6 +1331,8 @@ pub fn draw_text_ui_scrolled(
         fill_surface(frame.buffer_mut(), rect, view.styles.canvas_style());
         if drawer.kind == super::DrawerKind::Format {
             super::format_drawer::render_text(frame, rect, view, hits);
+        } else if let Some(render) = super::text_drawer(drawer.kind) {
+            render(frame, rect, view, hits);
         } else if !rect.is_empty() {
             super::review_drawer::render_text_drawer(frame, rect, view, hits);
         }

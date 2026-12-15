@@ -16,15 +16,17 @@ pub mod input;
 pub mod layout;
 pub mod popovers;
 pub mod review_drawer;
+pub mod selection_pane;
 pub mod slideshow;
 pub mod text_ui;
+pub mod theme_prefs;
 
 pub use actions::{ActionId, FocusContext, RibbonTabId};
 pub use geom::{
     ColorTarget, DirectManipState, DragKind, DrawerKind, EditMode, ExportDialogState, FindMatch,
     FindReplaceState, FormatPainterMode, InPlaceTextDraft, RecentFiles, ResizeHandle,
     RibbonPopover, RightDrawerState, SlideViewport, SlideshowState, SnapGuide, StudioFrameView,
-    StudioHit, StudioUiState, TriState,
+    StudioHit, StudioUiState, TriState, ViewMode,
 };
 pub use layout::StudioLayout;
 
@@ -42,14 +44,14 @@ use bitefoundry_media::{
 };
 use bitefoundry_pixel_ui::{DrawCtx, PixelCompositor, RegionSpec, StudioPalette};
 use bitefoundry_pptx::{
-    builtin_themes, BulletSpec, ColorSpec, CommentEntry, CoreProperties, EditOptions, EditReplay,
-    FillSpec, GraphicFrameKind, HeaderFooterSpec, HyperlinkAction, LayoutInfo, LineSpec,
-    PackagePatch, PlaceholderRef, PptxEdit, PptxError, ShapeGeom, ShapeKind, ShapeNode, SlideSize,
-    TableCell, TableData, TableRow, TextAlign, TextBody, TextParagraph, TextRun, TextStyle,
-    Transform2D,
+    builtin_themes, xml_util, AnimationNode, BulletSpec, ColorSpec, CommentEntry, CoreProperties,
+    EditOptions, EditReplay, FillSpec, GraphicFrameKind, HeaderFooterSpec, HyperlinkAction,
+    LayoutInfo, LineSpec, PackagePatch, PlaceholderRef, PptxEdit, PptxError, ShapeGeom, ShapeKind,
+    ShapeNode, SlideSize, TableCell, TableData, TableRow, TextAlign, TextBody, TextParagraph,
+    TextRun, TextStyle, Transform2D, WorkingParts,
 };
 use bitefoundry_runtime::{sanitize_terminal_inline, FileStampTracker};
-use bitefoundry_theme::{builtin_theme, editorial_dark, SemanticStyles};
+use bitefoundry_theme::{builtin_theme, editorial_dark, SemanticStyles, ThemePickerState};
 use bitefoundry_tui_chrome::{
     event_invalidates_hitmap, is_safe_terminal_area, refresh_cell_px_paused, ConfirmSpec, Editor,
     EventReader, FramePacer, PaletteState, SyncGuard, TermEventBacklog, TerminalGuard,
@@ -228,7 +230,11 @@ struct ActiveSlideCache {
     /// The selection `text_states` was computed for.
     sel_key: Vec<u32>,
     text_states: [TriState; 3],
+    animations: Vec<AnimationNode>,
+    hidden_shapes: BTreeSet<u32>,
 }
+
+static NO_IDS: BTreeSet<u32> = BTreeSet::new();
 
 /// Searchable text of the whole deck for one package revision.
 struct FindCorpus {
@@ -314,6 +320,16 @@ pub struct StudioApp {
     find_corpus: Option<FindCorpus>,
     f6_locked: bool,
     ko_font_checked: bool,
+    pub theme_picker: Option<ThemePickerState>,
+    /// The master view's part, keyed by `master_epoch`.
+    pub(super) master_scene: Option<(u64, String, SlideScene)>,
+    pub(super) master_shapes_cache: Option<(u64, String, Vec<ShapeNode>)>,
+    /// Bumped whenever the deck or session changes the master view's parts.
+    pub(super) master_epoch: u64,
+    /// The slide before a slideshow transition.
+    pub(super) slideshow_prev_pixmap: Option<tiny_skia::Pixmap>,
+    /// Media extracted for playback.
+    pub(super) temp_media_dir: Option<tempfile::TempDir>,
 }
 
 // Expand at the borrow site so the view can coexist with mutable painters,
@@ -400,6 +416,21 @@ macro_rules! frame_view {
             active_comments: cache.map(|c| c.comments.as_slice()),
             draw_inline_strip: true,
             f6_locked: $app.f6_locked,
+            active_animations: cache.map_or(&[][..], |c| c.animations.as_slice()),
+            active_hidden_shapes: cache.map_or(&NO_IDS, |c| &c.hidden_shapes),
+            master_scene: $app
+                .master_scene
+                .as_ref()
+                .filter(|(epoch, part, _)| $app.master_view_key() == Some((*epoch, part)))
+                .map(|(_, _, scene)| scene),
+            master_shapes: $app
+                .master_shapes_cache
+                .as_ref()
+                .filter(|(epoch, part, _)| $app.master_view_key() == Some((*epoch, part)))
+                .map(|(_, _, shapes)| shapes.as_slice()),
+            theme_picker: $app.theme_picker.as_ref(),
+            master_epoch: $app.master_epoch,
+            theme_hash: geom::hash_of(&$app.ui.theme_id),
         }
     }};
 }
@@ -488,6 +519,12 @@ impl StudioApp {
             find_corpus: None,
             f6_locked: false,
             ko_font_checked: false,
+            theme_picker: None,
+            master_scene: None,
+            master_shapes_cache: None,
+            master_epoch: 0,
+            slideshow_prev_pixmap: None,
+            temp_media_dir: None,
         };
         app.watch_source();
         app
@@ -501,12 +538,82 @@ impl StudioApp {
         if self.no_color {
             return SemanticStyles::new(bitefoundry_theme::no_color());
         }
-        let base = if self.ui.dark {
-            editorial_dark()
-        } else {
-            builtin_theme("editorial-light").expect("built-in light theme")
-        };
+        // A theme that disagrees with `dark` gives way to the editorial pair.
+        let base = builtin_theme(&self.ui.theme_id)
+            .filter(|t| t.is_light() != self.ui.dark)
+            .unwrap_or_else(|| {
+                if self.ui.dark {
+                    editorial_dark()
+                } else {
+                    builtin_theme("editorial-light").expect("built-in light theme")
+                }
+            });
         SemanticStyles::with_brand_accent(base, geom::PPTX_BRAND)
+    }
+
+    /// Switch to the built-in app theme `id`; `dark` follows it. False for an unknown id.
+    pub(super) fn set_app_theme(&mut self, id: &str) -> bool {
+        let Some(tokens) = builtin_theme(id) else {
+            return false;
+        };
+        self.ui.theme_id = id.into();
+        self.ui.dark = !tokens.is_light();
+        true
+    }
+
+    pub(super) fn set_view_mode(&mut self, mode: ViewMode) {
+        if matches!(mode, ViewMode::SlideSorter | ViewMode::SlideMaster) {
+            canvas_edit::select(self, Vec::new());
+        }
+        if mode == ViewMode::SlideMaster {
+            let deck = self.session.deck();
+            let layout = self.active_layout().map(|l| l.part_path.clone());
+            self.ui.master_part =
+                layout.or_else(|| Some(deck.masters().first()?.part_path.clone()));
+            self.ui.active_tab = RibbonTabId::SlideMaster;
+        }
+        self.ui.view_mode = mode;
+        self.sync_focus_context();
+    }
+
+    /// The master view's (epoch, part) while it is open.
+    fn master_view_key(&self) -> Option<(u64, &String)> {
+        let part = self.ui.master_part.as_ref()?;
+        (self.ui.view_mode == ViewMode::SlideMaster).then_some((self.master_epoch, part))
+    }
+
+    /// Read the master view's part once per master epoch. Its scene needs the
+    /// OS fonts, so only the pixel view asks for it.
+    pub(super) fn prepare_master_part(&mut self, with_scene: bool) {
+        let Some((epoch, part)) = self.master_view_key().map(|(e, p)| (e, p.clone())) else {
+            return;
+        };
+        let fresh = |key: Option<(u64, &String)>| key == Some((epoch, &part));
+        let deck = self.session.deck();
+        if !fresh(self.master_shapes_cache.as_ref().map(|(e, p, _)| (*e, p))) {
+            let shapes = crate::render::scene::read_part_shapes(deck, &part).map(|(s, _)| s);
+            self.master_shapes_cache = Some((epoch, part.clone(), shapes.unwrap_or_default()));
+        }
+        if with_scene && !fresh(self.master_scene.as_ref().map(|(e, p, _)| (*e, p))) {
+            self.ensure_system_fonts();
+            self.ensure_embedded_fonts();
+            let deck = self.session.deck();
+            let scene = SlideScene::build_part_no_fonts(deck, &part, &mut self.fonts.fonts)
+                .unwrap_or_else(|e| {
+                    self.toasts.error(e.to_string());
+                    SlideScene::default()
+                });
+            self.master_scene = Some((epoch, part, scene));
+        }
+    }
+
+    fn toast_unavailable(&mut self, action: ActionId) {
+        let label = action.label(self.ui.ko);
+        self.toasts.info(if self.ui.ko {
+            format!("{label}: 아직 사용할 수 없습니다")
+        } else {
+            format!("{label} is not available yet")
+        });
     }
 
     fn preedit(&self) -> Option<String> {
@@ -698,6 +805,7 @@ impl StudioApp {
 
     fn deck_changed(&mut self, save_offset: Option<isize>) {
         self.deck_epoch += 1;
+        self.master_epoch = self.master_epoch.wrapping_add(1);
         self.clear_scene();
         self.active_slide = None;
         self.find_corpus = None;
@@ -814,6 +922,52 @@ impl StudioApp {
         Ok(changed)
     }
 
+    /// Apply a patch built here, such as a merged deck or a shape attribute,
+    /// as one undo step under the same checks as [`Self::apply_session_patch`].
+    #[allow(dead_code)] // Stage 3B-1
+    pub(super) fn apply_package_patch(
+        &mut self,
+        patch: PackagePatch,
+        replay: EditReplay,
+        label: &str,
+    ) -> Result<bool> {
+        self.apply_session_patch(patch, replay, Some(label))
+    }
+
+    /// Set or remove attributes such as `hidden` or `name` on the `p:cNvPr`
+    /// of shape `shape_id` in a slide, layout or master part, as one undo step.
+    #[allow(dead_code)] // Stage 3B-1
+    pub(super) fn patch_shape_attrs(
+        &mut self,
+        part_path: &str,
+        shape_id: u32,
+        updates: &[(&str, Option<&str>)],
+        label: &str,
+    ) -> Result<bool> {
+        anyhow::ensure!(!self.read_only, "writes disabled by --read-only");
+        let mut parts = WorkingParts::new(self.session.deck().package());
+        let xml = parts.read_utf8(part_path)?;
+        let root = xml_util::parse(&xml)?;
+        let mut nodes = vec![&root];
+        let nv = std::iter::from_fn(|| {
+            let el = nodes.pop()?;
+            nodes.extend(&el.children);
+            Some(el)
+        })
+        .find(|el| el.name == "cNvPr" && el.num::<u32>("id") == Some(shape_id))
+        .with_context(|| format!("Missing shape {shape_id}"))?;
+        let open = nv.open(&xml);
+        let mut tag = open.to_owned();
+        for &(key, value) in updates {
+            tag = xml_util::patch_attr(&tag, key, value)?;
+        }
+        let start = nv.span.start;
+        let patched = xml_util::splice(&xml, vec![(start..start + open.len(), tag)])?;
+        parts.stage(part_path, patched);
+        let (patch, replay) = parts.into_patch_and_replay(false)?;
+        self.apply_package_patch(patch, replay, label)
+    }
+
     fn edited(&mut self, changed: bool, select: Option<usize>) {
         if changed {
             self.deck_changed(self.save_offset.filter(|n| *n >= 0).map(|n| n + 1));
@@ -869,6 +1023,13 @@ impl StudioApp {
         self.ui.table_selection = None;
         self.ui.group_edit_id = None;
         self.ui.hover = None;
+        self.master_scene = None;
+        self.master_shapes_cache = None;
+        self.master_epoch = self.master_epoch.wrapping_add(1);
+        self.slideshow_prev_pixmap.take();
+        self.ui.view_mode = ViewMode::Normal;
+        self.ui.master_part = None;
+        theme_prefs::cleanup_temp_media(self);
         self.cancel_inline_edit();
     }
 
@@ -1090,7 +1251,13 @@ impl StudioApp {
                     None,
                 )?;
             }
-            ToggleTheme => self.ui.dark = !self.ui.dark,
+            ToggleTheme => {
+                self.set_app_theme(if self.ui.dark {
+                    "editorial-light"
+                } else {
+                    "editorial-dark"
+                });
+            }
             PlayFromStart | PlayFromCurrent => self.start_slideshow(action == PlayFromCurrent),
             TogglePresenterHud => {
                 if self.ui.slideshow.is_none() {
@@ -1276,6 +1443,41 @@ impl StudioApp {
             | BringForward | SendBackward | BringToFront | SendToBack | AlignLeft | AlignCenter
             | AlignRight | AlignTop | AlignMiddle | AlignBottom | DistributeH | DistributeV => {
                 canvas_edit::perform_action(self, action)?
+            }
+            ViewNormal | ViewSlideSorter | ViewSlideMaster | ViewFocus | CloseMasterView => self
+                .set_view_mode(match action {
+                    ViewSlideSorter => ViewMode::SlideSorter,
+                    ViewSlideMaster => ViewMode::SlideMaster,
+                    ViewFocus => ViewMode::Focus,
+                    _ => ViewMode::Normal,
+                }),
+            ToggleRulers => self.ui.show_rulers = !self.ui.show_rulers,
+            ToggleGridlines => self.ui.show_gridlines = !self.ui.show_gridlines,
+            ToggleGuides => self.ui.show_guides = !self.ui.show_guides,
+            ToggleMouseCapture => self.ui.mouse_capture = !self.ui.mouse_capture,
+            ToggleSelectionPane => self.toggle_drawer(DrawerKind::Selection),
+            ToggleTransitionsDrawer => self.toggle_drawer(DrawerKind::Transitions),
+            ToggleAnimationsDrawer => self.toggle_drawer(DrawerKind::Animations),
+            MasterEditBackground
+            | MasterRenameLayout
+            | MasterInsertPlaceholder
+            | MasterInsertShape
+            | AddSection
+            | RenameSection
+            | DeleteSection
+            | ToggleSectionCollapse => {
+                if !selection_pane::handle_action(self, action)? {
+                    self.toast_unavailable(action);
+                }
+            }
+            OpenThemePicker | OpenPreferences | DrawSelect | DrawPen | DrawHighlighter
+            | DrawEraser | DrawColor | TransitionNone | TransitionFade | TransitionPush
+            | TransitionWipe | TransitionMorph | TransitionApplyAll | AddAnimation | AnimMoveUp
+            | AnimMoveDown | AnimDelete | MergeDeck | DiffDeck | SplitDeck | EditThemeVariant
+            | InsertMedia | ManageCustomShows | PlayCustomShow => {
+                if !theme_prefs::handle_action(self, action)? {
+                    self.toast_unavailable(action);
+                }
             }
         }
         Ok(())
@@ -1774,6 +1976,12 @@ impl StudioApp {
             no_color: self.no_color,
             slideshow: show,
             layout,
+            view_mode: self.ui.view_mode,
+            theme_hash: geom::hash_of(&self.ui.theme_id),
+            show_rulers: self.ui.show_rulers,
+            show_gridlines: self.ui.show_gridlines,
+            show_guides: self.ui.show_guides,
+            master_part_hash: geom::hash_of(&self.ui.master_part),
         };
         let rects = [
             layout.top,
@@ -1818,6 +2026,7 @@ impl StudioApp {
                 }
             }
         }
+        self.prepare_master_part(base);
         let view = frame_view!(self);
         let StudioFonts { fonts, swash, .. } = &mut self.fonts;
         if show {
@@ -1879,6 +2088,28 @@ impl StudioApp {
                         fonts,
                         swash,
                         &mut surf,
+                        hits,
+                        self.thumb_budget,
+                    );
+                    None
+                }
+                SLOT_CANVAS
+                    if matches!(
+                        view.ui.view_mode,
+                        ViewMode::SlideSorter | ViewMode::SlideMaster
+                    ) =>
+                {
+                    let mut ctx = DrawCtx {
+                        surf: &mut surf,
+                        palette: &view.palette,
+                        fonts,
+                        swash,
+                    };
+                    self.pending_thumbs |= selection_pane::paint_view_canvas(
+                        &view,
+                        &mut ctx,
+                        &mut self.thumbs,
+                        &mut self.media,
                         hits,
                         self.thumb_budget,
                     );
@@ -2014,6 +2245,9 @@ impl StudioApp {
                                 top_cursor = match &view.ui.edit_mode {
                                     EditMode::Export(state) => export_dialog::paint_with_media(
                                         &view, state, media, bar.ctx, bar.hits,
+                                    ),
+                                    EditMode::ThemePicker => theme_prefs::paint_theme_picker_pixel(
+                                        &view, area, bar.ctx, bar.hits,
                                     ),
                                     EditMode::Dialog(state) => dialogs::paint_dialog_pixel(
                                         bar.ctx,
@@ -2189,6 +2423,7 @@ impl StudioApp {
         let show = self.ui.slideshow.is_some();
         self.prepare_layout(frame.area(), (1, 2));
         self.prepare_active_slide();
+        self.prepare_master_part(false);
         if show {
             if let Some(id) = self.current_slide_id() {
                 self.ensure_scene(id)?;
@@ -2248,13 +2483,22 @@ fn paint_drawer(
     hits: &mut HitMap<StudioHit>,
     area: Rect,
 ) {
-    if view
-        .right_drawer
-        .is_some_and(|d| d.kind == DrawerKind::Format)
-    {
-        format_drawer::paint_pixel(view, ctx, hits);
-    } else {
-        review_drawer::paint(view, ctx, hits, area);
+    match view.right_drawer.map(|d| d.kind) {
+        Some(DrawerKind::Format) => format_drawer::paint_pixel(view, ctx, hits),
+        Some(DrawerKind::Selection) => selection_pane::paint_drawer(view, ctx, hits),
+        Some(DrawerKind::Transitions) => theme_prefs::paint_transitions_drawer(view, ctx, hits),
+        Some(DrawerKind::Animations) => theme_prefs::paint_animations_drawer(view, ctx, hits),
+        _ => review_drawer::paint(view, ctx, hits, area),
+    }
+}
+
+/// The text UI renderer of a drawer added in Milestone 2, if `kind` is one.
+type TextDrawer = fn(&mut ratatui::Frame<'_>, Rect, &StudioFrameView<'_>, &mut HitMap<StudioHit>);
+pub(super) fn text_drawer(kind: DrawerKind) -> Option<TextDrawer> {
+    match kind {
+        DrawerKind::Selection => Some(selection_pane::render_text),
+        DrawerKind::Transitions | DrawerKind::Animations => Some(theme_prefs::render_text_drawer),
+        _ => None,
     }
 }
 
@@ -2413,7 +2657,56 @@ fn hit_shape(app: &StudioApp) -> impl PartialEq {
         app.ui.slideshow.is_some(),
         app.ui.compact_filmstrip_open,
         app.ui.active_tab,
+        app.ui.view_mode,
     )
+}
+
+/// When the loop must wake without input; None sleeps until the next event.
+pub(super) fn next_ui_deadline(
+    now: Instant,
+    app: &StudioApp,
+    frame: Option<Instant>,
+    resize_probe_due: Option<Instant>,
+) -> Option<Instant> {
+    let ms = Duration::from_millis;
+    // A Files drawer index running in the background is polled often.
+    let indexing = app.ui.files_indexing.then(|| now + ms(100));
+    let auditing = audit_drawer::is_pending(app).then(|| now + ms(50));
+    let show = app.ui.slideshow.as_ref();
+    let transition = show
+        .filter(|s| {
+            let dur = ms(s.transition_dur_ms.into());
+            s.transition_started
+                .is_some_and(|t| now.saturating_duration_since(t) < dur)
+        })
+        .map(|_| now + ms(16));
+    let advance = show
+        .filter(|s| !(s.blackout || s.whiteout || s.grid_open || s.help_open || s.timer_paused))
+        .and_then(|s| Some(s.slide_entered_at + ms(s.advance_ms?.into())));
+    // The presenter clock turns over on whole seconds of shown time.
+    let clock = show
+        .filter(|s| s.presenter_hud && !s.timer_paused)
+        .map(|s| {
+            let since = s.timer_resumed_at.unwrap_or(s.started_at);
+            let elapsed =
+                s.timer_accum_ms + now.saturating_duration_since(since).as_millis() as u64;
+            now + ms(1000 - elapsed % 1000)
+        });
+    [
+        frame,
+        resize_probe_due,
+        app.toasts.next_expiry(),
+        app.next_stamp_poll(),
+        indexing,
+        auditing,
+        transition,
+        show.and_then(|s| s.anim_due),
+        advance,
+        clock,
+    ]
+    .into_iter()
+    .flatten()
+    .min()
 }
 
 pub fn run_studio(
@@ -2448,6 +2741,9 @@ pub(crate) fn run_scoped(
     let mut app = StudioApp::new_with_fonts(session, flags.ko, flags.text_ui, StudioFonts::empty());
     app.scope = scope;
     app.read_only = read_only;
+    // Saved preferences stay out of `new`, so headless sessions ignore them.
+    theme_prefs::apply_to_app(&mut app, &theme_prefs::load());
+    app.ui.ko |= flags.ko;
     let mut guard = TerminalGuard::enter_with_options(TerminalOptions {
         mouse: false,
         focus_change: true,
@@ -2456,7 +2752,8 @@ pub(crate) fn run_scoped(
     })?;
     let mut display = Display::default();
     display.probe(&mut app, flags.protocol);
-    guard.set_mouse_capture(true)?;
+    let mut mouse_on = app.ui.mouse_capture;
+    guard.set_mouse_capture(mouse_on)?;
     let (events, reader) = EventReader::spawn_channel()?;
     let mut out = io::BufWriter::with_capacity(256 * 1024, io::stdout());
     struct AuditGuard;
@@ -2481,6 +2778,24 @@ pub(crate) fn run_scoped(
         let mut force_draw_for_hits = false;
         while !app.quit {
             let now = Instant::now();
+            if app.ui.mouse_capture != mouse_on {
+                mouse_on = app.ui.mouse_capture;
+                guard.set_mouse_capture(mouse_on)?;
+            }
+            if app.ui.slideshow.is_some() {
+                match slideshow::tick(&mut app, now) {
+                    slideshow::SlideshowOutcome::RedrawOverlay => {
+                        app.dirty_slots |= DirtySlots::OVERLAY;
+                        damage = damage.max(InputOutcome::Overlay);
+                    }
+                    slideshow::SlideshowOutcome::RedrawBase
+                    | slideshow::SlideshowOutcome::Exited => {
+                        app.mark_dirty(DirtySlots::ALL);
+                        damage = InputOutcome::Base;
+                    }
+                    _ => {}
+                }
+            }
             let live = app.ui.slideshow.is_none();
             if app.toasts.tick(now) && live {
                 app.mark_dirty(DirtySlots::STATUS);
@@ -2537,25 +2852,10 @@ pub(crate) fn run_scoped(
                 } else {
                     None
                 };
-                // A Files drawer index running in the background is polled often.
-                let indexing = app
-                    .ui
-                    .files_indexing
-                    .then(|| now + Duration::from_millis(100));
-                let auditing =
-                    audit_drawer::is_pending(&app).then(|| now + Duration::from_millis(50));
-                let deadline = [
-                    frame,
-                    hud_due,
-                    resize_probe_due,
-                    app.toasts.next_expiry(),
-                    app.next_stamp_poll(),
-                    indexing,
-                    auditing,
-                ]
-                .into_iter()
-                .flatten()
-                .min();
+                let deadline = next_ui_deadline(now, &app, frame, resize_probe_due)
+                    .into_iter()
+                    .chain(hud_due)
+                    .min();
                 let ev = match deadline {
                     None => reader.recv()?,
                     Some(at) => {
@@ -2711,7 +3011,10 @@ impl StudioApp {
                 None => shape_focus(&self.session.deck().shapes(slide_id).ok()?, id),
             }
         });
-        let context = context.unwrap_or(FocusContext::None);
+        let context = match self.ui.view_mode {
+            ViewMode::SlideMaster => FocusContext::SlideMaster,
+            _ => context.unwrap_or(FocusContext::None),
+        };
         self.ui.focus_context = context;
         if self.ui.active_tab.is_contextual() && !context.tabs().contains(&self.ui.active_tab) {
             self.ui.active_tab = RibbonTabId::Home;
@@ -2746,6 +3049,13 @@ impl StudioApp {
             .flatten()
             .map_or_else(String::new, |n| plain(&n.body));
         let comments = deck.comments(slide_id).unwrap_or_default();
+        let animations = deck.slide_animations(slide_id).unwrap_or_default();
+        let hidden_shapes = deck
+            .slides()
+            .iter()
+            .find(|s| s.slide_id == slide_id)
+            .map(|s| crate::render::hidden_shape_ids(deck, &s.part_path))
+            .unwrap_or_default();
         self.active_slide = Some(ActiveSlideCache {
             key,
             text_states: text_states_for(&shapes, &ids),
@@ -2753,6 +3063,8 @@ impl StudioApp {
             notes,
             comments,
             sel_key: ids,
+            animations,
+            hidden_shapes,
         });
     }
 
@@ -2929,6 +3241,11 @@ impl StudioApp {
                 };
                 self.apply_labeled_edits(&[edit], label, None)?;
             }
+            SectionAdd | SectionRename | ShapeRename | MasterRename => {
+                selection_pane::submit_dialog(self, &state)?
+            }
+            MergeDeck | DiffDeck | SplitDeck | Preferences | ThemeVariant | AnimationEdit
+            | CustomShows => theme_prefs::submit_dialog(self, &state)?,
             _ => popovers::apply_dialog(self, state, secondary)?,
         }
         Ok(())
@@ -4291,7 +4608,7 @@ mod tests {
         let EditMode::Palette(palette) = &app.ui.edit_mode else {
             panic!("palette expected")
         };
-        assert_eq!(palette.entries.len(), 131);
+        assert_eq!(palette.entries.len(), 175);
         assert_eq!(palette.entries.len(), actions::ACTIONS.len());
         for (index, a) in actions::ACTIONS.iter().enumerate() {
             assert_eq!(a.id as usize, index);
@@ -4671,6 +4988,95 @@ mod tests {
             .count();
         assert!(dispatched > 0, "narrow ribbon should have overflow items");
         assert_eq!(rendered, dispatched);
+        Ok(())
+    }
+
+    #[test]
+    fn ui_deadline_sleeps_when_idle_and_wakes_for_slideshow_timers() -> Result<()> {
+        fn show(app: &mut StudioApp) -> &mut SlideshowState {
+            app.ui.slideshow.as_mut().unwrap()
+        }
+        let ms = Duration::from_millis;
+        let at = |app: &StudioApp, now: Instant| next_ui_deadline(now, app, None, None);
+        let mut app = StudioApp::blank(false, true)?;
+        let now = Instant::now();
+        assert_eq!(at(&app, now), None);
+        let frame = Some(now + ms(5));
+        assert_eq!(next_ui_deadline(now, &app, frame, None), frame);
+        app.start_slideshow(false);
+        assert_eq!(at(&app, now), None);
+        // A transition repaints about 60 times a second until it ends.
+        show(&mut app).transition_started = Some(now);
+        show(&mut app).transition_dur_ms = 500;
+        assert_eq!(at(&app, now), Some(now + ms(16)));
+        assert_eq!(at(&app, now + ms(600)), None);
+        show(&mut app).transition_started = None;
+        show(&mut app).anim_due = Some(now + ms(300));
+        assert_eq!(at(&app, now), Some(now + ms(300)));
+        show(&mut app).anim_due = None;
+        // Automatic advance waits out a blank screen, a paused timer and the grid.
+        show(&mut app).slide_entered_at = now;
+        show(&mut app).advance_ms = Some(2000);
+        assert_eq!(at(&app, now), Some(now + ms(2000)));
+        show(&mut app).blackout = true;
+        assert_eq!(at(&app, now), None);
+        show(&mut app).blackout = false;
+        show(&mut app).timer_paused = true;
+        assert_eq!(at(&app, now), None);
+        show(&mut app).timer_paused = false;
+        show(&mut app).grid_open = true;
+        assert_eq!(at(&app, now), None);
+        show(&mut app).grid_open = false;
+        show(&mut app).advance_ms = None;
+        // The presenter clock wakes on its next whole second.
+        let s = show(&mut app);
+        s.presenter_hud = true;
+        s.timer_accum_ms = 250;
+        s.timer_resumed_at = Some(now);
+        assert_eq!(at(&app, now), Some(now + ms(750)));
+        show(&mut app).timer_paused = true;
+        assert_eq!(at(&app, now), None);
+        Ok(())
+    }
+
+    #[test]
+    fn shape_attribute_patches_hide_rename_undo_and_respect_read_only() -> Result<()> {
+        let mut app = StudioApp::blank(false, false)?;
+        app.perform_action(InsertRect);
+        let id = app.ui.selected_shape_id.context("inserted shape")?;
+        let (slide_id, part) = {
+            let s = &app.session.deck().slides()[0];
+            (s.slide_id, s.part_path.clone())
+        };
+        let name = |app: &StudioApp| -> Result<String> {
+            let shapes = app.session.deck().shapes(slide_id)?;
+            Ok(shapes
+                .into_iter()
+                .find(|s| s.id == id)
+                .context("shape")?
+                .name)
+        };
+        let hidden = |app: &StudioApp| crate::render::hidden_shape_ids(app.session.deck(), &part);
+        let before = name(&app)?;
+        let hide = [("hidden", Some("1")), ("name", Some("Hidden box"))];
+        assert!(app
+            .patch_shape_attrs(&part, id + 100, &hide, "Hide")
+            .is_err());
+        assert!(app.patch_shape_attrs(&part, id, &hide, "Hide")?);
+        assert_eq!(hidden(&app), BTreeSet::from([id]));
+        assert_eq!(name(&app)?, "Hidden box");
+        assert_eq!(app.session.undo_label(), Some("Hide"));
+        assert!(app.dirty);
+        app.perform_action(Undo);
+        assert!(hidden(&app).is_empty());
+        assert_eq!(name(&app)?, before);
+        app.perform_action(Redo);
+        assert!(app.patch_shape_attrs(&part, id, &[("hidden", None)], "Show")?);
+        assert!(hidden(&app).is_empty());
+        assert_eq!(name(&app)?, "Hidden box");
+        app.read_only = true;
+        assert!(app.patch_shape_attrs(&part, id, &hide, "Hide").is_err());
+        assert!(hidden(&app).is_empty());
         Ok(())
     }
 }

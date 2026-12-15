@@ -815,6 +815,9 @@ pub fn action(kind: DrawerKind) -> ActionId {
         DrawerKind::Review => ActionId::ToggleReviewDrawer,
         DrawerKind::Audit => ActionId::ToggleAuditDrawer,
         DrawerKind::Format => ActionId::ToggleFormatDrawer,
+        DrawerKind::Selection => ActionId::ToggleSelectionPane,
+        DrawerKind::Transitions => ActionId::ToggleTransitionsDrawer,
+        DrawerKind::Animations => ActionId::ToggleAnimationsDrawer,
     }
 }
 
@@ -892,7 +895,7 @@ fn list(view: &StudioFrameView<'_>, width: u16) -> List {
             }
             (String::new(), rows)
         }
-        DrawerKind::Format => unreachable!(),
+        _ => unreachable!(),
     };
     List {
         summary,

@@ -2,8 +2,8 @@
 use super::{
     actions,
     dialogs::{self, DialogOutcome},
-    slideshow, ActionId, DirtySlots, DrawerKind, EditMode, FormatPainterMode, RibbonPopover,
-    RibbonTabId, StudioApp, StudioHit,
+    selection_pane, slideshow, theme_prefs, ActionId, DirtySlots, DrawerKind, EditMode,
+    FormatPainterMode, RibbonPopover, RibbonTabId, StudioApp, StudioHit, ViewMode,
 };
 use bitefoundry_pptx::PptxEdit;
 use bitefoundry_tui_chrome::{is_actionable_key, PaletteOutcome};
@@ -54,7 +54,19 @@ fn hit_slot(app: &StudioApp, hit: StudioHit) -> DirtySlots {
         | CanvasCommentPin(_) | CanvasScrollbarH | CanvasScrollbarV => DirtySlots::CANVAS,
         NotesDivider | NotesArea | NotesSave => DirtySlots::NOTES,
         StatusPlay | StatusZoomOut | StatusZoomIn | StatusZoomFit | StatusLang | StatusTheme
-        | StatusLayout | StatusZoomSlider => DirtySlots::STATUS,
+        | StatusLayout | StatusZoomSlider | StatusMouseCapture | StatusViewMode(_) => {
+            DirtySlots::STATUS
+        }
+        SorterSlide(_) | SorterSection(_) | RulerH | RulerV | GuideLineH(_) | GuideLineV(_)
+        | FocusExit | MediaPlay(_) | TextShapeHandle(..) | TextShapeRotate(_) => DirtySlots::CANVAS,
+        SectionHeader(_) | SectionToggle(_) => DirtySlots::LEFT | DirtySlots::CANVAS,
+        MasterPart(_) => DirtySlots::LEFT,
+        SelectionRow(_) | SelectionEye(_) | SelectionLock(_) | SelectionRename(_)
+        | SelectionMoveUp(_) | SelectionMoveDown(_) | TransitionPreset(_) | TransitionField(_)
+        | TransitionApplyAll | AnimationRow(_) | AnimationAdd | AnimationEdit(_)
+        | AnimationDelete(_) | AnimationUp(_) | AnimationDown(_) => DirtySlots::RIGHT_DRAWER,
+        ThemePickerRow(_) | ThemePickerBackdrop | PresenterTimerToggle | PresenterTimerReset
+        | PresenterGridCell(_) => DirtySlots::OVERLAY,
         RightDrawerDivider | FormatField(_) | FormatToggle(_) | AuditQuickFix(_)
         | CommentEdit(_) | CommentFilterToggle | CommentScopeToggle | CommentAuthorEdit
         | FileBrowserEntry(_) | FileBrowserUp | FileRecent(_) => DirtySlots::RIGHT_DRAWER,
@@ -261,6 +273,13 @@ fn route(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome {
             _ => Ignored,
         };
     }
+    if matches!(app.ui.edit_mode, EditMode::ThemePicker) {
+        return match ev {
+            Event::Key(k) => theme_prefs::handle_theme_picker_key(app, k),
+            Event::Mouse(m) => theme_prefs::handle_theme_picker_mouse(app, m, area),
+            _ => Ignored,
+        };
+    }
     if let EditMode::Dialog(state) = &mut app.ui.edit_mode {
         return match dialogs::handle_dialog_event(state, &mut app.editor, &ev, &app.hits) {
             DialogOutcome::Ignored => Ignored,
@@ -279,6 +298,15 @@ fn route(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome {
             Event::Mouse(m) => mouse(app, m),
             _ => Ignored,
         };
+    }
+    // Esc leaves Focus once nothing else is open.
+    if matches!(ev, Event::Key(k) if k.code == KeyCode::Esc)
+        && app.ui.view_mode == ViewMode::Focus
+        && matches!(app.ui.edit_mode, EditMode::Normal)
+        && app.manip.text_draft.is_none()
+    {
+        app.set_view_mode(ViewMode::Normal);
+        return Base;
     }
     let inline = matches!(app.ui.edit_mode, EditMode::InlineText { .. });
     if let Event::Mouse(m) = ev {
@@ -320,6 +348,10 @@ fn route(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome {
         && (matches!(ev,Event::Key(k) if k.code != KeyCode::Esc) || matches!(ev, Event::Paste(_)));
     let result = match drawer {
         Some(DrawerKind::Format) => super::format_drawer::handle_event(app, &ev),
+        Some(DrawerKind::Selection) if app.drawer_focus => match ev {
+            Event::Key(k) => Some(selection_pane::handle_key(app, k)).filter(|o| *o != Ignored),
+            _ => None,
+        },
         Some(_) if editing_canvas => None,
         _ => super::review_drawer::handle_event(app, &ev),
     };
@@ -390,8 +422,8 @@ fn key(app: &mut StudioApp, k: KeyEvent) -> InputOutcome {
             _ => return Ignored,
         },
         EditMode::Export(_) => return super::export_dialog::key(app, k),
-        // Routed to the dialog before this point.
-        EditMode::Dialog(_) => return Ignored,
+        // Routed to the dialog and the theme picker before this point.
+        EditMode::Dialog(_) | EditMode::ThemePicker => return Ignored,
         EditMode::Help => match k.code {
             Esc | F(1) | Char('q' | 'Q') => app.cancel_inline_edit(),
             Up | Down | PageUp | PageDown => {
@@ -511,6 +543,7 @@ fn shortcut(app: &mut StudioApp, k: KeyEvent) -> InputOutcome {
             F(5) => PlayFromStart,
             F(8) => ToggleLang,
             F(9) => ToggleKeyTips,
+            F(10) if k.modifiers.contains(KeyModifiers::ALT) => ToggleSelectionPane,
             F(10) => ReloadDeck,
             F(12) => SaveAs,
             Tab | BackTab => {
@@ -842,6 +875,19 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> InputOutcome {
         StatusTheme => app.perform_action(ActionId::ToggleTheme),
         StatusBadgeReload => app.perform_action(ActionId::ReloadDeck),
         MiniToolbarAction(id) => app.perform_action(id),
+        SelectionRow(_) | SelectionEye(_) | SelectionLock(_) | SelectionRename(_)
+        | SelectionMoveUp(_) | SelectionMoveDown(_) | SorterSlide(_) | SorterSection(_)
+        | SectionHeader(_) | SectionToggle(_) | MasterPart(_) => {
+            return selection_pane::handle_hit(app, hit)
+        }
+        TransitionPreset(_) | TransitionField(_) | TransitionApplyAll | AnimationRow(_)
+        | AnimationAdd | AnimationEdit(_) | AnimationDelete(_) | AnimationUp(_)
+        | AnimationDown(_) | ThemePickerRow(_) | ThemePickerBackdrop | MediaPlay(_) => {
+            return theme_prefs::handle_hit(app, hit)
+        }
+        FocusExit => app.set_view_mode(ViewMode::Normal),
+        StatusViewMode(mode) => app.set_view_mode(mode),
+        StatusMouseCapture => app.perform_action(ActionId::ToggleMouseCapture),
         StatusZoomSlider => {
             if let Some(r) = app.hits.find_rect(|h| *h == StatusZoomSlider) {
                 app.ui.zoom = super::chrome::zoom_from_slider(r, pos.x);

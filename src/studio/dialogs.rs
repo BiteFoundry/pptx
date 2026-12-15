@@ -41,6 +41,17 @@ pub enum DialogKind {
     /// Size, position and rotation of the selected shape (F4).
     ShapeGeometry,
     Custom(&'static str),
+    MergeDeck,
+    DiffDeck,
+    SplitDeck,
+    Preferences,
+    ThemeVariant,
+    SectionAdd,
+    SectionRename,
+    ShapeRename,
+    MasterRename,
+    AnimationEdit,
+    CustomShows,
 }
 
 #[derive(Debug, Clone)]

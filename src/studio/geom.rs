@@ -9,12 +9,14 @@ use crate::{
 };
 use bitefoundry_media::TerminalImageProtocol;
 use bitefoundry_pixel_ui::StudioPalette;
-use bitefoundry_pptx::{CommentEntry, PptxDeck, ShapeNode, TextStyle, Transform2D};
-use bitefoundry_theme::{BrandAccent, SemanticStyles};
+use bitefoundry_pptx::{AnimationNode, CommentEntry, PptxDeck, ShapeNode, TextStyle, Transform2D};
+use bitefoundry_theme::{BrandAccent, SemanticStyles, ThemePickerState};
 use bitefoundry_tui_chrome::{ConfirmSpec, Editor, PaletteState, ToastLevel};
 use bitefoundry_tui_mouse::{DragDropState, PaneDividerDrag};
 use ratatui::{layout::Rect, style::Color::Rgb};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -46,6 +48,45 @@ pub enum DrawerKind {
     Review,
     Audit,
     Format,
+    Selection,
+    Transitions,
+    Animations,
+}
+
+/// What the editing area shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ViewMode {
+    #[default]
+    Normal,
+    SlideSorter,
+    SlideMaster,
+    /// The slide alone, without chrome.
+    Focus,
+}
+
+/// The pen of the Draw tab and the slideshow ink.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DrawTool {
+    #[default]
+    Select,
+    Pen,
+    Highlighter,
+    Eraser,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RulerUnit {
+    #[default]
+    Cm,
+    Inch,
+}
+
+/// A slideshow ink stroke in normalized slide coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InkAnnotStroke {
+    pub points_norm: Vec<[f32; 2]>,
+    pub color: [u8; 4],
+    pub width_px: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,7 +129,7 @@ pub struct RightDrawerState {
     pub selected: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ResizeHandle {
     NW,
     N,
@@ -121,6 +162,14 @@ pub enum DragKind {
     Pan,
     /// Table shape id and the anchor cell.
     TableCellSelect(u32, usize, usize),
+    /// Index into `guides_h_pt` or `guides_v_pt`.
+    GuideH(usize),
+    GuideV(usize),
+    /// A guide pulled out of a ruler.
+    NewGuideH,
+    NewGuideV,
+    DrawInk,
+    SorterReorder(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -210,6 +259,8 @@ pub enum EditMode {
     Help,
     /// A structured form from [`super::dialogs`].
     Dialog(Box<DialogState>),
+    /// The app theme list; its state is `StudioApp::theme_picker`.
+    ThemePicker,
 }
 
 /// A table cell range: table shape id, anchor (row, column) and focus (row, column).
@@ -320,6 +371,29 @@ pub struct SlideshowState {
     pub started_at: Instant,
     pub jump_digits: String,
     pub overlay_dirty: bool,
+    pub timer_paused: bool,
+    /// Presenter time before `timer_resumed_at`.
+    pub timer_accum_ms: u64,
+    pub timer_resumed_at: Option<Instant>,
+    pub notes_scroll: usize,
+    pub grid_open: bool,
+    pub grid_selected: usize,
+    pub help_open: bool,
+    pub ink_tool: DrawTool,
+    /// Ink per slide id, dropped when the show ends.
+    pub ink_strokes: BTreeMap<u32, Vec<InkAnnotStroke>>,
+    /// Click groups shown so far; 0 is the slide before its first click.
+    pub build_step: usize,
+    pub anim_due: Option<Instant>,
+    pub transition_kind: Option<String>,
+    pub transition_dir: Option<String>,
+    pub transition_started: Option<Instant>,
+    pub transition_dur_ms: u32,
+    pub slide_entered_at: Instant,
+    pub advance_ms: Option<u32>,
+    pub advance_on_click: bool,
+    pub custom_show_slides: Option<Vec<u32>>,
+    pub custom_show_name: Option<String>,
 }
 
 impl Default for SlideshowState {
@@ -334,6 +408,26 @@ impl Default for SlideshowState {
             started_at: Instant::now(),
             jump_digits: String::new(),
             overlay_dirty: true,
+            timer_paused: false,
+            timer_accum_ms: 0,
+            timer_resumed_at: None,
+            notes_scroll: 0,
+            grid_open: false,
+            grid_selected: 0,
+            help_open: false,
+            ink_tool: DrawTool::Select,
+            ink_strokes: BTreeMap::new(),
+            build_step: 0,
+            anim_due: None,
+            transition_kind: None,
+            transition_dir: None,
+            transition_started: None,
+            transition_dur_ms: 0,
+            slide_entered_at: Instant::now(),
+            advance_ms: None,
+            advance_on_click: true,
+            custom_show_slides: None,
+            custom_show_name: None,
         }
     }
 }
@@ -397,6 +491,34 @@ pub struct StudioUiState {
     pub format_focus: usize,
     pub format_editing: bool,
     pub format_draft: String,
+    pub view_mode: ViewMode,
+    /// The master or layout part the master view edits.
+    pub master_part: Option<String>,
+    pub master_scroll: usize,
+    /// Extra slides selected in the filmstrip or the sorter.
+    pub selected_slide_ids: BTreeSet<u32>,
+    pub collapsed_sections: BTreeSet<String>,
+    pub sorter_scroll: usize,
+    pub show_rulers: bool,
+    pub show_gridlines: bool,
+    pub show_guides: bool,
+    pub guides_h_pt: Vec<f32>,
+    pub guides_v_pt: Vec<f32>,
+    pub draw_tool: DrawTool,
+    pub draw_color: [u8; 3],
+    pub draw_width_pt: f32,
+    /// The stroke being drawn, in slide points.
+    pub draw_draft_pt: Vec<[f32; 2]>,
+    pub selection_selected: usize,
+    pub selection_scroll: usize,
+    pub selection_expanded: BTreeSet<u32>,
+    pub anim_selected: usize,
+    pub anim_scroll: usize,
+    pub transition_selected: usize,
+    /// A built-in app theme id; `dark` follows it.
+    pub theme_id: String,
+    pub ruler_unit: RulerUnit,
+    pub mouse_capture: bool,
 }
 
 impl Default for StudioUiState {
@@ -453,6 +575,30 @@ impl Default for StudioUiState {
             format_focus: 0,
             format_editing: false,
             format_draft: String::new(),
+            view_mode: ViewMode::Normal,
+            master_part: None,
+            master_scroll: 0,
+            selected_slide_ids: BTreeSet::new(),
+            collapsed_sections: BTreeSet::new(),
+            sorter_scroll: 0,
+            show_rulers: false,
+            show_gridlines: false,
+            show_guides: false,
+            guides_h_pt: vec![],
+            guides_v_pt: vec![],
+            draw_tool: DrawTool::Select,
+            draw_color: [0xC0, 0x00, 0x00],
+            draw_width_pt: 2.,
+            draw_draft_pt: vec![],
+            selection_selected: 0,
+            selection_scroll: 0,
+            selection_expanded: BTreeSet::new(),
+            anim_selected: 0,
+            anim_scroll: 0,
+            transition_selected: 0,
+            theme_id: "editorial-dark".into(),
+            ruler_unit: RulerUnit::Cm,
+            mouse_capture: true,
         }
     }
 }
@@ -614,6 +760,41 @@ pub enum StudioHit {
     FileBrowserUp,
     FileRecent(usize),
     FormatToggle(usize),
+    SorterSlide(u32),
+    SorterSection(usize),
+    SectionHeader(usize),
+    SectionToggle(usize),
+    MasterPart(usize),
+    RulerH,
+    RulerV,
+    GuideLineH(usize),
+    GuideLineV(usize),
+    FocusExit,
+    SelectionRow(usize),
+    SelectionEye(u32),
+    SelectionLock(u32),
+    SelectionRename(u32),
+    SelectionMoveUp(u32),
+    SelectionMoveDown(u32),
+    TransitionPreset(usize),
+    TransitionField(usize),
+    TransitionApplyAll,
+    AnimationRow(usize),
+    AnimationAdd,
+    AnimationEdit(u32),
+    AnimationDelete(u32),
+    AnimationUp(u32),
+    AnimationDown(u32),
+    ThemePickerRow(usize),
+    ThemePickerBackdrop,
+    MediaPlay(u32),
+    TextShapeHandle(u32, ResizeHandle),
+    TextShapeRotate(u32),
+    PresenterTimerToggle,
+    PresenterTimerReset,
+    PresenterGridCell(usize),
+    StatusMouseCapture,
+    StatusViewMode(ViewMode),
 }
 
 pub struct StudioFrameView<'a> {
@@ -664,6 +845,15 @@ pub struct StudioFrameView<'a> {
     pub(crate) active_comments: Option<&'a [CommentEntry]>,
     pub(crate) draw_inline_strip: bool,
     pub(crate) f6_locked: bool,
+    pub active_animations: &'a [AnimationNode],
+    pub active_hidden_shapes: &'a BTreeSet<u32>,
+    /// The master or layout part and its shapes, in the master view only.
+    pub master_scene: Option<&'a SlideScene>,
+    pub master_shapes: Option<&'a [ShapeNode]>,
+    pub theme_picker: Option<&'a ThemePickerState>,
+    pub(crate) master_epoch: u64,
+    #[allow(dead_code)] // Stage 3B-1
+    pub(crate) theme_hash: u64,
 }
 
 impl StudioFrameView<'_> {
@@ -673,6 +863,25 @@ impl StudioFrameView<'_> {
             .copied()
             .unwrap_or(self.slide_epoch_base)
     }
+
+    pub(crate) fn master_part_hash(&self) -> u64 {
+        hash_of(&self.ui.master_part)
+    }
+
+    pub(crate) fn hidden_hash(&self) -> u64 {
+        hash_of(self.active_hidden_shapes)
+    }
+
+    pub(crate) fn build_step(&self) -> usize {
+        self.ui.slideshow.as_ref().map_or(0, |s| s.build_step)
+    }
+}
+
+/// A stable in-process hash for cache keys.
+pub(super) fn hash_of(value: &impl Hash) -> u64 {
+    let mut h = DefaultHasher::new();
+    value.hash(&mut h);
+    h.finish()
 }
 
 /// Screen slots a paint must redraw: bits 0..=6 follow the `SLOT_*` regions.
@@ -734,6 +943,12 @@ pub(super) struct PaintKey {
     pub(super) no_color: bool,
     pub(super) slideshow: bool,
     pub(super) layout: StudioLayout,
+    pub(super) view_mode: ViewMode,
+    pub(super) theme_hash: u64,
+    pub(super) show_rulers: bool,
+    pub(super) show_gridlines: bool,
+    pub(super) show_guides: bool,
+    pub(super) master_part_hash: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -747,6 +962,11 @@ pub(super) struct CanvasCacheKey {
     pub(super) dst_bits: [u32; 4],
     pub(super) canvas_px: [u32; 2],
     pub(super) clip_px: [i32; 4],
+    pub(super) view_mode: ViewMode,
+    pub(super) master_part_hash: u64,
+    pub(super) master_epoch: u64,
+    pub(super) hidden_hash: u64,
+    pub(super) build_step: usize,
 }
 
 #[derive(Default)]
