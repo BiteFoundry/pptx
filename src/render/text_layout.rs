@@ -191,35 +191,62 @@ fn eot_font(b: &[u8]) -> std::result::Result<Vec<u8>, EmbeddedFontStatus> {
 /// Add the faces of `p:embeddedFontLst` to `db`, and say what became of each. A
 /// family `db` already has is left alone, so installed fonts and earlier loads win.
 pub fn load_embedded_fonts(deck: &PptxDeck, db: &mut fontdb::Database) -> Vec<EmbeddedFontReport> {
+    let fonts = deck.embedded_fonts().unwrap_or_default();
+    let reports = embedded_fonts(deck, fonts, db, false);
+    reports.into_iter().map(|(report, _)| report).collect()
+}
+
+/// [`load_embedded_fonts`], also decoding the faces of families `db` has, with
+/// each face's decode error.
+#[allow(dead_code)] // Stage 3C
+pub(crate) fn load_and_inspect_embedded_fonts(
+    deck: &PptxDeck,
+    db: &mut fontdb::Database,
+) -> Vec<(EmbeddedFontReport, Option<EmbeddedFontStatus>)> {
+    embedded_fonts(deck, deck.embedded_fonts().unwrap_or_default(), db, true)
+}
+
+/// Faces of `p:embeddedFontLst` the font system can read, loaded once per font
+/// system. The font system keeps its caches when the deck embeds none.
+pub(super) fn register_embedded_fonts(deck: &PptxDeck, fonts: &mut FontSystem) {
+    let list = deck.embedded_fonts().unwrap_or_default();
+    if !list.is_empty() {
+        embedded_fonts(deck, list, fonts.db_mut(), false);
+    }
+}
+
+fn embedded_fonts(
+    deck: &PptxDeck,
+    fonts: Vec<EmbeddedFont>,
+    db: &mut fontdb::Database,
+    inspect: bool,
+) -> Vec<(EmbeddedFontReport, Option<EmbeddedFontStatus>)> {
     let mut out = vec![];
-    for font in deck.embedded_fonts().unwrap_or_default() {
-        if font.typeface.is_empty() {
-            continue;
-        }
+    for font in fonts.into_iter().filter(|f| !f.typeface.is_empty()) {
         let known = db
             .faces()
             .any(|f| f.families.iter().any(|(name, _)| *name == font.typeface));
         for face in &font.faces {
-            let status = if known {
-                EmbeddedFontStatus::AlreadyAvailable
-            } else {
-                match deck
-                    .embedded_font_data(face)
+            let decoded = (inspect || !known).then(|| {
+                deck.embedded_font_data(face)
                     .map_err(|_| EmbeddedFontStatus::Unrecognized)
                     .and_then(|d| decode_embedded_font(&d))
-                {
-                    Ok((container, bytes)) => {
-                        db.load_font_data(bytes);
-                        EmbeddedFontStatus::Loaded(container)
-                    }
-                    Err(status) => status,
+            });
+            let err = decoded.as_ref().and_then(|d| d.as_ref().err().cloned());
+            let status = match decoded {
+                Some(Ok((container, bytes))) if !known => {
+                    db.load_font_data(bytes);
+                    EmbeddedFontStatus::Loaded(container)
                 }
+                Some(Err(status)) if !known => status,
+                _ => EmbeddedFontStatus::AlreadyAvailable,
             };
-            out.push(EmbeddedFontReport {
+            let report = EmbeddedFontReport {
                 typeface: font.typeface.clone(),
                 part_path: face.part_path.clone(),
                 status,
-            });
+            };
+            out.push((report, err));
         }
     }
     out
@@ -277,15 +304,13 @@ fn extent(
 /// and CJK punctuation follow the run language.
 pub fn script(ch: char, lang: Option<&str>) -> Option<&'static str> {
     let han = || {
-        let lang = lang.unwrap_or_default().to_ascii_lowercase();
-        if lang.starts_with("ja") {
+        let s = lang.unwrap_or_default();
+        let is = |p: &str| s.get(..p.len()).is_some_and(|l| l.eq_ignore_ascii_case(p));
+        if is("ja") {
             "Jpan"
-        } else if lang.starts_with("ko") {
+        } else if is("ko") {
             "Hang"
-        } else if ["zh-tw", "zh-hk", "zh-mo", "zh-hant"]
-            .iter()
-            .any(|p| lang.starts_with(p))
-        {
+        } else if ["zh-tw", "zh-hk", "zh-mo", "zh-hant"].iter().any(|p| is(p)) {
             "Hant"
         } else {
             "Hans"
@@ -1154,6 +1179,8 @@ struct Frame {
     transform: SceneAffine,
     /// Upright vertical text, its columns from the right.
     stacked: Option<bool>,
+    /// Build what paints, not only the measure.
+    paint: bool,
 }
 
 impl<'b> Builder<'b> {
@@ -1375,12 +1402,6 @@ impl<'b> Builder<'b> {
         }
     }
 
-    /// Faces of `p:embeddedFontLst` the font system can read, loaded once per font
-    /// system. Families installed on the system take precedence.
-    pub(super) fn register_embedded_fonts(&mut self) {
-        load_embedded_fonts(self.deck, self.fonts.db_mut());
-    }
-
     /// Paint a text body. `style` sits between the paragraph and its list level:
     /// a table cell's text style, or a shape's `a:fontRef`.
     pub(super) fn text(
@@ -1392,7 +1413,7 @@ impl<'b> Builder<'b> {
         style: Option<&TextStyle>,
         in_table: bool,
     ) {
-        let Some(l) = self.layout(shape_id, body, rect, transform, style, in_table) else {
+        let Some(l) = self.layout(shape_id, body, rect, Some(transform), style, in_table) else {
             return;
         };
         let m = l.measure;
@@ -1434,25 +1455,19 @@ impl<'b> Builder<'b> {
         style: Option<&TextStyle>,
         in_table: bool,
     ) -> TextBoxMeasure {
-        self.layout(
-            shape_id,
-            body,
-            rect,
-            [1., 0., 0., 1., 0., 0.],
-            style,
-            in_table,
-        )
-        .map(|l| l.measure)
-        .unwrap_or_default()
+        self.layout(shape_id, body, rect, None, style, in_table)
+            .map(|l| l.measure)
+            .unwrap_or_default()
     }
 
-    /// Insets, vertical text, `bodyPr@rot` and autofit around [Self::lay].
+    /// Insets, vertical text, `bodyPr@rot` and autofit around [Self::lay]. Without a
+    /// transform only the measure is built.
     fn layout(
         &mut self,
         shape_id: u32,
         body: &TextBody,
         [x, y, w, h]: [f32; 4],
-        transform: SceneAffine,
+        transform: Option<SceneAffine>,
         cell: Option<&TextStyle>,
         in_table: bool,
     ) -> Option<TextLayout> {
@@ -1505,19 +1520,23 @@ impl<'b> Builder<'b> {
             ),
             _ => (1., 1.),
         };
+        let paint = transform.is_some();
+        let transform = transform.unwrap_or([1., 0., 0., 1., 0., 0.]);
         let mut frame = Frame {
             area,
             scale,
             reduction,
             transform: rot.map_or(transform, |r| concat(transform, r)),
             stacked,
+            paint,
         };
         let mut l = self.lay(shape_id, body, cell, in_table, &frame);
         // normAutofit: the largest scale below the saved one that fits. A box
         // nothing legible fits keeps its saved scale and reports the overflow.
+        // Trials only measure; the chosen scale paints once.
         if l.measure.overflow && matches!(props.autofit, Some(AutofitMode::Normal { .. })) {
             let (mut lo, mut hi) = (MIN_AUTOFIT.min(scale), scale);
-            frame.scale = lo;
+            (frame.scale, frame.paint) = (lo, false);
             let smallest = self.lay(shape_id, body, cell, in_table, &frame);
             if !smallest.measure.overflow {
                 l = smallest;
@@ -1529,6 +1548,10 @@ impl<'b> Builder<'b> {
                     } else {
                         (lo, l) = (frame.scale, next);
                     }
+                }
+                if paint {
+                    (frame.scale, frame.paint) = (lo, true);
+                    l = self.lay(shape_id, body, cell, in_table, &frame);
                 }
             }
         }
@@ -1550,7 +1573,10 @@ impl<'b> Builder<'b> {
             reduction,
             transform,
             stacked,
+            paint: draw,
         } = frame;
+        // Upright vertical text measures its painted runs.
+        let draw = draw || stacked.is_some();
         let props = &body.props;
         // Slide shape IDs say nothing about decorations from other parts, and
         // table cells take no placeholder lists.
@@ -1854,6 +1880,7 @@ impl<'b> Builder<'b> {
                 for glyphs in line
                     .glyphs
                     .chunk_by(|a, b| a.metadata == b.metadata && a.font_id == b.font_id)
+                    .filter(|_| draw)
                 {
                     let g0 = &glyphs[0];
                     let span = &spans[g0.metadata];
@@ -1944,7 +1971,7 @@ impl<'b> Builder<'b> {
                     }
                     paint.runs.push(run);
                 }
-                if li == 0 {
+                if li == 0 && draw {
                     if let Some((text, glyphs, width, size, color, blip)) = &bullet {
                         let x = match spacer_x {
                             Some(x) if !from_start => x,
@@ -2121,5 +2148,71 @@ mod tests {
         assert_eq!(autonum("alphaLcParenR", 27, None), "aa)");
         assert_eq!(autonum("romanUcPeriod", 14, None), "XIV.");
         assert_eq!(autonum("arabicParenBoth", 4, None), "(4)");
+    }
+
+    #[test]
+    fn han_script_follows_the_language_in_any_case() {
+        let cases = [
+            (Some("JA-jp"), "Jpan"),
+            (Some("ko-KR"), "Hang"),
+            (Some("zh-Hant"), "Hant"),
+            (Some("ZH-tw"), "Hant"),
+            (Some("zh-CN"), "Hans"),
+            (Some("j"), "Hans"),
+            (None, "Hans"),
+        ];
+        for (lang, want) in cases {
+            assert_eq!(script('漢', lang), Some(want), "{lang:?}");
+        }
+    }
+
+    #[test]
+    fn inspecting_reports_decode_errors_of_known_families() {
+        const FAMILY: &str = "Inspect Probe";
+        const PRESENTATION: &str = "ppt/presentation.xml";
+        const REL_FONT: &str =
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/font";
+        let d = super::super::scene::tests::deck("", |w| {
+            w.stage("ppt/fonts/font1.fntdata", b"not a font".to_vec());
+            w.ensure_ct_override("ppt/fonts/font1.fntdata", "application/x-fontdata")
+                .unwrap();
+            let rid = w
+                .ensure_rel(PRESENTATION, REL_FONT, "fonts/font1.fntdata", false)
+                .unwrap();
+            let mut xml = w.read_utf8(PRESENTATION).unwrap();
+            let at = xml.find("<p:notesSz").unwrap();
+            let end = at + xml[at..].find("/>").unwrap() + 2;
+            let list = format!(
+                r#"<p:embeddedFontLst><p:embeddedFont><p:font typeface="{FAMILY}"/><p:regular r:id="{rid}"/></p:embeddedFont></p:embeddedFontLst>"#
+            );
+            xml.insert_str(end, &list);
+            w.stage(PRESENTATION, xml);
+        });
+        let unrecognized = Some(EmbeddedFontStatus::Unrecognized);
+        let mut db = fontdb::Database::new();
+        let found = load_and_inspect_embedded_fonts(&d, &mut db);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            (&found[0].0.status, &found[0].1),
+            (&EmbeddedFontStatus::Unrecognized, &unrecognized)
+        );
+        db.push_face_info(fontdb::FaceInfo {
+            id: fontdb::ID::dummy(),
+            source: fontdb::Source::Binary(std::sync::Arc::new(Vec::<u8>::new())),
+            index: 0,
+            families: vec![(FAMILY.into(), fontdb::Language::English_UnitedStates)],
+            post_script_name: String::new(),
+            style: fontdb::Style::Normal,
+            weight: fontdb::Weight::NORMAL,
+            stretch: fontdb::Stretch::Normal,
+            monospaced: false,
+        });
+        let found = load_and_inspect_embedded_fonts(&d, &mut db);
+        let available = EmbeddedFontStatus::AlreadyAvailable;
+        assert_eq!(
+            (&found[0].0.status, &found[0].1),
+            (&available, &unrecognized)
+        );
+        assert_eq!(load_embedded_fonts(&d, &mut db)[0].status, available);
     }
 }

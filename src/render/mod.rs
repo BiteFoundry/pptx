@@ -21,6 +21,7 @@ use image::{ImageDecoder, ImageReader};
 use resvg::usvg;
 use std::{
     collections::VecDeque,
+    fmt::{self, Write},
     hash::{DefaultHasher, Hasher},
     io::Cursor,
     sync::{Arc, LazyLock, Mutex, PoisonError},
@@ -57,8 +58,12 @@ impl<V: Clone> Lru<V> {
         Some(value)
     }
 
-    /// The newest value stays even when it alone exceeds the budget.
+    /// The newest value stays even when it alone exceeds the budget. A value
+    /// already under `key` is replaced.
     fn insert(&mut self, key: u64, value: V, bytes: usize) -> V {
+        if let Some(pos) = self.items.iter().position(|e| e.0 == key) {
+            self.bytes -= self.items.remove(pos).map_or(0, |e| e.2);
+        }
         self.bytes += bytes;
         self.items.push_back((key, value.clone(), bytes));
         while self.bytes > self.budget && self.items.len() > 1 {
@@ -67,6 +72,11 @@ impl<V: Clone> Lru<V> {
             }
         }
         value
+    }
+
+    fn retain(&mut self, keep: impl Fn(&V) -> bool) {
+        self.items.retain(|e| keep(&e.1));
+        self.bytes = self.items.iter().map(|e| e.2).sum();
     }
 }
 
@@ -78,26 +88,61 @@ fn hash(parts: &[&[u8]]) -> u64 {
     h.finish()
 }
 
+/// Hashes the derived `Debug` text of display-list values, in which every field
+/// counts and each enum names its variant.
+struct Key(DefaultHasher);
+
+impl fmt::Write for Key {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0.write(s.as_bytes());
+        Ok(())
+    }
+}
+
+fn key(v: impl fmt::Debug) -> Key {
+    let mut k = Key(DefaultHasher::new());
+    let _ = write!(k, "{v:?}");
+    k
+}
+
+const MAX_MEDIA_ENTRIES: usize = 64;
+const MAX_MEDIA_BYTES: usize = 128 << 20;
+
+/// A filtered group's layer, its pixels per point, and its reflection with its rectangle.
+pub(crate) type FilteredLayers = (Pixmap, f32, Option<(Pixmap, [f32; 4])>);
+
+#[derive(Clone)]
+enum EffectEntry {
+    Layer(Arc<(Pixmap, [f32; 4])>),
+    Group(Arc<FilteredLayers>),
+}
+
 /// Least recently used entries are at the front. Increment the epoch on deck edits.
 pub struct MediaCache {
-    entries: VecDeque<(u64, String, MediaEntry)>,
+    /// Entries with their raw and decoded bytes, and the sum of those.
+    entries: VecDeque<(u64, String, MediaEntry, usize)>,
+    entries_bytes: usize,
     /// Rasterized SVGs by source and size.
     svgs: Lru<Arc<Pixmap>>,
     /// Parsed SVGs, so a new size skips parsing.
     trees: Lru<Arc<usvg::Tree>>,
-    /// Blurred effect layers by path, effect and scale.
-    effects: Lru<Arc<(Pixmap, [f32; 4])>>,
+    /// Blurred effect layers and filtered groups by content and scale.
+    effects: Lru<EffectEntry>,
     fontdb: Option<Arc<fontdb::Database>>,
+    /// The font generation of `fontdb`, and of the SVGs and groups drawn with it.
+    font_gen: u64,
 }
 
 impl Default for MediaCache {
     fn default() -> Self {
         Self {
             entries: VecDeque::new(),
+            entries_bytes: 0,
             svgs: Lru::new(128 << 20),
             trees: Lru::new(64 << 20),
             effects: Lru::new(64 << 20),
             fontdb: None,
+            font_gen: 0,
         }
     }
 }
@@ -120,24 +165,33 @@ impl MediaCache {
         effects: &ImageEffects,
     ) -> &MediaEntry {
         let key = effects.key(media_part);
-        let entry = if let Some(pos) = self
+        if let Some(pos) = self
             .entries
             .iter()
-            .position(|(epoch, part, _)| *epoch == deck_epoch && *part == key)
+            .position(|(epoch, part, ..)| *epoch == deck_epoch && *part == key)
         {
-            self.entries.remove(pos).unwrap()
+            let entry = self.entries.remove(pos).unwrap();
+            self.entries.push_back(entry);
         } else {
-            if self.entries.len() == 64 {
-                self.entries.pop_front();
-            }
-            let raw_bytes = Arc::new(deck.package().read_part(media_part).unwrap_or_default());
+            let bytes = deck.read_part_cached(media_part).map(|b| b.to_vec());
+            let raw_bytes = Arc::new(bytes.unwrap_or_default());
             let pixmap = decode(&raw_bytes).map(|mut p| {
                 effects.recolor(&mut p);
                 Arc::new(p)
             });
-            (deck_epoch, key, MediaEntry { raw_bytes, pixmap })
-        };
-        self.entries.push_back(entry);
+            let pixels = pixmap.as_ref().map_or(0, |p| p.data().len());
+            let bytes = raw_bytes.len().saturating_add(pixels);
+            self.entries_bytes = self.entries_bytes.saturating_add(bytes);
+            let entry = MediaEntry { raw_bytes, pixmap };
+            self.entries.push_back((deck_epoch, key, entry, bytes));
+            // The newest entry stays even when it alone is over budget.
+            while self.entries.len() > MAX_MEDIA_ENTRIES
+                || (self.entries.len() > 1 && self.entries_bytes > MAX_MEDIA_BYTES)
+            {
+                let old = self.entries.pop_front().map_or(0, |e| e.3);
+                self.entries_bytes = self.entries_bytes.saturating_sub(old);
+            }
+        }
         &self.entries.back().unwrap().2
     }
 
@@ -160,7 +214,8 @@ impl MediaCache {
                     .get_or_insert_with(|| Arc::new(fonts.db().clone()))
                     .clone();
                 let tree = Arc::new(svg_tree(svg, db)?);
-                self.trees.insert(id, tree, svg.len())
+                // A parsed tree is taken to weigh about four times its source.
+                self.trees.insert(id, tree, svg.len().saturating_mul(4))
             }
         };
         let pix = Arc::new(svg_pixmap(&tree, size)?);
@@ -175,13 +230,73 @@ impl MediaCache {
         effect: &SceneEffect,
         scale: f32,
     ) -> Option<Arc<(Pixmap, [f32; 4])>> {
-        let key = hash(&[format!("{path:?}{effect:?}{scale}").as_bytes()]);
-        if let Some(layer) = self.effects.get(key) {
+        let key = key((0u8, path, effect, scale)).0.finish();
+        if let Some(EffectEntry::Layer(layer)) = self.effects.get(key) {
             return Some(layer);
         }
         let layer = Arc::new(effect_pixmap(path, effect, scale)?);
-        let bytes = layer.0.data().len();
-        Some(self.effects.insert(key, layer, bytes))
+        let (bytes, entry) = (layer.0.data().len(), EffectEntry::Layer(layer.clone()));
+        self.effects.insert(key, entry, bytes);
+        Some(layer)
+    }
+
+    /// A filtered group's layers at `scale`, made by `make` when not kept. Groups
+    /// with ops the key leaves out are made each time.
+    pub(crate) fn filtered(
+        &mut self,
+        deck_epoch: u64,
+        op: &SceneOp,
+        scale: f32,
+        make: impl FnOnce(&mut Self) -> Option<FilteredLayers>,
+    ) -> Option<Arc<FilteredLayers>> {
+        let SceneOp::FilteredGroup {
+            rect_pt,
+            outline,
+            soft_edge_pt,
+            reflection,
+            ops,
+        } = op
+        else {
+            return None;
+        };
+        let mut k = key((1u8, deck_epoch, self.font_gen, scale, rect_pt, outline));
+        let _ = write!(k, "{:?}", (soft_edge_pt, reflection));
+        // Text and nested groups draw with fonts outside the key: made each time.
+        for op in ops {
+            let _ = match op {
+                SceneOp::DrawSvg {
+                    svg,
+                    rect_pt,
+                    src_crop,
+                    opacity,
+                } => write!(k, "{:?}", (hash(&[svg]), rect_pt, src_crop, opacity)),
+                SceneOp::DrawText { .. } | SceneOp::FilteredGroup { .. } => {
+                    return make(self).map(Arc::new);
+                }
+                _ => write!(k, "{op:?}"),
+            };
+        }
+        let key = k.0.finish();
+        if let Some(EffectEntry::Group(group)) = self.effects.get(key) {
+            return Some(group);
+        }
+        let group = Arc::new(make(self)?);
+        let bytes = group.0.data().len() + group.2.as_ref().map_or(0, |r| r.0.data().len());
+        let entry = EffectEntry::Group(group.clone());
+        self.effects.insert(key, entry, bytes);
+        Some(group)
+    }
+
+    /// Draw SVG text with `db` from font generation `font_gen` on, dropping the
+    /// SVGs and filtered groups drawn with other fonts.
+    pub(crate) fn sync_fonts(&mut self, font_gen: u64, db: impl FnOnce() -> Arc<fontdb::Database>) {
+        if self.font_gen != font_gen || self.fontdb.is_none() {
+            self.font_gen = font_gen;
+            self.fontdb = Some(db());
+            self.trees.retain(|_| false);
+            self.svgs.retain(|_| false);
+            self.effects.retain(|e| matches!(e, EffectEntry::Layer(_)));
+        }
     }
 }
 
@@ -222,11 +337,11 @@ pub fn vector_media(deck: &PptxDeck, part: &str) -> Option<Arc<[u8]>> {
     if !matches!(ext.as_str(), "svg" | "emf" | "wmf") {
         return None;
     }
-    let bytes = deck.package().read_part(part).ok()?;
+    let bytes = deck.read_part_cached(part).ok()?;
     if ext == "svg" {
-        return Some(bytes.into());
+        return Some(bytes);
     }
-    let key = hash(&[&bytes]);
+    let key = hash(&[&bytes[..]]);
     let cached = METAFILES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -285,6 +400,28 @@ pub fn svg_to_png_bytes(svg: &[u8], w: u32, h: u32) -> anyhow::Result<Vec<u8>> {
     let pix = svg_pixmap(&tree, [w, h])
         .ok_or_else(|| anyhow::anyhow!("Invalid SVG raster size {w}x{h}"))?;
     Ok(pix.encode_png()?)
+}
+
+/// An SVG parsed once and rasterized at its natural size, shrunk to fit `max_side`
+/// pixels, as a PNG with that natural size.
+#[allow(dead_code)] // Stage 3C
+pub(crate) fn svg_to_png_fitted(
+    svg: &[u8],
+    max_side: u32,
+) -> anyhow::Result<(Vec<u8>, (f64, f64))> {
+    let tree = svg_tree(svg, SYSTEM_FONTS.clone()).ok_or_else(|| anyhow::anyhow!("Invalid SVG"))?;
+    let size = tree.size();
+    let (w, h) = (f64::from(size.width()), f64::from(size.height()));
+    anyhow::ensure!(w.max(h) > 0., "SVG has no size");
+    let k = (f64::from(max_side) / w.max(h)).min(1.);
+    let [pw, ph] = [w, h].map(|v| ((v * k).round() as u32).max(1));
+    let size = format!("SVG raster size {pw}x{ph}");
+    anyhow::ensure!(
+        u64::from(pw) * u64::from(ph) <= 16_777_216,
+        "{size} exceeds 16,777,216 pixels"
+    );
+    let pix = svg_pixmap(&tree, [pw, ph]).ok_or_else(|| anyhow::anyhow!("Invalid {size}"))?;
+    Ok((pix.encode_png()?, (w, h)))
 }
 
 /// The whole image's rectangle when `crop` (in 1000ths of a percent) shows `r`.
@@ -708,4 +845,144 @@ pub fn reflection_pixmap(
     box_blur(out.data_mut(), w, h, 4, box_radius(r.blur_pt / 2., scale));
     let [x, y, rw, rh] = rect;
     Some((out, [x + r.offset[0], y + rh + r.offset[1], rw, rh]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SQUARE: [PathCmd; 4] = [
+        PathCmd::MoveTo(0., 0.),
+        PathCmd::LineTo(8., 0.),
+        PathCmd::LineTo(8., 8.),
+        PathCmd::Close,
+    ];
+
+    #[test]
+    fn lru_replaces_a_key_without_counting_it_twice() {
+        let mut lru = Lru::new(100);
+        lru.insert(1, "a", 40);
+        lru.insert(1, "b", 50);
+        assert_eq!((lru.items.len(), lru.bytes, lru.get(1)), (1, 50, Some("b")));
+        lru.insert(2, "c", 50);
+        assert_eq!((lru.items.len(), lru.bytes), (2, 100));
+    }
+
+    #[test]
+    fn the_newest_entry_over_budget_stays_until_the_next_insert() {
+        let mut lru = Lru::new(100);
+        lru.insert(1, 1, 10);
+        lru.insert(2, 2, 150);
+        assert_eq!((lru.items.len(), lru.bytes), (1, 150));
+        lru.insert(3, 3, 10);
+        assert_eq!((lru.items.len(), lru.bytes, lru.get(2)), (1, 10, None));
+
+        let deck = PptxDeck::blank().unwrap();
+        let mut media = MediaCache::new();
+        for i in 0..=MAX_MEDIA_ENTRIES {
+            media.get(&deck, 1, &format!("ppt/media/{i}.png"));
+        }
+        assert_eq!(media.entries.len(), MAX_MEDIA_ENTRIES);
+        assert!(!media.entries.iter().any(|e| e.1.ends_with("/0.png")));
+        // An entry over the byte budget alone, as a huge picture leaves the cache.
+        let entry = MediaEntry {
+            raw_bytes: Arc::new(vec![1; 16]),
+            pixmap: None,
+        };
+        media.entries = VecDeque::from([(1, "huge".into(), entry, MAX_MEDIA_BYTES + 1)]);
+        media.entries_bytes = MAX_MEDIA_BYTES + 1;
+        assert_eq!(media.get(&deck, 1, "huge").raw_bytes.len(), 16);
+        assert_eq!(media.entries.len(), 1);
+        media.get(&deck, 1, "ppt/media/next.png");
+        assert_eq!((media.entries.len(), media.entries_bytes), (1, 0));
+    }
+
+    #[test]
+    fn effect_keys_are_stable_and_follow_effect_and_scale() {
+        let glow = |color| SceneEffect::Glow {
+            color,
+            radius_pt: 2.,
+        };
+        let shadow = SceneEffect::OuterShadow {
+            color: [0, 0, 0, 255],
+            blur_pt: 2.,
+            offset: [1., 1.],
+        };
+        let id = |effect: &SceneEffect, scale: f32| key((0u8, &SQUARE, effect, scale)).0.finish();
+        let red = glow([255, 0, 0, 255]);
+        assert_eq!(id(&red, 1.), id(&red.clone(), 1.));
+        for (effect, scale) in [(&red, 2.), (&glow([0, 0, 255, 255]), 1.), (&shadow, 1.)] {
+            assert_ne!(id(&red, 1.), id(effect, scale));
+        }
+        let mut media = MediaCache::new();
+        let layer = media.effect(&SQUARE, &red, 1.).unwrap();
+        assert!(Arc::ptr_eq(
+            &layer,
+            &media.effect(&SQUARE, &red, 1.).unwrap()
+        ));
+        let doubled = media.effect(&SQUARE, &red, 2.).unwrap();
+        assert!(doubled.0.width() > layer.0.width());
+        media.effect(&SQUARE, &shadow, 1.).unwrap();
+        assert_eq!(media.effects.items.len(), 3);
+    }
+
+    #[test]
+    fn new_fonts_drop_svgs_and_filtered_groups() {
+        let fonts = FontSystem::new_with_locale_and_db("en-US".into(), fontdb::Database::new());
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4"/></svg>"#;
+        let group = SceneOp::FilteredGroup {
+            rect_pt: [0., 0., 8., 8.],
+            outline: SQUARE.to_vec(),
+            soft_edge_pt: Some(1.),
+            reflection: None,
+            ops: vec![SceneOp::FillPath {
+                path: SQUARE.to_vec(),
+                fill: SceneFill::Solid([0, 0, 0, 255]),
+                even_odd: false,
+            }],
+        };
+        let glow = SceneEffect::Glow {
+            color: [0; 4],
+            radius_pt: 1.,
+        };
+        let layers = || Some((Pixmap::new(4, 4).unwrap(), 1., None));
+        let counts = |m: &MediaCache| {
+            (
+                m.trees.items.len(),
+                m.svgs.items.len(),
+                m.effects.items.len(),
+            )
+        };
+        let mut media = MediaCache::new();
+        media.sync_fonts(1, || Arc::new(fontdb::Database::new()));
+        media.svg(&fonts, svg, [4, 4]).unwrap();
+        media.effect(&SQUARE, &glow, 1.).unwrap();
+        media.filtered(1, &group, 1., |_| layers()).unwrap();
+        assert_eq!(counts(&media), (1, 1, 2));
+        media.filtered(1, &group, 1., |_| unreachable!()).unwrap();
+        media.sync_fonts(1, || unreachable!());
+        assert_eq!(counts(&media), (1, 1, 2));
+        media.sync_fonts(2, || Arc::new(fontdb::Database::new()));
+        assert_eq!(counts(&media), (0, 0, 1));
+        let mut made = false;
+        media.filtered(1, &group, 1., |_| {
+            made = true;
+            layers()
+        });
+        assert!(made);
+    }
+
+    #[test]
+    fn fitted_svg_png_keeps_the_natural_size() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect width="200" height="100" fill="red"/></svg>"#;
+        for (max_side, size) in [(50, (50, 25)), (1000, (200, 100))] {
+            let (png, natural) = svg_to_png_fitted(svg, max_side).unwrap();
+            let pix = Pixmap::decode_png(&png).unwrap();
+            assert_eq!(((pix.width(), pix.height()), natural), (size, (200., 100.)));
+        }
+        assert!(svg_to_png_fitted(b"not svg", 50).is_err());
+        let huge = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20000" height="20000"/>"#;
+        assert!(svg_to_png_fitted(huge, 10_000).is_err());
+        assert!(svg_to_png_fitted(huge, 1000).is_ok());
+    }
 }

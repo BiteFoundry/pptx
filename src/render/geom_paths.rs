@@ -182,7 +182,10 @@ impl<'a> Guides<'a> {
 
     /// A number, a defined guide or a built-in such as `w`, `hc`, `ssd8` or `3cd4`; 0 when unknown.
     pub fn value(&self, token: &str) -> f64 {
-        if let Some(v) = token.parse::<f64>().ok().filter(|v| v.is_finite()) {
+        // Only a number can start like one, so names skip the float parser.
+        let numeric = token.starts_with(|c: char| c.is_ascii_digit() || "-+.".contains(c));
+        let number = numeric.then(|| token.parse::<f64>().ok()).flatten();
+        if let Some(v) = number.filter(|v| v.is_finite()) {
             return v;
         }
         if let Some(&v) = self.vals.get(token) {
@@ -873,5 +876,28 @@ fn corner(
         }));
     } else {
         out.extend([at(a), at(b)]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guide_values_read_numbers_before_names() {
+        let g = Guides::new(200., 100.);
+        let cases = [
+            ("+1", 1.),
+            (".5", 0.5),
+            ("-3", -3.),
+            ("3cd4", 16_200_000.),
+            ("w", 200.),
+            ("hd2", 50.),
+            ("-inf", 0.),
+            ("nan", 0.),
+        ];
+        for (token, want) in cases {
+            assert_eq!(g.value(token), want, "{token}");
+        }
     }
 }
