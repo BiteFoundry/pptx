@@ -1,5 +1,8 @@
 //! Replay point-space operations onto a pixel surface.
-use super::{geom_paths::to_tiny_skia_path, scene::*, MediaCache};
+use super::{
+    crop_box, effect_pixmap, geom_paths::to_tiny_skia_path, pattern_tile, scene::*, tile_rects,
+    MediaCache,
+};
 use bitefoundry_pixel_ui::{
     linear_gradient, radial_gradient, rgba_to_premultiplied_pixmap, snapped_glyph, PixelSurface,
 };
@@ -7,8 +10,8 @@ use bitefoundry_pptx::{CropRect, PptxDeck};
 use cosmic_text::{FontSystem, SwashCache, SwashContent, SwashImage};
 use std::hash::{DefaultHasher, Hasher};
 use tiny_skia::{
-    FillRule, FilterQuality, GradientStop, LineCap, LineJoin, Mask, Paint, PathBuilder, Pixmap,
-    Rect, SpreadMode, Stroke, StrokeDash, Transform,
+    FillRule, FilterQuality, GradientStop, LineCap, LineJoin, Mask, Paint, PathBuilder, Pattern,
+    Pixmap, Rect, SpreadMode, Stroke, StrokeDash, Transform,
 };
 
 fn solid([r, g, b, a]: Color) -> Paint<'static> {
@@ -44,6 +47,29 @@ fn paint(fill: &SceneFill) -> Option<Paint<'static>> {
         shader,
         ..Default::default()
     })
+}
+
+fn stroke(width: f32, dash: &Option<Vec<f32>>, cap: StrokeCap, join: StrokeJoin) -> Stroke {
+    Stroke {
+        width,
+        dash: dash.as_ref().and_then(|v| StrokeDash::new(v.clone(), 0.)),
+        line_cap: match cap {
+            StrokeCap::Butt => LineCap::Butt,
+            StrokeCap::Square => LineCap::Square,
+            StrokeCap::Round => LineCap::Round,
+        },
+        line_join: match join {
+            StrokeJoin::Round => LineJoin::Round,
+            StrokeJoin::Miter => LineJoin::Miter,
+            StrokeJoin::Bevel => LineJoin::Bevel,
+        },
+        ..Default::default()
+    }
+}
+
+/// Device pixels per point under `tx`.
+fn px_per_pt(tx: Transform) -> f32 {
+    tx.sx.hypot(tx.ky).max(tx.sy.hypot(tx.kx))
 }
 
 fn intersect(mask: &Mask, [x, y, w, h]: [f32; 4], tx: Transform) -> Mask {
@@ -146,7 +172,7 @@ fn text(
     direct: Option<[i32; 4]>,
 ) {
     let [bx, by] = run.baseline;
-    let scale = tx.sx.hypot(tx.ky).max(tx.sy.hypot(tx.kx));
+    let scale = px_per_pt(tx);
     if scale <= 0. {
         return;
     }
@@ -283,23 +309,58 @@ pub fn render_scene_to_surface(
                 cap,
                 join,
             } => {
-                let stroke = Stroke {
-                    width: *width_pt,
-                    dash: dash.as_ref().and_then(|v| StrokeDash::new(v.clone(), 0.)),
-                    line_cap: match cap {
-                        StrokeCap::Butt => LineCap::Butt,
-                        StrokeCap::Square => LineCap::Square,
-                        StrokeCap::Round => LineCap::Round,
-                    },
-                    line_join: match join {
-                        StrokeJoin::Round => LineJoin::Round,
-                        StrokeJoin::Miter => LineJoin::Miter,
-                        StrokeJoin::Bevel => LineJoin::Bevel,
-                    },
-                    ..Default::default()
-                };
                 if let Some(p) = to_tiny_skia_path(path) {
-                    surf.stroke_path_transformed(&p, &solid(*color), &stroke, tx, Some(&mask));
+                    let s = stroke(*width_pt, dash, *cap, *join);
+                    surf.stroke_path_transformed(&p, &solid(*color), &s, tx, Some(&mask));
+                }
+            }
+            SceneOp::GradientStroke {
+                path,
+                fill,
+                width_pt,
+                dash,
+                cap,
+                join,
+            } => {
+                if let (Some(p), Some(ink)) = (to_tiny_skia_path(path), paint(fill)) {
+                    let s = stroke(*width_pt, dash, *cap, *join);
+                    surf.stroke_path_transformed(&p, &ink, &s, tx, Some(&mask));
+                }
+            }
+            SceneOp::PatternFill {
+                path,
+                preset,
+                fg,
+                bg,
+            } => {
+                if let (Some(p), Some(tile)) =
+                    (to_tiny_skia_path(path), pattern_tile(preset, *fg, *bg))
+                {
+                    let ink = Paint {
+                        shader: Pattern::new(
+                            tile.as_ref(),
+                            SpreadMode::Repeat,
+                            FilterQuality::Nearest,
+                            1.,
+                            Transform::from_scale(0.75, 0.75),
+                        ),
+                        ..Default::default()
+                    };
+                    surf.fill_path_transformed(&p, &ink, FillRule::Winding, tx, Some(&mask));
+                }
+            }
+            SceneOp::EffectLayer { path, effect } => {
+                let s = px_per_pt(tx);
+                if let Some((pix, [ex, ey, ..])) = effect_pixmap(path, effect, s).filter(|_| s > 0.)
+                {
+                    let map = Transform::from_row(1. / s, 0., 0., 1. / s, ex, ey);
+                    surf.draw_pixmap(
+                        pix.as_ref(),
+                        tx.pre_concat(map),
+                        FilterQuality::Bilinear,
+                        1.,
+                        Some(&mask),
+                    );
                 }
             }
             SceneOp::DrawImage {
@@ -307,11 +368,33 @@ pub fn render_scene_to_surface(
                 rect_pt,
                 src_crop,
                 opacity,
+                effects,
             } => {
-                let entry = media.get(deck, deck_epoch, media_part);
+                let entry = media.get_with(deck, deck_epoch, media_part, effects);
+                match (&effects.tile, entry.pixmap.as_deref()) {
+                    (Some(tile), Some(pix)) => {
+                        let clip = intersect(&mask, *rect_pt, tx);
+                        for r in tile_rects(*rect_pt, tile, [pix.width(), pix.height()]) {
+                            image(surf, Some(pix), r, None, *opacity, tx, &clip);
+                        }
+                    }
+                    (_, pix) => image(surf, pix, *rect_pt, *src_crop, *opacity, tx, &mask),
+                }
+            }
+            SceneOp::DrawSvg {
+                svg,
+                rect_pt,
+                src_crop,
+                opacity,
+            } => {
+                let s = px_per_pt(tx);
+                let pix = crop_box(*rect_pt, *src_crop).and_then(|[_, _, w, h]| {
+                    let size = [w, h].map(|v| (v * s).ceil().clamp(1., 4096.) as u32);
+                    media.svg(fonts, svg, size)
+                });
                 image(
                     surf,
-                    entry.pixmap.as_deref(),
+                    pix.as_deref(),
                     *rect_pt,
                     *src_crop,
                     *opacity,

@@ -4,7 +4,8 @@ use crate::{
     audit::plain,
     ops::{bad, OpsError, Result},
     render::{
-        self, Color, MediaCache, PathCmd, SceneFill, SceneOp, SlideScene, StrokeCap, StrokeJoin,
+        self, Color, ImageEffects, MediaCache, PathCmd, SceneFill, SceneOp, SlideScene, StrokeCap,
+        StrokeJoin,
     },
 };
 use bitefoundry_pixel_ui::PixelSurface;
@@ -25,17 +26,20 @@ use krilla::{
     outline::{Outline, OutlineNode},
     page::PageSettings,
     paint::{
-        Fill, FillRule, LineCap, LineJoin, LinearGradient, RadialGradient, Stop, Stroke, StrokeDash,
+        Fill, FillRule, LineCap, LineJoin, LinearGradient, Paint, Pattern, RadialGradient, Stop,
+        Stroke, StrokeDash,
     },
     surface::Surface,
     text::{Font, GlyphId, KrillaGlyph, Tag},
     Document,
 };
+use krilla_svg::{SurfaceExt, SvgSettings};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use tempfile::NamedTempFile;
 
@@ -194,8 +198,68 @@ fn fill(ink: &SceneFill) -> Option<Fill> {
     })
 }
 
+fn stroke(
+    paint: Paint,
+    opacity: NormalizedF32,
+    width: f32,
+    dash: &Option<Vec<f32>>,
+    cap: StrokeCap,
+    join: StrokeJoin,
+) -> Stroke {
+    Stroke {
+        paint,
+        opacity,
+        width,
+        dash: dash.clone().map(|array| StrokeDash { array, offset: 0. }),
+        line_cap: match cap {
+            StrokeCap::Round => LineCap::Round,
+            StrokeCap::Butt => LineCap::Butt,
+            StrokeCap::Square => LineCap::Square,
+        },
+        line_join: match join {
+            StrokeJoin::Round => LineJoin::Round,
+            StrokeJoin::Miter => LineJoin::Miter,
+            StrokeJoin::Bevel => LineJoin::Bevel,
+        },
+        ..Default::default()
+    }
+}
+
+/// An `a:pattFill` tile as vector cells, 0.75 pt per pattern pixel as in the raster sink.
+fn pattern(surface: &mut Surface<'_>, preset: &str, fg: Color, bg: Color) -> Pattern {
+    const PX: f32 = 0.75;
+    let mut builder = surface.stream_builder();
+    let mut s = builder.surface();
+    s.set_stroke(None);
+    if let Some(r) = rect([0., 0., 8. * PX, 8. * PX]) {
+        s.set_fill(Some(solid(bg)));
+        s.draw_path(&r);
+    }
+    let mut cells = PathBuilder::new();
+    for (row, bits) in render::pattern_bits(preset).into_iter().enumerate() {
+        for col in (0..8).filter(|c| bits & (0x80 >> c) != 0) {
+            if let Some(r) = Rect::from_xywh(col as f32 * PX, row as f32 * PX, PX, PX) {
+                cells.push_rect(r);
+            }
+        }
+    }
+    if let Some(p) = cells.finish() {
+        s.set_fill(Some(solid(fg)));
+        s.draw_path(&p);
+    }
+    s.finish();
+    Pattern {
+        stream: builder.finish(),
+        transform: Transform::identity(),
+        width: 8. * PX,
+        height: 8. * PX,
+    }
+}
+
 struct PdfFonts {
     system: FontSystem,
+    /// The embeddable faces, shared with SVG text.
+    svg_db: Option<Arc<fontdb::Database>>,
     cache: HashMap<(fontdb::ID, u16), Font>,
     families: HashSet<String>,
     substituted: BTreeSet<String>,
@@ -223,6 +287,7 @@ impl PdfFonts {
             .collect();
         Ok(Self {
             system: FontSystem::new_with_locale_and_db(locale, db),
+            svg_db: None,
             cache: HashMap::new(),
             families,
             substituted: BTreeSet::new(),
@@ -383,15 +448,18 @@ impl PdfFonts {
     }
 }
 
-fn image(deck: &PptxDeck, part: &str) -> Option<Image> {
+fn image(deck: &PptxDeck, part: &str, effects: &ImageEffects) -> Option<Image> {
     if part.is_empty() {
         return None;
     }
     let bytes = deck.package().read_part(part).ok()?;
     // Krilla defers decoding until document finish. Validate the full stream
     // with the raster decoder's header and allocation limits first.
-    let pix = render::decode(&bytes)?;
-    if bytes.starts_with(&[0xff, 0xd8]) {
+    let mut pix = render::decode(&bytes)?;
+    if effects.recolors() {
+        effects.recolor(&mut pix);
+        Image::from_png(pix.encode_png().ok()?.into(), true).ok()
+    } else if bytes.starts_with(&[0xff, 0xd8]) {
         Image::from_jpeg(bytes.into(), true).ok()
     } else {
         Image::from_png(pix.encode_png().ok()?.into(), true).ok()
@@ -490,25 +558,61 @@ fn replay(
                 join,
             } => {
                 if let Some(p) = path(cmds) {
+                    let paint = solid(*color).paint;
                     surface.set_fill(None);
-                    surface.set_stroke(Some(Stroke {
-                        paint: solid(*color).paint,
-                        opacity: alpha(color[3]),
-                        width: *width_pt,
-                        dash: dash.clone().map(|array| StrokeDash { array, offset: 0. }),
-                        line_cap: match cap {
-                            StrokeCap::Round => LineCap::Round,
-                            StrokeCap::Butt => LineCap::Butt,
-                            StrokeCap::Square => LineCap::Square,
-                        },
-                        line_join: match join {
-                            StrokeJoin::Round => LineJoin::Round,
-                            StrokeJoin::Miter => LineJoin::Miter,
-                            StrokeJoin::Bevel => LineJoin::Bevel,
-                        },
+                    surface.set_stroke(Some(stroke(
+                        paint,
+                        alpha(color[3]),
+                        *width_pt,
+                        dash,
+                        *cap,
+                        *join,
+                    )));
+                    surface.draw_path(&p);
+                }
+            }
+            SceneOp::GradientStroke {
+                path: cmds,
+                fill: ink,
+                width_pt,
+                dash,
+                cap,
+                join,
+            } => {
+                if let (Some(p), Some(f)) = (path(cmds), fill(ink)) {
+                    surface.set_fill(None);
+                    surface.set_stroke(Some(stroke(
+                        f.paint, f.opacity, *width_pt, dash, *cap, *join,
+                    )));
+                    surface.draw_path(&p);
+                }
+            }
+            SceneOp::PatternFill {
+                path: cmds,
+                preset,
+                fg,
+                bg,
+            } => {
+                if let Some(p) = path(cmds) {
+                    let paint = pattern(surface, preset, *fg, *bg).into();
+                    surface.set_stroke(None);
+                    surface.set_fill(Some(Fill {
+                        paint,
                         ..Default::default()
                     }));
                     surface.draw_path(&p);
+                }
+            }
+            SceneOp::EffectLayer { path: cmds, effect } => {
+                // 144 DPI, as the effect is a soft bitmap in PowerPoint's own PDFs too.
+                if let Some((pix, r)) = render::effect_pixmap(cmds, effect, 2.) {
+                    let image = pix
+                        .encode_png()
+                        .ok()
+                        .and_then(|png| Image::from_png(png.into(), true).ok());
+                    if image.is_some() {
+                        draw_image(surface, image, r, None, 1.);
+                    }
                 }
             }
             SceneOp::DrawImage {
@@ -516,16 +620,51 @@ fn replay(
                 rect_pt,
                 src_crop,
                 opacity,
-            } => draw_image(
-                surface,
-                images
-                    .entry(media_part.clone())
-                    .or_insert_with(|| image(deck, media_part))
-                    .clone(),
-                *rect_pt,
-                *src_crop,
-                *opacity,
-            ),
+                effects,
+            } => {
+                let image = images
+                    .entry(effects.key(media_part))
+                    .or_insert_with(|| image(deck, media_part, effects))
+                    .clone();
+                match (&effects.tile, image) {
+                    (Some(tile), Some(img)) => {
+                        if let Some(frame) = rect(*rect_pt) {
+                            let (w, h) = img.size();
+                            surface.push_clip_path(&frame, &FillRule::NonZero);
+                            for r in render::tile_rects(*rect_pt, tile, [w, h]) {
+                                draw_image(surface, Some(img.clone()), r, None, *opacity);
+                            }
+                            surface.pop();
+                        }
+                    }
+                    (_, image) => draw_image(surface, image, *rect_pt, *src_crop, *opacity),
+                }
+            }
+            SceneOp::DrawSvg {
+                svg,
+                rect_pt,
+                src_crop,
+                opacity,
+            } => {
+                let db = fonts
+                    .svg_db
+                    .get_or_insert_with(|| Arc::new(fonts.system.db().clone()))
+                    .clone();
+                let full = render::crop_box(*rect_pt, *src_crop)
+                    .and_then(|[x, y, w, h]| Some((x, y, Size::from_wh(w, h)?)));
+                match (render::svg_tree(svg, db), full, rect(*rect_pt)) {
+                    (Some(tree), Some((x, y, size)), Some(frame)) => {
+                        surface.push_clip_path(&frame, &FillRule::NonZero);
+                        surface.push_transform(&Transform::from_translate(x, y));
+                        surface.push_opacity(normalized(*opacity));
+                        surface.draw_svg(&tree, size, SvgSettings::default());
+                        surface.pop();
+                        surface.pop();
+                        surface.pop();
+                    }
+                    _ => draw_image(surface, None, *rect_pt, None, *opacity),
+                }
+            }
             SceneOp::DrawText { runs, .. } => {
                 surface.set_stroke(None);
                 for run in runs.iter().filter(|r| !r.glyphs.is_empty()) {

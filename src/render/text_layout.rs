@@ -1,5 +1,5 @@
 //! Shape once in point space. Both painting and overflow use the same lines.
-use super::scene::*;
+use super::{omml_layout::layout_omml_inline, scene::*};
 use bitefoundry_pptx::*;
 use cosmic_text::{
     fontdb,
@@ -7,6 +7,25 @@ use cosmic_text::{
     Align, Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, Weight, Wrap,
 };
 use std::collections::HashMap;
+
+/// The laid out size of a text body, shared by painting, table row heights,
+/// canvas editing, hit testing and export.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TextBoxMeasure {
+    /// The widest line, including paragraph margins.
+    pub width_pt: f32,
+    /// The text's height, without the body insets.
+    pub height_pt: f32,
+    /// The text is taller than its box, and the box does not grow to fit.
+    pub overflow: bool,
+}
+
+struct TextLayout {
+    box_pt: [f32; 4],
+    runs: Vec<ShapedTextRun>,
+    links: Vec<LinkRegion>,
+    measure: TextBoxMeasure,
+}
 
 fn permits_subset(fs_type: u16) -> bool {
     fs_type & (0x0002 | 0x0100 | 0x0200) == 0
@@ -200,21 +219,98 @@ impl<'b> Builder<'b> {
         }
     }
 
+    /// Faces of `p:embeddedFontLst` that the font system can read as stored, loaded
+    /// once per font system. Families installed on the system take precedence.
+    pub(super) fn register_embedded_fonts(&mut self) {
+        let Ok(fonts) = self.deck.embedded_fonts() else {
+            return;
+        };
+        for font in fonts {
+            let known = self
+                .fonts
+                .db()
+                .faces()
+                .any(|f| f.families.iter().any(|(name, _)| *name == font.typeface));
+            if font.typeface.is_empty() || known {
+                continue;
+            }
+            for face in &font.faces {
+                if let Ok(data) = self.deck.embedded_font_data(face) {
+                    self.fonts.db_mut().load_font_data(data.bytes);
+                }
+            }
+        }
+    }
+
+    /// Paint a text body. `style` sits between the paragraph and its list level:
+    /// a table cell's text style, or a shape's `a:fontRef`.
     pub(super) fn text(
+        &mut self,
+        shape_id: u32,
+        body: &TextBody,
+        rect: [f32; 4],
+        transform: SceneAffine,
+        style: Option<&TextStyle>,
+        in_table: bool,
+    ) {
+        let Some(l) = self.layout(shape_id, body, rect, transform, style, in_table) else {
+            return;
+        };
+        self.scene.links.extend(l.links);
+        let m = l.measure;
+        if m.overflow {
+            self.scene.overflows.push(TextOverflowInfo {
+                shape_id,
+                box_height_pt: l.box_pt[3],
+                content_height_pt: m.height_pt,
+                overflow_pt: m.height_pt - l.box_pt[3],
+            });
+        }
+        self.scene.ops.push(SceneOp::DrawText {
+            shape_id,
+            box_pt: l.box_pt,
+            runs: l.runs,
+            measure: m,
+        });
+    }
+
+    /// The size `text` would lay the body out at, without painting it.
+    pub(super) fn measure_text_box(
+        &mut self,
+        shape_id: u32,
+        body: &TextBody,
+        rect: [f32; 4],
+        style: Option<&TextStyle>,
+        in_table: bool,
+    ) -> TextBoxMeasure {
+        self.layout(
+            shape_id,
+            body,
+            rect,
+            [1., 0., 0., 1., 0., 0.],
+            style,
+            in_table,
+        )
+        .map(|l| l.measure)
+        .unwrap_or_default()
+    }
+
+    fn layout(
         &mut self,
         shape_id: u32,
         body: &TextBody,
         [x, y, w, h]: [f32; 4],
         transform: SceneAffine,
         cell: Option<&TextStyle>,
-    ) {
+        in_table: bool,
+    ) -> Option<TextLayout> {
         if !body
             .paragraphs
             .iter()
             .flat_map(|p| &p.runs)
             .any(|r| !r.text.trim().is_empty())
         {
-            return;
+            return None;
         }
         let props = &body.props;
         let (left, top) = (
@@ -238,14 +334,19 @@ impl<'b> Builder<'b> {
             ),
             _ => (1., 1.),
         };
-        let cascade = self
-            .inherit
-            .placeholders
-            .iter()
-            .find(|p| p.shape_id == shape_id)
-            .map(|p| &p.styles)
-            .or_else(|| self.lists.get(&shape_id))
-            .unwrap_or(&self.inherit.default_style);
+        // Slide shape IDs say nothing about decorations from other parts, and
+        // table cells take no placeholder lists.
+        let cascade = if self.is_master_decor || in_table {
+            &self.inherit.default_style
+        } else {
+            self.inherit
+                .placeholders
+                .iter()
+                .find(|p| p.shape_id == shape_id)
+                .map(|p| &p.styles)
+                .or_else(|| self.lists.get(&shape_id))
+                .unwrap_or(&self.inherit.default_style)
+        };
         let empty = TextStyle::default();
         let mut runs = vec![];
         let mut metrics = HashMap::new();
@@ -253,6 +354,7 @@ impl<'b> Builder<'b> {
         let mut cursor = 0.;
         let mut offset = 0;
         let mut links = vec![];
+        let mut widest = 0f32;
         for para in &body.paragraphs {
             let level = usize::from(para.level).min(8);
             let base = &cascade.levels[level];
@@ -266,7 +368,8 @@ impl<'b> Builder<'b> {
                 _ => Align::Left,
             };
             counters[level + 1..].fill(0);
-            let bullet = match p.bullet.as_ref().or(base.bullet.as_ref()) {
+            let inherited_bullet = base.bullet.as_ref().filter(|_| !in_table);
+            let bullet = match p.bullet.as_ref().or(inherited_bullet) {
                 Some(BulletSpec::AutoNum { scheme, start_at }) => {
                     let n = counters[level].saturating_add(1).max(*start_at);
                     counters[level] = n;
@@ -287,8 +390,17 @@ impl<'b> Builder<'b> {
                     p.bullet_font.as_deref().or(base.bullet_font.as_deref()),
                 ));
             }
-            for run in &para.runs {
-                let s = if run.line_break { "\n" } else { &run.text };
+            let equations: Vec<Option<String>> = para
+                .runs
+                .iter()
+                .map(|r| r.equation.as_deref().map(layout_omml_inline))
+                .collect();
+            for (run, equation) in para.runs.iter().zip(&equations) {
+                let s = match equation {
+                    _ if run.line_break => "\n",
+                    Some(e) => e.as_str(),
+                    None => &run.text,
+                };
                 let mut start = 0;
                 for (i, ch) in s.char_indices() {
                     if i > start && script(ch) != script(s[start..].chars().next().unwrap()) {
@@ -382,6 +494,7 @@ impl<'b> Builder<'b> {
                     natural,
                 ) * reduction;
                 let vx = box_pt[0] + margin + if index == 0 { indent } else { 0. };
+                widest = widest.max(vx - box_pt[0] + line.line_w);
                 let vy = box_pt[1] + cursor + above + (advance - natural) / 2.;
                 for glyphs in line
                     .glyphs
@@ -437,20 +550,16 @@ impl<'b> Builder<'b> {
         for link in &mut links {
             link.rect_pt[1] += dy;
         }
-        self.scene.links.extend(links);
-        if props.autofit != Some(AutofitMode::Shape) && cursor > height {
-            self.scene.overflows.push(TextOverflowInfo {
-                shape_id,
-                box_height_pt: height,
-                content_height_pt: cursor,
-                overflow_pt: cursor - height,
-            });
-        }
-        self.scene.ops.push(SceneOp::DrawText {
-            shape_id,
+        Some(TextLayout {
             box_pt,
             runs,
-        });
+            links,
+            measure: TextBoxMeasure {
+                width_pt: widest,
+                height_pt: cursor,
+                overflow: props.autofit != Some(AutofitMode::Shape) && cursor > height,
+            },
+        })
     }
 
     pub(super) fn label(
@@ -467,7 +576,9 @@ impl<'b> Builder<'b> {
         buffer.set_text(text, &Attrs::new(), Shaping::Advanced, Some(Align::Center));
         buffer.shape_until_scroll(self.fonts, false);
         let mut runs = vec![];
+        let mut width_pt = 0f32;
         for line in buffer.layout_runs() {
+            width_pt = width_pt.max(line.line_w);
             for group in line.glyphs.chunk_by(|a, b| a.font_id == b.font_id) {
                 let start = group.iter().map(|g| g.start).min().unwrap();
                 let end = group.iter().map(|g| g.end).max().unwrap();
@@ -490,6 +601,11 @@ impl<'b> Builder<'b> {
             shape_id,
             box_pt,
             runs,
+            measure: TextBoxMeasure {
+                width_pt,
+                height_pt: size,
+                overflow: false,
+            },
         });
     }
 }

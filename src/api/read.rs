@@ -288,7 +288,21 @@ pub fn run(path: &Path, name: &str, a: &Value, max: usize) -> Result<Value> {
             }
             return Ok(page);
         }
-        "list-layouts" => return Ok(json!({"masters":deck.masters(),"layouts":deck.layouts()})),
+        "list-layouts" => {
+            // Each placeholder's text cascade is render input, far too large for a listing.
+            let mut layouts = json!(deck.layouts());
+            layouts
+                .as_array_mut()
+                .into_iter()
+                .flatten()
+                .filter_map(|l| l.get_mut("placeholders").and_then(Value::as_array_mut))
+                .flatten()
+                .filter_map(Value::as_object_mut)
+                .for_each(|p| {
+                    p.remove("styles");
+                });
+            return Ok(json!({"masters":deck.masters(),"layouts":layouts}));
+        }
         "list-themes" => return themes(deck),
         "list-sections" => {
             return Ok(json!({"sections":deck.sections(),"custom_shows":deck.custom_shows()}))

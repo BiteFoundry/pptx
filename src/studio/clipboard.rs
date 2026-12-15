@@ -16,6 +16,10 @@ use std::{
 pub trait ClipboardIo {
     fn get_text(&mut self) -> Result<String>;
     fn set_text(&mut self, text: &str) -> Result<()>;
+    /// The bitmap another app copied, if any.
+    fn get_image(&mut self) -> Option<tiny_skia::Pixmap> {
+        None
+    }
 }
 
 #[derive(Default)]
@@ -45,19 +49,35 @@ impl ClipboardIo for OsClipboard {
     fn set_text(&mut self, text: &str) -> Result<()> {
         Ok(self.handle()?.set_text(text)?)
     }
+
+    fn get_image(&mut self) -> Option<tiny_skia::Pixmap> {
+        let image = self.handle().ok()?.get_image().ok()?;
+        bitefoundry_pixel_ui::rgba_to_premultiplied_pixmap(
+            image.width.try_into().ok()?,
+            image.height.try_into().ok()?,
+            &image.bytes,
+        )
+    }
 }
 
 #[derive(Default)]
-pub struct MemoryClipboard(String);
+pub struct MemoryClipboard {
+    text: String,
+    pub image: Option<tiny_skia::Pixmap>,
+}
 
 impl ClipboardIo for MemoryClipboard {
     fn get_text(&mut self) -> Result<String> {
-        Ok(self.0.clone())
+        Ok(self.text.clone())
     }
 
     fn set_text(&mut self, text: &str) -> Result<()> {
-        text.clone_into(&mut self.0);
+        text.clone_into(&mut self.text);
         Ok(())
+    }
+
+    fn get_image(&mut self) -> Option<tiny_skia::Pixmap> {
+        self.image.clone()
     }
 }
 
@@ -182,6 +202,10 @@ pub fn paste_shapes_edits(
                     .clone(),
                 xfrm: transform(node).context("Missing picture bounds")?,
                 alt_desc: node.alt_desc.clone(),
+                svg_bytes: None,
+                alt_title: node.alt_title.clone(),
+                crop: None,
+                effects: Default::default(),
             });
             if crop.is_some() {
                 edits.push(PptxEdit::UpdatePicture {
@@ -189,6 +213,10 @@ pub fn paste_shapes_edits(
                     shape_id: *next,
                     bytes: None,
                     crop: *crop,
+                    svg_bytes: None,
+                    alt_title: None,
+                    alt_desc: None,
+                    effects: None,
                 });
             }
         } else {
@@ -345,7 +373,15 @@ impl<C: ClipboardIo> StudioClipboard<C> {
                     Some(InternalClip::Shapes(shapes)) => {
                         paste_shapes_edits(deck, slide_id, shapes)?
                     }
-                    None => return paste_plain(app, &self.text),
+                    None => {
+                        // Text wins over the bitmap an app may copy beside it.
+                        if self.io.get_text().map_or(true, |t| t.is_empty()) {
+                            if let Some(image) = self.io.get_image() {
+                                return paste_image(app, &image);
+                            }
+                        }
+                        return paste_plain(app, &self.text);
+                    }
                 };
                 let before = deck.shapes(slide_id)?.len();
                 app.apply_deck_edits(&edits, None)?;
@@ -407,6 +443,35 @@ pub(super) fn paste_plain(app: &mut StudioApp, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// A copied bitmap as a picture at its 96 DPI size, scaled down to fit the slide.
+fn paste_image(app: &mut StudioApp, image: &tiny_skia::Pixmap) -> Result<()> {
+    let slide_id = app.current_slide_id().context("No slide selected")?;
+    let deck = app.session.deck();
+    let size = &deck.summary().slide_size;
+    let (w, h) = (image.width() as f64 * 9525., image.height() as f64 * 9525.);
+    let fit = (size.cx_emu as f64 / w).min(size.cy_emu as f64 / h).min(1.);
+    let xfrm = super::canvas_edit::free_placement(
+        &deck.shapes(slide_id)?,
+        size,
+        (w * fit) as i64,
+        (h * fit) as i64,
+    );
+    let edit = PptxEdit::AddPicture {
+        slide_id,
+        bytes: image.encode_png()?,
+        xfrm,
+        alt_desc: None,
+        svg_bytes: None,
+        alt_title: None,
+        crop: None,
+        effects: Default::default(),
+    };
+    app.apply_deck_edits(&[edit], None)?;
+    let last = app.session.deck().shapes(slide_id)?.last().map(|s| s.id);
+    select(app, last);
+    Ok(())
+}
+
 pub(super) fn copy_text(text: String) -> Result<()> {
     CLIP.with_borrow_mut(|clip| clip.write(text, None))
 }
@@ -430,6 +495,10 @@ fn copied_picture_keeps_its_bytes_when_pasted_into_another_deck() -> Result<()> 
                 ..Default::default()
             },
             alt_desc: Some("image".into()),
+            svg_bytes: None,
+            alt_title: None,
+            crop: None,
+            effects: Default::default(),
         }],
         None,
     )?;
@@ -446,5 +515,24 @@ fn copied_picture_keeps_its_bytes_when_pasted_into_another_deck() -> Result<()> 
         panic!()
     };
     assert_eq!(deck.package().read_part(part_path)?, bytes);
+    Ok(())
+}
+
+#[test]
+fn pasting_a_copied_bitmap_adds_a_picture() -> Result<()> {
+    let mut app = StudioApp::blank(false, false)?;
+    let mut clip = StudioClipboard::new(MemoryClipboard {
+        image: tiny_skia::Pixmap::new(40, 20),
+        ..Default::default()
+    });
+    clip.perform_action(&mut app, ActionId::Paste)?;
+    let deck = app.session.deck();
+    let shapes = deck.shapes(app.ui.selected_slide_id)?;
+    let ShapeKind::Picture { part_path, .. } = &shapes[0].kind else {
+        panic!()
+    };
+    let x = shapes[0].raw_xfrm.unwrap();
+    assert_eq!((x.ext_cx, x.ext_cy), (40 * 9525, 20 * 9525));
+    assert!(deck.package().read_part(part_path)?.starts_with(b"\x89PNG"));
     Ok(())
 }
