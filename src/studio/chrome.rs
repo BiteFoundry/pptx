@@ -7,7 +7,8 @@ use super::{
 use crate::render::{render_scene_to_surface, MediaCache, SlideScene};
 use anyhow::{ensure, Context, Result};
 use bitefoundry_pixel_ui::{
-    cell_pixels, ui_font_px, DrawCtx, PixelHitCollector, PixelSurface, PxRect, Rgba, UiFontRole,
+    cell_pixels, ui_font_px, DrawCtx, PixelHitCollector, PixelSurface, PxRect, Rgba, StudioPalette,
+    UiFontRole,
 };
 use bitefoundry_pptx::{
     builtin_themes, BulletSpec, ColorSpec, FillSpec, GraphicFrameKind, PptxEdit, ShapeKind,
@@ -108,10 +109,18 @@ pub(super) fn selected_style(view: &StudioFrameView<'_>) -> Option<TextStyle> {
         };
         (p.style, p.runs.into_iter().next().map(|r| r.style))
     };
-    if let Some(r) = run {
+    // A toggle pressed at an empty caret styles the text typed next.
+    let typing = view
+        .manip
+        .text_draft
+        .as_ref()
+        .and_then(|_| super::canvas_edit::typing_style());
+    for r in run.into_iter().chain(typing) {
         style.bold = r.bold.or(style.bold);
         style.italic = r.italic.or(style.italic);
         style.underline = r.underline.or(style.underline);
+        style.strike = r.strike.or(style.strike);
+        style.baseline_pct = r.baseline_pct.or(style.baseline_pct);
         style.size_100pt = r.size_100pt.or(style.size_100pt);
         style.latin = r.latin.or(style.latin);
         style.ea = r.ea.or(style.ea);
@@ -1117,6 +1126,12 @@ pub(super) enum Choice {
     Color(Option<[u8; 3]>),
     Font(String),
     FontSize(u32),
+    /// A shape gallery preset of `popovers::SHAPE_GALLERY`.
+    ShapePreset(&'static str),
+    /// An index into `popovers::table_style_presets`.
+    TableStyle(usize),
+    /// Paste special: keep source, text only, picture.
+    Paste(usize),
 }
 
 fn overflow_items(view: &StudioFrameView<'_>, hits: &HitMap<StudioHit>) -> Vec<Choice> {
@@ -1147,14 +1162,12 @@ pub(super) fn popover_items(
     let actions: &[ActionId] = match menu {
         Menu::LayoutGallery => return (0..view.deck.layouts().len()).map(Choice::Layout).collect(),
         Menu::ThemeGallery => return (0..builtin_themes().len()).map(Choice::Theme).collect(),
-        Menu::ShapeGallery => &[
-            InsertRect,
-            InsertRoundRect,
-            InsertEllipse,
-            InsertArrow,
-            InsertConnector,
-            InsertTextBox,
-        ],
+        Menu::ShapeGallery => {
+            return super::popovers::SHAPE_GALLERY
+                .iter()
+                .map(|item| Choice::ShapePreset(item.preset))
+                .collect()
+        }
         Menu::ArrangeMenu => &[
             BringToFront,
             BringForward,
@@ -1178,8 +1191,17 @@ pub(super) fn popover_items(
                 .collect();
         }
         Menu::Overflow => return overflow_items(view, hits),
-        Menu::PasteSpecialMenu => &[Paste],
-        Menu::TableGridPicker { .. } | Menu::TableStylePicker => return vec![],
+        Menu::PasteSpecialMenu => {
+            return (0..super::popovers::PASTE_SPECIAL.len())
+                .map(Choice::Paste)
+                .collect()
+        }
+        Menu::TableStylePicker => {
+            return (0..super::popovers::table_style_presets().len())
+                .map(Choice::TableStyle)
+                .collect()
+        }
+        Menu::TableGridPicker { .. } => return vec![],
         Menu::FontSizePicker => {
             return font_sizes(view)
                 .0
@@ -1237,14 +1259,14 @@ pub(super) fn paint_popover(
     let Some(menu) = view.ui.active_popover else {
         return;
     };
+    // The table grid, table styles and paste special have one painter there.
+    if super::popovers::paint_popover_extra(view, ctx, hits) {
+        return;
+    }
     let top = view.layout.top;
     let area = top.union(view.layout.status);
     let items = popover_items(view, hits, Some(ctx.fonts));
-    let custom = matches!(
-        menu,
-        Menu::TableGridPicker { .. } | Menu::TableStylePicker | Menu::FontPicker
-    );
-    if area.is_empty() || (items.is_empty() && !custom) {
+    if area.is_empty() || (items.is_empty() && menu != Menu::FontPicker) {
         return;
     }
     let mut bar = Chrome::new(view, area, ctx, hits);
@@ -1275,11 +1297,7 @@ pub(super) fn paint_popover(
     };
     match menu {
         Menu::ColorPicker(target) => return color_picker(&mut bar, view, (x, y), &items, target),
-        Menu::TableGridPicker { hover } => return table_grid(&mut bar, view, (x, y), hover),
-        Menu::TableStylePicker => return table_styles(&mut bar, view, (x, y)),
-        Menu::ContextMenu { .. } | Menu::PasteSpecialMenu => {
-            return menu_list(&mut bar, view, (x, y), &items, menu)
-        }
+        Menu::ContextMenu { .. } => return menu_list(&mut bar, view, (x, y), &items),
         Menu::FontPicker => return font_picker(&mut bar, view, (x, y), &items),
         Menu::ShapeGallery => return shape_gallery(&mut bar, view, (x, y), &items),
         _ => {}
@@ -1341,6 +1359,8 @@ pub(super) fn paint_popover(
                     bar.center(r, &(*sz as f32 / 100.).to_string(), p.ink, Secondary)
                 }
                 Choice::Font(name) => bar.label(r.inner(Margin::new(1, 0)), name, p.ink, Secondary),
+                // Their popovers have painters of their own.
+                Choice::ShapePreset(_) | Choice::TableStyle(_) | Choice::Paste(_) => {}
                 Choice::Color(Some([red, green, blue])) => {
                     let [x, y, w, h] = bar.px(r.inner(Margin::new(1, 0)));
                     let rect = [x, y + h * 0.1, w, h * 0.8];
@@ -1428,6 +1448,7 @@ pub fn popover_columns(menu: RibbonPopover) -> usize {
         RibbonPopover::ShapeGallery => 6,
         RibbonPopover::LayoutGallery => 3,
         RibbonPopover::TableGridPicker { .. } => 8,
+        RibbonPopover::TableStylePicker => 3,
         _ => 1,
     }
 }
@@ -1682,142 +1703,30 @@ fn color_picker(
     bar.label(rows(&mut body, 1), hint, p.subtle, Secondary);
 }
 
-fn table_grid(
-    bar: &mut Chrome<'_, '_>,
-    view: &StudioFrameView<'_>,
-    at: (u16, u16),
-    (hr, hc): (usize, usize),
-) {
-    let p = view.palette;
-    let card = place(bar.area, at, 8 * 3 + 2, 6 + 1 + 2);
-    bar.card(card, false);
-    let mut body = card.inner(Margin::new(1, 1));
-    for r in 0..6 {
-        let mut line = rows(&mut body, 1);
-        for c in 0..8 {
-            let cell = columns(&mut line, 3);
-            if cell.is_empty() {
-                continue;
-            }
-            bar.register(cell, StudioHit::TableGridCell(r, c));
-            let on = r <= hr && c <= hc;
-            let [x, y, w, h] = bar.px(cell);
-            let rect = [x + 2., y + 2., w - 4., h - 4.];
-            bar.ctx
-                .surf
-                .fill_rect(rect, if on { p.accent_soft } else { p.chrome_bg });
-            bar.ctx.surf.stroke_rounded_rect(
-                rect,
-                1.,
-                1.,
-                if on { p.accent } else { p.border_strong },
-            );
-        }
-    }
-    let label = format!(
-        "{} × {} {}",
-        hc + 1,
-        hr + 1,
-        if view.ui.ko { "표" } else { "table" }
-    );
-    bar.center(rows(&mut body, 1), &label, p.ink, Secondary);
-}
-
-/// Light, medium and dark previews. Styles apply from the Table Design tab.
-fn table_styles(bar: &mut Chrome<'_, '_>, view: &StudioFrameView<'_>, at: (u16, u16)) {
-    let p = view.palette;
-    let ko = view.ui.ko;
-    let card = place(bar.area, at, 7 * 4 + 2, 3 * 3 + 1 + 2);
-    bar.card(card, false);
-    let mut body = card.inner(Margin::new(1, 1));
-    for (en, k, tint) in [
-        ("Light", "밝게", 0.85),
-        ("Medium", "보통", 0.45),
-        ("Dark", "어둡게", -0.25),
-    ] {
-        bar.label(
-            rows(&mut body, 1),
-            if ko { k } else { en },
-            p.ink_soft,
-            Secondary,
-        );
-        let mut line = rows(&mut body, 2);
-        for v in &THEME_COLORS[2..9] {
-            let swatch = columns(&mut line, 4);
-            if swatch.is_empty() {
-                continue;
-            }
-            let [_, r, g, b] = v.to_be_bytes();
-            let [x, y, w, h] = bar.px(swatch);
-            let rect = [x + 3., y + 3., w - 6., h - 6.];
-            let head = if tint < 0. {
-                shade([r, g, b], tint)
-            } else {
-                [r, g, b]
-            };
-            let band = shade([r, g, b], tint.abs().max(0.3));
-            let [hr, hg, hb] = head;
-            let [br, bg, bb] = band;
-            bar.ctx.surf.fill_rect(rect, [br, bg, bb, 255]);
-            bar.ctx.surf.fill_rect(
-                [rect[0], rect[1], rect[2], rect[3] * 0.3],
-                [hr, hg, hb, 255],
-            );
-            bar.ctx
-                .surf
-                .stroke_rounded_rect(rect, 1., 1., p.border_strong);
-        }
-    }
-    let hint = if ko {
-        "표 디자인 탭에서 적용"
-    } else {
-        "Apply from the Table Design tab"
-    };
-    bar.label(rows(&mut body, 1), hint, p.subtle, Secondary);
-}
-
-/// Context menus and Paste Special: one command per row with its shortcut.
+/// Context menus: one command per row with its shortcut.
 fn menu_list(
     bar: &mut Chrome<'_, '_>,
     view: &StudioFrameView<'_>,
     at: (u16, u16),
     items: &[Choice],
-    menu: RibbonPopover,
 ) {
     let p = view.palette;
     let ko = view.ui.ko;
-    let context = matches!(menu, RibbonPopover::ContextMenu { .. });
     // (item index, label, shortcut, enabled, divider above)
     let mut entries: Vec<(Option<usize>, &str, &str, bool, bool)> = vec![];
-    if let Some(target) = context_target(view) {
-        let mut index = 0;
-        for (g, group) in context_groups(target).iter().enumerate() {
-            for (i, &id) in group.iter().enumerate() {
-                entries.push((
-                    Some(index),
-                    menu_label(id, target, view.read_only, ko),
-                    actions::meta(id).shortcut,
-                    menu_enabled(view.read_only, id),
-                    g > 0 && i == 0,
-                ));
-                index += 1;
-            }
+    let target = context_target(view).unwrap_or(MenuTarget::Canvas);
+    let mut index = 0;
+    for (g, group) in context_groups(target).iter().enumerate() {
+        for (i, &id) in group.iter().enumerate() {
+            entries.push((
+                Some(index),
+                menu_label(id, target, view.read_only, ko),
+                actions::meta(id).shortcut,
+                menu_enabled(view.read_only, id),
+                g > 0 && i == 0,
+            ));
+            index += 1;
         }
-    } else {
-        let keep = if ko {
-            "원본 서식 유지"
-        } else {
-            "Keep source formatting"
-        };
-        entries.push((Some(0), keep, "Ctrl+V", !view.read_only, false));
-        entries.push((
-            None,
-            if ko { "텍스트만" } else { "Plain text" },
-            "",
-            false,
-            true,
-        ));
-        entries.push((None, if ko { "그림" } else { "Picture" }, "", false, false));
     }
     debug_assert_eq!(entries.iter().flat_map(|e| e.0).count(), items.len());
     let mut width = 20;
@@ -1837,11 +1746,7 @@ fn menu_list(
             bar.ctx.surf.fill_rect([x + 6., y, w - 12., 1.], p.hairline);
         }
         if let (Some(i), true) = (item, enabled) {
-            let hit = if context {
-                StudioHit::ContextMenuItem(i)
-            } else {
-                StudioHit::PopoverItem(i)
-            };
+            let hit = StudioHit::ContextMenuItem(i);
             bar.register(r, hit);
             if highlighted(bar, view, i, hit) {
                 bar.pill(r, p.accent_soft_hover);
@@ -1923,7 +1828,8 @@ fn font_picker(
     }
 }
 
-/// One row of shape tiles under category headers.
+/// Shape preset tiles drawn from their own geometry, with the focused
+/// preset's category and name underneath.
 fn shape_gallery(
     bar: &mut Chrome<'_, '_>,
     view: &StudioFrameView<'_>,
@@ -1935,23 +1841,9 @@ fn shape_gallery(
     let cols = popover_columns(RibbonPopover::ShapeGallery);
     let tile = 6;
     let tile_rows = items.len().div_ceil(cols) as u16;
-    let card = place(
-        bar.area,
-        at,
-        cols as u16 * tile + 2,
-        1 + tile_rows * 2 + 1 + 2,
-    );
+    let card = place(bar.area, at, cols as u16 * tile + 2, tile_rows * 2 + 1 + 2);
     bar.card(card, false);
     let mut body = card.inner(Margin::new(1, 1));
-    let mut header = rows(&mut body, 1);
-    for (span, en, k) in [
-        (3, "Basic shapes", "기본 도형"),
-        (2, "Lines", "선"),
-        (1, "Text", "텍스트"),
-    ] {
-        let r = columns(&mut header, span * tile);
-        bar.label(r, if ko { k } else { en }, p.ink_soft, Secondary);
-    }
     for (row_index, chunk) in items.chunks(cols).enumerate() {
         let mut line = rows(&mut body, 2);
         for (c, item) in chunk.iter().enumerate() {
@@ -1973,13 +1865,13 @@ fn shape_gallery(
             bar.ctx
                 .surf
                 .stroke_rounded_rect(rect, 6., 1., if on { p.accent } else { p.border });
-            if let Choice::Action(id) = item {
+            if let Choice::ShapePreset(preset) = item {
                 let s = (w.min(h) * 0.6).max(12.);
-                paint_action_icon(
+                preset_icon(
                     bar.ctx.surf,
                     [x + (w - s) / 2., y + (h - s) / 2., s, s],
-                    *id,
-                    p.accent,
+                    preset,
+                    p,
                 );
             }
         }
@@ -1988,13 +1880,35 @@ fn shape_gallery(
         Some(StudioHit::PopoverItem(i)) => i,
         _ => view.ui.popover_selected,
     };
-    if let Some(Choice::Action(id)) = items.get(focus) {
-        bar.label(
-            rows(&mut body, 1).inner(Margin::new(1, 0)),
-            id.label(ko),
-            p.ink,
-            Secondary,
-        );
+    let gallery = super::popovers::SHAPE_GALLERY;
+    if let Some(Choice::ShapePreset(preset)) = items.get(focus) {
+        if let Some(item) = gallery.iter().find(|i| i.preset == *preset) {
+            let label = if ko {
+                item.label_ko.to_owned()
+            } else {
+                format!("{} · {}", item.category, item.label_en)
+            };
+            let r = rows(&mut body, 1).inner(Margin::new(1, 0));
+            bar.label(r, &label, p.ink, Secondary);
+        }
+    }
+}
+
+/// Preset `name` outlined over a soft fill in `rect`; lines stroke only.
+fn preset_icon(surf: &mut PixelSurface<'_>, [x, y, w, h]: [f32; 4], name: &str, p: StudioPalette) {
+    let geom = crate::render::geom_paths::preset_geom_path(name, &[], w, h);
+    for styled in geom.paths {
+        let Some(path) = crate::render::geom_paths::to_tiny_skia_path(&styled.cmds)
+            .and_then(|path| path.transform(tiny_skia::Transform::from_translate(x, y)))
+        else {
+            continue;
+        };
+        if styled.fill_mode != crate::render::geom_paths::PathFillMode::None {
+            surf.fill_path(&path, p.accent_soft);
+        }
+        if styled.stroke {
+            surf.stroke_path(&path, 1.2, p.accent);
+        }
     }
 }
 
@@ -2898,6 +2812,8 @@ pub(super) mod tests {
             Menu::FontSizePicker,
             Menu::ColorPicker(crate::studio::ColorTarget::Fill),
             Menu::Overflow,
+            Menu::TableStylePicker,
+            Menu::PasteSpecialMenu,
             Menu::ContextMenu {
                 x: 5,
                 y: 9,
@@ -2921,13 +2837,17 @@ pub(super) mod tests {
             assert_eq!(hits.hit(area.x, area.y), Some(ModalBackdrop));
             match menu {
                 Menu::ThemeGallery => assert_eq!(choices.len(), 5),
-                Menu::ShapeGallery => assert_eq!(choices.len(), 6),
+                Menu::ShapeGallery => {
+                    assert_eq!(choices.len(), crate::studio::popovers::SHAPE_GALLERY.len())
+                }
                 // Theme, five tint and shade rows, standard, then None.
                 Menu::ColorPicker(_) => assert_eq!(choices.len(), 71),
                 Menu::ArrangeMenu => assert_eq!(choices.len(), 12),
                 Menu::ContextMenu { x: 5, y: 9, .. } => assert_eq!((card.x, card.y), (5, 9)),
                 Menu::FontPicker => assert!(choices.len() >= 7),
                 Menu::FontSizePicker => assert_eq!(choices.len(), 13),
+                Menu::TableStylePicker => assert_eq!(choices.len(), 17),
+                Menu::PasteSpecialMenu => assert_eq!(choices.len(), 3),
                 _ => assert!(!choices.is_empty()),
             }
             let context = matches!(menu, Menu::ContextMenu { .. });

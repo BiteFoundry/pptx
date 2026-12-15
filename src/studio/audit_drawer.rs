@@ -167,6 +167,15 @@ pub fn apply_quick_fix(app: &mut StudioApp, index: usize) -> Result<()> {
             find.query = query;
             app.find_refresh();
         }
+        // Pictures take their alt text in the picture dialog.
+        QuickFix::AltText
+            if finding.shape_id.is_some_and(|id| {
+                selected_shape(app.session.deck().shapes(slide_id).unwrap_or_default(), id)
+                    .is_some_and(|s| matches!(s.kind, ShapeKind::Picture { .. }))
+            }) =>
+        {
+            super::popovers::open_dialog(app, ActionId::CropPicture)?
+        }
         QuickFix::AltText => format_drawer(app),
         QuickFix::EditText => {
             if app.begin_inline(slide_id, ActionId::InsertTextBox).is_err() {
