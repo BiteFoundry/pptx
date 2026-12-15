@@ -8,7 +8,10 @@ use crate::{
     audit::plain,
     render::{SceneOp, SlideScene},
 };
-use bitefoundry_pptx::{BulletSpec, FillSpec, GraphicFrameKind, ShapeKind, ShapeNode, TableData};
+use bitefoundry_pptx::{
+    BulletSpec, ColorSpec, FillSpec, GraphicFrameKind, Inheritance, PlaceholderRef, ShapeKind,
+    ShapeNode, TableData, TextStyle, Transform2D,
+};
 use bitefoundry_runtime::{sanitize_terminal_inline as inline, sanitize_terminal_text};
 use bitefoundry_tui_chrome::{
     apply_backdrop_scrim, centered_modal_rect, draw_elevated_card, fill_surface,
@@ -24,6 +27,7 @@ use ratatui::{
     widgets::{Block, Paragraph, Widget, Wrap},
     Frame,
 };
+use std::borrow::Cow;
 use unicode_width::UnicodeWidthStr;
 use StudioHit::*;
 
@@ -412,9 +416,11 @@ pub(super) fn stage(area: Rect, w: f32, h: f32, cell: (u16, u16)) -> Rect {
     )
 }
 
-fn project(inner: Rect, scene: &SlideScene, [x, y, w, h]: [f32; 4]) -> Rect {
-    let col = |n: f32| (inner.width as f32 * n / scene.width_pt).round() as u16;
-    let row = |n: f32| (inner.height as f32 * n / scene.height_pt).round() as u16;
+/// Project a transform onto `inner`, a page `page_pt` points in size.
+fn project(inner: Rect, page_pt: (f32, f32), t: Transform2D) -> Rect {
+    let [x, y, w, h] = [t.off_x, t.off_y, t.ext_cx, t.ext_cy].map(|v| v as f32 / 12700.);
+    let col = |n: f32| (inner.width as f32 * n / page_pt.0).round() as u16;
+    let row = |n: f32| (inner.height as f32 * n / page_pt.1).round() as u16;
     Rect::new(
         inner.x.saturating_add(col(x)),
         inner.y.saturating_add(row(y)),
@@ -437,6 +443,7 @@ pub(super) fn slide_card(
     let ko = view.ui.ko;
     let show = view.ui.slideshow.is_some();
     let size = &view.deck.summary().slide_size;
+    let page = (size.cx_emu as f32 / 12700., size.cy_emu as f32 / 12700.);
     let card = stage(area, size.cx_emu as f32, size.cy_emu as f32, view.cell_px);
     if card.is_empty() {
         return;
@@ -467,9 +474,27 @@ pub(super) fn slide_card(
     if inner.is_empty() {
         return;
     }
-    if let Some(scene) = scene.filter(|_| !show) {
-        for (i, g) in scene.placeholder_guides.iter().enumerate() {
-            let label = match (ko, g.kind.as_str()) {
+    // Unused layout placeholders, listed as `SlideScene::build` lists its guides.
+    let layout = inherit.and_then(|i| {
+        let mut layouts = view.deck.layouts().iter();
+        Some((
+            i,
+            layouts.find(|l| Some(&l.part_path) == i.layout_part.as_ref())?,
+        ))
+    });
+    let unused = layout.into_iter().flat_map(|(i, l)| {
+        let used = |slot: &PlaceholderRef| {
+            i.placeholders
+                .iter()
+                .any(|p| p.layout.as_ref() == Some(slot))
+        };
+        l.placeholders.iter().filter(move |s| !used(&s.placeholder))
+    });
+    let guides =
+        unused.filter_map(|s| Some((&s.placeholder.kind, s.effective_xfrm.or(s.raw_xfrm)?)));
+    if !show {
+        for (i, (kind, t)) in guides.enumerate() {
+            let label = match (ko, kind.as_str()) {
                 (true, "title" | "ctrTitle") => "제목을 입력하십시오",
                 (true, "subTitle") => "부제목을 입력하십시오",
                 (false, "title" | "ctrTitle") => "Click to add title",
@@ -477,7 +502,7 @@ pub(super) fn slide_card(
                 (true, _) => "텍스트를 입력하십시오",
                 _ => "Click to add text",
             };
-            let rect = project(inner, scene, g.rect_pt);
+            let rect = project(inner, page, t);
             if rect.is_empty() {
                 continue;
             }
@@ -502,7 +527,11 @@ pub(super) fn slide_card(
             hits.push(rect, Placeholder(i));
         }
     }
-    let shapes = match view.deck.shapes(slide.slide_id) {
+    let fetched = view.active_shapes.map_or_else(
+        || view.deck.shapes(slide.slide_id).map(Cow::Owned),
+        |shapes| Ok(Cow::Borrowed(shapes)),
+    );
+    let shapes = match fetched {
         Ok(shapes) => shapes,
         Err(e) => {
             return paint_row(
@@ -515,15 +544,8 @@ pub(super) fn slide_card(
     };
     let mut flow = inner;
     for (index, shape) in shapes.iter().enumerate() {
-        let bounds = scene.zip(shape.effective_xfrm.or(shape.raw_xfrm));
-        let mut rect = match bounds {
-            Some((scene, t)) => project(
-                inner,
-                scene,
-                [t.off_x, t.off_y, t.ext_cx, t.ext_cy].map(|v| v as f32 / 12700.),
-            ),
-            _ => flow,
-        };
+        let bounds = shape.effective_xfrm.or(shape.raw_xfrm);
+        let mut rect = bounds.map_or(flow, |t| project(inner, page, t));
         if rect.is_empty() {
             continue;
         }
@@ -540,18 +562,21 @@ pub(super) fn slide_card(
                 style = style.bg(rgb(color))
             }
         }
-        if let Some(run) = scene.and_then(|s| {
-            s.ops.iter().rev().find_map(|op| match op {
-                SceneOp::DrawText { shape_id, runs, .. } if *shape_id == shape.id => runs.first(),
+        let look = match scene {
+            Some(s) => s.ops.iter().rev().find_map(|op| match op {
+                SceneOp::DrawText { shape_id, runs, .. } if *shape_id == shape.id => {
+                    runs.first().map(|r| (r.color, r.bold, r.italic))
+                }
                 _ => None,
-            })
-        }) {
-            let [r, g, b, _] = run.color;
+            }),
+            None => inherit.and_then(|i| run_look(i, shape)),
+        };
+        if let Some(([r, g, b, _], bold, italic)) = look {
             style = style.fg(Color::Rgb(r, g, b));
-            if run.italic {
+            if italic {
                 style = style.add_modifier(Modifier::ITALIC)
             }
-            if run.bold {
+            if bold {
                 style = style.add_modifier(Modifier::BOLD)
             }
         }
@@ -625,6 +650,38 @@ pub(super) fn slide_card(
     }
 }
 
+/// The first text run's color, bold and italic as `SlideScene` text resolves
+/// them from the run, its paragraph and the placeholder or default levels.
+fn run_look(inherit: &Inheritance, shape: &ShapeNode) -> Option<([u8; 4], bool, bool)> {
+    let ShapeKind::Shape {
+        text: Some(body), ..
+    } = &shape.kind
+    else {
+        return None;
+    };
+    let (para, run) = (body.paragraphs.iter())
+        .find_map(|p| Some((p, p.runs.iter().find(|r| !r.text.is_empty())?)))?;
+    let own = inherit.placeholders.iter().find(|p| p.shape_id == shape.id);
+    let levels = &own.map_or(&inherit.default_style, |p| &p.styles).levels;
+    let styles = [
+        &run.style,
+        &para.style,
+        &levels[usize::from(para.level).min(8)],
+    ];
+    let flag =
+        |f: fn(&TextStyle) -> Option<bool>| styles.iter().find_map(|s| f(s)).unwrap_or(false);
+    let fill = styles.iter().find_map(|s| match &s.fill {
+        Some(FillSpec::Solid(c)) => Some(c.clone()),
+        _ => None,
+    });
+    let spec = fill.unwrap_or(ColorSpec::Scheme("tx1".into(), vec![]));
+    let c = inherit
+        .theme
+        .resolve(&spec, &inherit.color_map, None)
+        .unwrap_or_default();
+    Some(([c.r, c.g, c.b, 255], flag(|s| s.bold), flag(|s| s.italic)))
+}
+
 pub(super) fn layout_label(name: &str, ko: bool) -> &str {
     if !ko {
         return match name {
@@ -673,10 +730,7 @@ fn status(buf: &mut Buffer, view: &StudioFrameView<'_>, hits: &mut Hits) {
             StatusPlay,
         ),
         (
-            match (
-                ko,
-                view.protocol == bitefoundry_media::TerminalImageProtocol::Halfblock,
-            ) {
+            match (ko, view.f6_locked) {
                 (true, true) => "텍스트 보기",
                 (false, true) => "Text View",
                 (true, false) => "텍스트 보기 · F6 픽셀",
@@ -1811,6 +1865,43 @@ mod tests {
             err.contains("expected one of:") && err.contains("col"),
             "{err}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn slide_card_without_a_scene_matches_the_scene() -> anyhow::Result<()> {
+        let area = Rect::new(0, 0, 120, 40);
+        for (session, new_slide) in [
+            (DeckSession::open("tests/fixtures/deck_kr.pptx")?, false),
+            (DeckSession::blank()?, true),
+        ] {
+            let mut app = StudioApp::new(session, true, true);
+            if new_slide {
+                app.perform_action(ActionId::NewSlide);
+            }
+            app.layout = StudioLayout::compute(area, &app.ui);
+            let scene = app.ensure_scene(app.ui.selected_slide_id)?.clone();
+            let view = app.frame_view();
+            let card = |scene| {
+                let (mut buf, mut hits) = (Buffer::empty(area), Hits::new());
+                slide_card(&mut buf, &view, &mut hits, view.layout.canvas, scene);
+                (buf, hits)
+            };
+            let (with, with_hits) = card(Some(&scene));
+            let (without, without_hits) = card(None);
+            assert_eq!(with_hits.entries(), without_hits.entries());
+            assert_eq!(with, without);
+            let guides = with_hits
+                .entries()
+                .iter()
+                .filter(|(_, h)| matches!(h, Placeholder(_)));
+            assert_eq!(guides.count(), scene.placeholder_guides.len());
+            let shapes = with_hits
+                .entries()
+                .iter()
+                .filter(|(_, h)| matches!(h, CanvasShape(_)));
+            assert!(shapes.count() > 0 || new_slide);
+        }
         Ok(())
     }
 }

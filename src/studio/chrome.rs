@@ -1,4 +1,5 @@
 //! Each surface starts at its slot's origin. Mouse and cursor coordinates stay absolute.
+use super::geom::{CanvasCacheKey, CanvasRasterCache};
 use super::{
     actions, icons::paint_action_icon, input::InputOutcome, ActionId, DrawerKind, EditMode,
     FindMatch, FormatPainterMode, RibbonPopover, RibbonTabId, StudioApp, StudioFrameView,
@@ -8,11 +9,11 @@ use crate::render::{render_scene_to_surface, MediaCache, SlideScene};
 use anyhow::{ensure, Context, Result};
 use bitefoundry_pixel_ui::{
     cell_pixels, ui_font_px, DrawCtx, PixelHitCollector, PixelSurface, PxRect, Rgba, StudioPalette,
-    UiFontRole,
+    TextShapeCache, UiFontRole,
 };
 use bitefoundry_pptx::{
     builtin_themes, BulletSpec, ColorSpec, FillSpec, GraphicFrameKind, PptxEdit, ShapeKind,
-    TextAlign, TextBody, TextStyle,
+    ShapeNode, TextAlign, TextBody, TextStyle,
 };
 use bitefoundry_tui_chrome::{centered_modal_rect, selection_offset, Editor, ToastLevel};
 use bitefoundry_tui_mouse::HitMap;
@@ -21,8 +22,25 @@ use ratatui::{
     crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind},
     layout::{Margin, Rect},
 };
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use tiny_skia::Transform;
 use unicode_width::UnicodeWidthStr;
 use UiFontRole::{Primary, ScaleBadge, Secondary};
+
+thread_local! {
+    /// Shaped chrome labels, keyed by session and font generation.
+    static LABELS: RefCell<TextShapeCache> = RefCell::new(TextShapeCache::new());
+    static FAMILIES: RefCell<Families> = const { RefCell::new(None) };
+    static PRESETS: RefCell<Presets> = RefCell::default();
+}
+
+/// Font picker families per (session, font generation, system fonts).
+type Families = Option<((u64, u64, bool), Rc<[String]>)>;
+/// Shape gallery outlines with their fill and stroke flags, at one icon size.
+type Presets = (
+    u32,
+    HashMap<&'static str, Rc<[(tiny_skia::Path, bool, bool)]>>,
+);
 
 pub(super) fn columns(row: &mut Rect, width: u16) -> Rect {
     let span = Rect {
@@ -88,8 +106,7 @@ pub(super) fn selected_style(view: &StudioFrameView<'_>) -> Option<TextStyle> {
             run.map(|(_, r)| r.clone()),
         )
     } else {
-        let id = view.ui.selected_shape_id?;
-        let shape = super::selected_shape(view.deck.shapes(view.ui.selected_slide_id).ok()?, id)?;
+        let shape = selected_node(view)?;
         let p = match shape.kind {
             ShapeKind::Shape {
                 text: Some(text), ..
@@ -171,13 +188,24 @@ fn text_color(view: &StudioFrameView<'_>, style: &TextStyle) -> [u8; 3] {
         .unwrap_or([0xc0, 0, 0])
 }
 
-fn selected_node(view: &StudioFrameView<'_>) -> Option<bitefoundry_pptx::ShapeNode> {
-    let id = view.ui.selected_shape_id?;
-    let shapes = view
-        .deck
-        .shapes(view.ui.selected_slide_id)
-        .unwrap_or_default();
-    super::selected_shape(shapes, id)
+/// The selected shape, from the active slide's parsed shapes when they are this slide's.
+fn selected_node(view: &StudioFrameView<'_>) -> Option<ShapeNode> {
+    fn find(shapes: &[ShapeNode], id: u32) -> Option<&ShapeNode> {
+        shapes.iter().find_map(|s| match &s.kind {
+            _ if s.id == id => Some(s),
+            ShapeKind::Group { children, .. } => find(children, id),
+            _ => None,
+        })
+    }
+    let (id, slide) = (view.ui.selected_shape_id?, view.ui.selected_slide_id);
+    let active = view.deck.slides().get(view.active_slide_index);
+    let cached = view
+        .active_shapes
+        .filter(|_| active.is_some_and(|s| s.slide_id == slide));
+    match cached {
+        Some(shapes) => find(shapes, id).cloned(),
+        None => super::selected_shape(view.deck.shapes(slide).ok()?, id),
+    }
 }
 
 /// Fill and outline of the selected shape, or the default accent pair.
@@ -199,11 +227,20 @@ fn shape_colors(view: &StudioFrameView<'_>) -> ([u8; 3], [u8; 3]) {
 
 /// Hover help for ribbon commands and tabs: the label and its shortcut.
 pub fn tooltip_text(view: &StudioFrameView<'_>) -> Option<String> {
-    let ko = view.ui.ko;
-    match view.ui.hover? {
+    tooltip_for_hit(view.ui.hover, view.ui.ko, view.undo_label, view.redo_label)
+}
+
+/// [`tooltip_text`] for any hovered hit; input compares it to skip status repaints.
+pub(super) fn tooltip_for_hit(
+    hit: Option<StudioHit>,
+    ko: bool,
+    undo: Option<&str>,
+    redo: Option<&str>,
+) -> Option<String> {
+    match hit? {
         StudioHit::Action(id) => {
             let meta = actions::meta(id);
-            let label = match (id, view.undo_label, view.redo_label) {
+            let label = match (id, undo, redo) {
                 (ActionId::Undo, Some(last), _) | (ActionId::Redo, _, Some(last)) => {
                     format!("{}: {last}", meta.label(ko))
                 }
@@ -250,8 +287,11 @@ pub(super) struct Chrome<'a, 'b> {
     pub ctx: &'a mut DrawCtx<'b>,
     pub hits: &'a mut HitMap<StudioHit>,
     pub area: Rect,
+    /// The absolute cells at the surface's pixel origin; `area` by default.
+    pub origin: Rect,
     pub cell: (u16, u16),
     pub hover: Option<StudioHit>,
+    font_key: u64,
 }
 
 impl<'a, 'b> Chrome<'a, 'b> {
@@ -264,14 +304,27 @@ impl<'a, 'b> Chrome<'a, 'b> {
         Self {
             ctx,
             area,
+            origin: area,
             hits,
             cell: view.cell_px,
             hover: view.ui.hover,
+            font_key: view.session_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ view.font_gen,
         }
     }
 
     pub fn px(&self, r: Rect) -> PxRect {
-        cell_pixels(r, self.area, self.cell)
+        cell_pixels(r, self.origin, self.cell)
+    }
+
+    fn measure(&mut self, text: &str, px: f32) -> f32 {
+        let (ctx, key) = (&mut *self.ctx, self.font_key);
+        LABELS.with_borrow_mut(|cache| ctx.measure_text_cached(cache, key, text, px, Attrs::new()))
+    }
+
+    fn text(&mut self, text: &str, rect: PxRect, px: f32, color: Rgba) {
+        let (ctx, key) = (&mut *self.ctx, self.font_key);
+        LABELS
+            .with_borrow_mut(|c| ctx.draw_text_cached(c, key, text, rect, px, color, Attrs::new()));
     }
 
     pub fn register(&mut self, area: Rect, hit: StudioHit) {
@@ -287,22 +340,20 @@ impl<'a, 'b> Chrome<'a, 'b> {
     }
 
     pub(super) fn width(&mut self, text: &str, role: UiFontRole) -> u16 {
-        let w = self.ctx.measure_text(text, self.size(role), Attrs::new());
+        let w = self.measure(text, self.size(role));
         (w / f32::from(self.cell.0)).ceil() as u16
     }
 
     pub fn center(&mut self, r: Rect, text: &str, color: Rgba, role: UiFontRole) {
         let [x, y, w, h] = self.px(r);
         let px = self.size(role);
-        let advance = self.ctx.measure_text(text, px, Attrs::new());
+        let advance = self.measure(text, px);
         let pad = ((w - advance) * 0.5).floor().max(0.);
-        self.ctx
-            .draw_text(text, [x + pad, y, w - pad, h], px, color, Attrs::new());
+        self.text(text, [x + pad, y, w - pad, h], px, color);
     }
 
     pub fn label(&mut self, r: Rect, text: &str, color: Rgba, role: UiFontRole) {
-        self.ctx
-            .draw_text(text, self.px(r), self.size(role), color, Attrs::new());
+        self.text(text, self.px(r), self.size(role), color);
     }
 
     pub(super) fn pill(&mut self, r: Rect, color: Rgba) {
@@ -378,17 +429,11 @@ impl<'a, 'b> Chrome<'a, 'b> {
         let p = self.ctx.palette;
         let [x, y, w, h] = self.px(r);
         let px = self.size(ScaleBadge);
-        let tw = (self.ctx.measure_text(text, px, Attrs::new()) + 6.).min(w);
+        let tw = (self.measure(text, px) + 6.).min(w);
         let bh = (px * 1.4).min(h);
         let rect = [x + w - tw, y, tw, bh];
         self.ctx.surf.fill_rounded_rect(rect, 3., p.ink);
-        self.ctx.draw_text(
-            text,
-            [rect[0] + 3., rect[1], tw - 3., bh],
-            px,
-            p.chrome_bg,
-            Attrs::new(),
-        );
+        self.text(text, [rect[0] + 3., rect[1], tw - 3., bh], px, p.chrome_bg);
     }
 
     /// Mixed formatting: a dim outline instead of a filled pill.
@@ -833,9 +878,12 @@ pub fn paint_top(view: &StudioFrameView<'_>, ctx: &mut DrawCtx<'_>, hits: &mut H
             None,
         ),
     ] {
+        if !on {
+            continue;
+        }
         let label = if ko { ko_label } else { en };
         let width = bar.width(label, Secondary) + 3;
-        if !on || title.width < width + 16 {
+        if title.width < width + 16 {
             continue;
         }
         let r = trailing(&mut title, width);
@@ -1044,9 +1092,80 @@ pub fn paint_canvas_stage(
     surf: &mut PixelSurface<'_>,
     hits: &mut HitMap<StudioHit>,
 ) {
-    let mut area = view.layout.canvas;
-    if area.is_empty() {
+    let Some(dst) = stage_frame(view, surf, hits) else {
         return;
+    };
+    let key = studio_media_key(view.session_id, view.media_epoch);
+    render_scene_to_surface(scene, view.deck, key, media, fonts, swash, surf, dst);
+    paint_inline_strip(view, fonts, swash, surf, hits);
+}
+
+/// [`paint_canvas_stage`] that rasterizes the slide body only when its inputs
+/// or its visible clip change, then blits it.
+#[allow(dead_code)] // Stage 3C
+#[expect(clippy::too_many_arguments, reason = "plus the cache")]
+pub(super) fn paint_canvas_stage_cached(
+    view: &StudioFrameView<'_>,
+    scene: &SlideScene,
+    media: &mut MediaCache,
+    fonts: &mut FontSystem,
+    swash: &mut SwashCache,
+    cache: &mut CanvasRasterCache,
+    surf: &mut PixelSurface<'_>,
+    hits: &mut HitMap<StudioHit>,
+) {
+    let Some(dst @ [dx, dy, dw, dh]) = stage_frame(view, surf, hits) else {
+        return;
+    };
+    let (sw, sh) = (surf.width() as i32, surf.height() as i32);
+    let [cx0, cx1] = [dx.floor(), (dx + dw).ceil()].map(|v| (v as i32).clamp(0, sw));
+    let [cy0, cy1] = [dy.floor(), (dy + dh).ceil()].map(|v| (v as i32).clamp(0, sh));
+    let key = CanvasCacheKey {
+        session_id: view.session_id,
+        deck_epoch: view.deck_epoch,
+        scene_gen: view.scene_gen,
+        media_epoch: view.media_epoch,
+        font_gen: view.font_gen,
+        slide_id: scene.slide_id,
+        dst_bits: dst.map(|v| if v == 0. { 0 } else { v.to_bits() }),
+        canvas_px: [surf.width(), surf.height()],
+        clip_px: [cx0, cy0, cx1, cy1],
+    };
+    if cache.key != Some(key) {
+        cache.clear();
+        let (w, h) = ((cx1 - cx0) as u32, (cy1 - cy0) as u32);
+        if let Some(mut pix) = tiny_skia::Pixmap::new(w, h) {
+            let mut body = PixelSurface::new(pix.data_mut(), w, h);
+            let at = [dx - cx0 as f32, dy - cy0 as f32, dw, dh];
+            let media_key = studio_media_key(view.session_id, view.media_epoch);
+            render_scene_to_surface(
+                scene, view.deck, media_key, media, fonts, swash, &mut body, at,
+            );
+            (cache.key, cache.pixmap) = (Some(key), Some(pix));
+        }
+    }
+    if let Some(pix) = &cache.pixmap {
+        let (at, q) = ((cx0 as f32, cy0 as f32), tiny_skia::FilterQuality::Nearest);
+        surf.draw_pixmap(
+            pix.as_ref(),
+            Transform::from_translate(at.0, at.1),
+            q,
+            1.,
+            None,
+        );
+    }
+    paint_inline_strip(view, fonts, swash, surf, hits);
+}
+
+/// The desk, page shadow and border; returns where the slide body goes.
+fn stage_frame(
+    view: &StudioFrameView<'_>,
+    surf: &mut PixelSurface<'_>,
+    hits: &mut HitMap<StudioHit>,
+) -> Option<PxRect> {
+    let area = view.layout.canvas;
+    if area.is_empty() {
+        return None;
     }
     hits.push(area, StudioHit::CanvasStage);
     let p = &view.palette;
@@ -1063,44 +1182,88 @@ pub fn paint_canvas_stage(
         1.,
         p.paper_border,
     );
-    render_scene_to_surface(
-        scene,
-        view.deck,
-        view.deck_epoch,
-        media,
-        fonts,
-        swash,
-        surf,
-        dst,
-    );
+    Some(dst)
+}
 
-    if let EditMode::InlineText {
+/// The legacy label-and-field strip over the canvas while editing slide text.
+fn paint_inline_strip(
+    view: &StudioFrameView<'_>,
+    fonts: &mut FontSystem,
+    swash: &mut SwashCache,
+    surf: &mut PixelSurface<'_>,
+    hits: &mut HitMap<StudioHit>,
+) {
+    let EditMode::InlineText {
         is_notes: false,
         label,
         ..
     } = &view.ui.edit_mode
-    {
-        let mut slot = Slot {
-            area,
-            surf,
-            fonts,
-            swash,
-            hits,
-        };
-        let mut strip = rows(&mut area, 2);
-        slot.tile(view, strip, |bar| {
-            bar.ctx.surf.clear(p.surface_elevated);
-            let width = (bar.width(label, Secondary) + 3).min(strip.width / 3);
-            bar.center(columns(&mut strip, width), label, p.accent, Secondary);
-            let at = view.draft.floor_char_boundary(view.editor.caret);
-            let start = view.draft[..at].rfind('\n').map_or(0, |i| i + 1);
-            let line = view.draft[start..].split('\n').next().unwrap_or_default();
-            if let Some((x, y)) = bar.field(view, strip, line, at - start) {
-                let [x, y, _, h] = bar.px(Rect::new(x, y, 1, strip.height));
-                bar.ctx.surf.fill_rect([x, y + 3., 2., h - 6.], p.accent);
-            }
-        });
+    else {
+        return;
+    };
+    if !view.draw_inline_strip {
+        return;
     }
+    let (p, mut area) = (&view.palette, view.layout.canvas);
+    let mut slot = Slot {
+        area,
+        surf,
+        fonts,
+        swash,
+        hits,
+    };
+    let mut strip = rows(&mut area, 2);
+    slot.tile(view, strip, |bar| {
+        bar.ctx.surf.clear(p.surface_elevated);
+        let width = (bar.width(label, Secondary) + 3).min(strip.width / 3);
+        bar.center(columns(&mut strip, width), label, p.accent, Secondary);
+        let at = view.draft.floor_char_boundary(view.editor.caret);
+        let start = view.draft[..at].rfind('\n').map_or(0, |i| i + 1);
+        let line = view.draft[start..].split('\n').next().unwrap_or_default();
+        if let Some((x, y)) = bar.field(view, strip, line, at - start) {
+            let [x, y, _, h] = bar.px(Rect::new(x, y, 1, strip.height));
+            bar.ctx.surf.fill_rect([x, y + 3., 2., h - 6.], p.accent);
+        }
+    });
+}
+
+/// The cells an open popover paints, its shadow included, within `full_area`;
+/// None when no popover is open or a dimmed modal covers `full_area`.
+/// The popovers.rs menus report the whole popover area.
+#[allow(dead_code)] // Stage 3C
+pub(super) fn overlay_bounds(
+    view: &StudioFrameView<'_>,
+    full_area: Rect,
+    hits: &HitMap<StudioHit>,
+    fonts: Option<&FontSystem>,
+) -> Option<Rect> {
+    use RibbonPopover as Menu;
+    let normal = matches!(
+        view.ui.edit_mode,
+        EditMode::Normal | EditMode::InlineText { .. }
+    );
+    let menu = view.ui.active_popover.filter(|_| normal)?;
+    let area = view.layout.top.union(view.layout.status);
+    // The overlay paints into a cleared hit map, where overflow lists every tab action.
+    let n = popover_items(view, &HitMap::new(), fonts).len();
+    if area.is_empty() || (n == 0 && menu != Menu::FontPicker) {
+        return None;
+    }
+    let card = popover_card(view, area, popover_anchor(view, hits, menu), menu, n).unwrap_or(area);
+    // `PixelSurface::shadow` spreads 6 px and drops 4 px.
+    let (cw, ch) = (view.cell_px.0.max(1), view.cell_px.1.max(1));
+    let (dx, dy, down) = (6u16.div_ceil(cw), 6u16.div_ceil(ch), 10u16.div_ceil(ch));
+    let (w, h) = (
+        card.width.saturating_add(2 * dx),
+        card.height.saturating_add(dy + down),
+    );
+    let r = Rect::new(card.x.saturating_sub(dx), card.y.saturating_sub(dy), w, h);
+    Some(r.intersection(full_area))
+}
+
+/// Media cache key of one session's media generation, top bit clear.
+pub(super) fn studio_media_key(session_id: u64, media_epoch: u64) -> u64 {
+    (session_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ media_epoch.rotate_left(32)) & !(1u64 << 63)
 }
 
 pub(super) fn font_sizes(view: &StudioFrameView<'_>) -> (Vec<u32>, usize) {
@@ -1218,39 +1381,31 @@ pub(super) fn popover_items(
                 .collect();
         }
         Menu::FontPicker => {
-            let curated = [
-                "Aptos",
-                "Arial",
-                "Calibri",
-                "Georgia",
-                "Malgun Gothic",
-                "Noto Sans CJK KR",
-                "Times New Roman",
-            ];
-            let system = fonts
-                .map(|fonts| {
-                    fonts
-                        .db()
-                        .faces()
-                        .filter_map(|face| face.families.first().map(|(name, _)| name.as_str()))
-                        .filter(|name| !curated.contains(name))
-                        .collect::<std::collections::BTreeSet<_>>()
-                })
-                .unwrap_or_default();
-            let filter = view.ui.font_filter.to_lowercase();
-            return curated
-                .into_iter()
-                .chain(system)
-                .filter(|name| filter.is_empty() || name.to_lowercase().contains(&filter))
-                .map(|name| Choice::Font(name.to_owned()))
+            // The same order as `popovers::filtered_fonts`, listed once per font generation.
+            let key = (view.session_id, view.font_gen, fonts.is_some());
+            let all = FAMILIES.with_borrow_mut(|cache| match cache {
+                Some((k, all)) if *k == key => all.clone(),
+                _ => cache
+                    .insert((key, super::popovers::filtered_fonts(fonts, "").into()))
+                    .1
+                    .clone(),
+            });
+            let needle = view.ui.font_filter.trim().to_lowercase();
+            return (all.iter())
+                .filter(|name| name.to_lowercase().contains(&needle))
+                .map(|name| Choice::Font(name.clone()))
                 .collect();
         }
     };
     actions.iter().copied().map(Choice::Action).collect()
 }
 
-pub(super) fn paint_popover(
+/// The open popover, placed in `area` and painted onto a surface whose pixel
+/// origin is `origin`'s. The popovers.rs menus paint at `area`'s origin.
+fn paint_popover_in(
     view: &StudioFrameView<'_>,
+    area: Rect,
+    origin: Rect,
     ctx: &mut DrawCtx<'_>,
     hits: &mut HitMap<StudioHit>,
 ) {
@@ -1263,65 +1418,27 @@ pub(super) fn paint_popover(
     if super::popovers::paint_popover_extra(view, ctx, hits) {
         return;
     }
-    let top = view.layout.top;
-    let area = top.union(view.layout.status);
     let items = popover_items(view, hits, Some(ctx.fonts));
     if area.is_empty() || (items.is_empty() && menu != Menu::FontPicker) {
         return;
     }
+    let at = popover_anchor(view, hits, menu);
+    let Some(card) = popover_card(view, area, at, menu, items.len()) else {
+        return;
+    };
     let mut bar = Chrome::new(view, area, ctx, hits);
+    bar.origin = origin;
     let p = view.palette;
     let ko = view.ui.ko;
-    let below = |id| {
-        let x = bar
-            .hits
-            .find_rect(|h| *h == StudioHit::Action(id))
-            .map_or(top.x, |r| r.x);
-        (x, top.bottom())
-    };
-    let (x, y) = match menu {
-        Menu::LayoutGallery => below(ActionId::LayoutGallery),
-        Menu::ThemeGallery => below(ActionId::ThemeGallery),
-        Menu::ShapeGallery => below(ActionId::ShapeGallery),
-        Menu::ArrangeMenu => below(ActionId::ArrangeMenu),
-        Menu::FontPicker => below(ActionId::FontFamily),
-        Menu::FontSizePicker => below(ActionId::FontSize),
-        Menu::ColorPicker(ColorTarget::Text) => below(ActionId::TextColor),
-        Menu::ColorPicker(ColorTarget::Fill) => below(ActionId::ShapeFill),
-        Menu::ColorPicker(ColorTarget::Outline) => below(ActionId::ShapeOutline),
-        Menu::ContextMenu { x, y, .. } => (x, y),
-        Menu::Overflow => (top.right(), top.bottom()),
-        Menu::TableGridPicker { .. } => below(ActionId::InsertTable),
-        Menu::TableStylePicker => below(ActionId::TableStyleGallery),
-        Menu::PasteSpecialMenu => below(ActionId::PasteSpecial),
-    };
     match menu {
-        Menu::ColorPicker(target) => return color_picker(&mut bar, view, (x, y), &items, target),
-        Menu::ContextMenu { .. } => return menu_list(&mut bar, view, (x, y), &items),
-        Menu::FontPicker => return font_picker(&mut bar, view, (x, y), &items),
-        Menu::ShapeGallery => return shape_gallery(&mut bar, view, (x, y), &items),
+        Menu::ColorPicker(target) => return color_picker(&mut bar, view, card, &items, target),
+        Menu::ContextMenu { .. } => return menu_list(&mut bar, view, at, &items),
+        Menu::FontPicker => return font_picker(&mut bar, view, card, &items),
+        Menu::ShapeGallery => return shape_gallery(&mut bar, view, card, &items),
         _ => {}
     }
-    let (cell_w, preferred_cols, cell_h) = match menu {
-        Menu::LayoutGallery => (26, 3, 3),
-        Menu::ThemeGallery => (32, 1, 2),
-        Menu::FontSizePicker => (7, 1, 1),
-        _ => (28, 1, 1),
-    };
-    let n = items.len();
-    let max_cols = (area.width.saturating_sub(2) / cell_w).max(1);
-    let cols = usize::from(preferred_cols.min(max_cols)).min(n) as u16;
-    let row_count = n.div_ceil(cols as usize);
-    let height = area.height.saturating_sub(2);
-    let row_h = cell_h.min((height as usize / row_count).max(1) as u16);
-    let w = (cols * cell_w + 2).min(area.width);
-    let h = (row_count * row_h as usize + 2).min(area.height as usize) as u16;
-    let card = Rect::new(
-        x.clamp(area.x, area.right() - w),
-        y.clamp(area.y, area.bottom() - h),
-        w,
-        h,
-    );
+    let (cell_w, cols, row_h) = grid_cells(menu, area, items.len());
+    let row_count = items.len().div_ceil(cols as usize);
     bar.card(card, false);
     let mut grid = card.inner(Margin::new(1, 1));
     let offset = selection_offset(
@@ -1439,6 +1556,93 @@ pub(super) fn paint_popover(
             }
         }
     }
+}
+
+/// Where a popover opens: under its ribbon button, at the click, or under the
+/// ribbon's right end.
+fn popover_anchor(
+    view: &StudioFrameView<'_>,
+    hits: &HitMap<StudioHit>,
+    menu: RibbonPopover,
+) -> (u16, u16) {
+    use super::ColorTarget;
+    use RibbonPopover as Menu;
+    let top = view.layout.top;
+    let below = |id| {
+        let x = hits
+            .find_rect(|h| *h == StudioHit::Action(id))
+            .map_or(top.x, |r| r.x);
+        (x, top.bottom())
+    };
+    match menu {
+        Menu::LayoutGallery => below(ActionId::LayoutGallery),
+        Menu::ThemeGallery => below(ActionId::ThemeGallery),
+        Menu::ShapeGallery => below(ActionId::ShapeGallery),
+        Menu::ArrangeMenu => below(ActionId::ArrangeMenu),
+        Menu::FontPicker => below(ActionId::FontFamily),
+        Menu::FontSizePicker => below(ActionId::FontSize),
+        Menu::ColorPicker(ColorTarget::Text) => below(ActionId::TextColor),
+        Menu::ColorPicker(ColorTarget::Fill) => below(ActionId::ShapeFill),
+        Menu::ColorPicker(ColorTarget::Outline) => below(ActionId::ShapeOutline),
+        Menu::ContextMenu { x, y, .. } => (x, y),
+        Menu::Overflow => (top.right(), top.bottom()),
+        Menu::TableGridPicker { .. } => below(ActionId::InsertTable),
+        Menu::TableStylePicker => below(ActionId::TableStyleGallery),
+        Menu::PasteSpecialMenu => below(ActionId::PasteSpecial),
+    }
+}
+
+/// Cell width, columns and row height of a grid popover with `n` items.
+fn grid_cells(menu: RibbonPopover, area: Rect, n: usize) -> (u16, u16, u16) {
+    let (cell_w, preferred_cols, cell_h) = match menu {
+        RibbonPopover::LayoutGallery => (26, 3, 3),
+        RibbonPopover::ThemeGallery => (32, 1, 2),
+        RibbonPopover::FontSizePicker => (7, 1, 1),
+        _ => (28, 1, 1),
+    };
+    let max_cols = (area.width.saturating_sub(2) / cell_w).max(1);
+    let cols = usize::from(preferred_cols.min(max_cols)).min(n) as u16;
+    let height = area.height.saturating_sub(2) as usize;
+    let row_h = cell_h.min((height / n.div_ceil(cols.into())).max(1) as u16);
+    (cell_w, cols, row_h)
+}
+
+/// The card of a popover with `n` items that chrome paints, opened at `at`.
+/// Context menus span `area`'s width since their width is measured when painted.
+fn popover_card(
+    view: &StudioFrameView<'_>,
+    area: Rect,
+    at: (u16, u16),
+    menu: RibbonPopover,
+    n: usize,
+) -> Option<Rect> {
+    use RibbonPopover as Menu;
+    let n16 = n as u16;
+    Some(match menu {
+        Menu::ColorPicker(_) => {
+            let recent = color_rows(&view.ui.recent_colors).len() > 7;
+            place(area, at, 32, 13 + if recent { 2 } else { 0 })
+        }
+        Menu::ContextMenu { .. } => place(area, at, area.width, n16 + 2),
+        Menu::FontPicker => place(area, at, 34, area.height.saturating_sub(5).clamp(1, 12) + 3),
+        Menu::ShapeGallery => {
+            let cols = popover_columns(menu);
+            place(
+                area,
+                at,
+                cols as u16 * 6 + 2,
+                n.div_ceil(cols) as u16 * 2 + 3,
+            )
+        }
+        Menu::TableGridPicker { .. } | Menu::TableStylePicker | Menu::PasteSpecialMenu => {
+            return None
+        }
+        _ => {
+            let (cell_w, cols, row_h) = grid_cells(menu, area, n);
+            let h = n.div_ceil(cols.into()) as u16 * row_h + 2;
+            place(area, at, cols * cell_w + 2, h)
+        }
+    })
 }
 
 /// Columns of a popover grid, for arrow keys. One means a plain list.
@@ -1635,16 +1839,13 @@ fn highlighted(bar: &Chrome<'_, '_>, view: &StudioFrameView<'_>, i: usize, hit: 
 fn color_picker(
     bar: &mut Chrome<'_, '_>,
     view: &StudioFrameView<'_>,
-    at: (u16, u16),
+    card: Rect,
     items: &[Choice],
     target: super::ColorTarget,
 ) {
     let p = view.palette;
     let ko = view.ui.ko;
     let swatches = color_rows(&view.ui.recent_colors);
-    let recent = swatches.len() > 7;
-    let height = 2 + 1 + 6 + 2 + if recent { 2 } else { 0 } + 2;
-    let card = place(bar.area, at, 10 * 3 + 2, height);
     bar.card(card, false);
     let mut body = card.inner(Margin::new(1, 1));
     let headers = [
@@ -1763,16 +1964,9 @@ fn menu_list(
 }
 
 /// Search field over a scrolling list. Each name is drawn in its own face.
-fn font_picker(
-    bar: &mut Chrome<'_, '_>,
-    view: &StudioFrameView<'_>,
-    at: (u16, u16),
-    items: &[Choice],
-) {
+fn font_picker(bar: &mut Chrome<'_, '_>, view: &StudioFrameView<'_>, card: Rect, items: &[Choice]) {
     let p = view.palette;
     let ko = view.ui.ko;
-    let visible = bar.area.height.saturating_sub(5).clamp(1, 12);
-    let card = place(bar.area, at, 34, visible + 3);
     bar.card(card, false);
     let mut body = card.inner(Margin::new(1, 1));
     let search = rows(&mut body, 1);
@@ -1833,15 +2027,13 @@ fn font_picker(
 fn shape_gallery(
     bar: &mut Chrome<'_, '_>,
     view: &StudioFrameView<'_>,
-    at: (u16, u16),
+    card: Rect,
     items: &[Choice],
 ) {
     let p = view.palette;
     let ko = view.ui.ko;
     let cols = popover_columns(RibbonPopover::ShapeGallery);
     let tile = 6;
-    let tile_rows = items.len().div_ceil(cols) as u16;
-    let card = place(bar.area, at, cols as u16 * tile + 2, tile_rows * 2 + 1 + 2);
     bar.card(card, false);
     let mut body = card.inner(Margin::new(1, 1));
     for (row_index, chunk) in items.chunks(cols).enumerate() {
@@ -1895,18 +2087,37 @@ fn shape_gallery(
 }
 
 /// Preset `name` outlined over a soft fill in `rect`; lines stroke only.
-fn preset_icon(surf: &mut PixelSurface<'_>, [x, y, w, h]: [f32; 4], name: &str, p: StudioPalette) {
-    let geom = crate::render::geom_paths::preset_geom_path(name, &[], w, h);
-    for styled in geom.paths {
-        let Some(path) = crate::render::geom_paths::to_tiny_skia_path(&styled.cmds)
-            .and_then(|path| path.transform(tiny_skia::Transform::from_translate(x, y)))
-        else {
+fn preset_icon(
+    surf: &mut PixelSurface<'_>,
+    [x, y, w, h]: [f32; 4],
+    name: &'static str,
+    p: StudioPalette,
+) {
+    use crate::render::geom_paths::{preset_geom_path, to_tiny_skia_path, PathFillMode};
+    // Icons are square, so one size keys all 44 gallery outlines.
+    let paths = PRESETS.with_borrow_mut(|(size, cache)| {
+        if *size != w.to_bits() {
+            *size = w.to_bits();
+            cache.clear();
+        }
+        let paths = cache.entry(name).or_insert_with(|| {
+            let geom = preset_geom_path(name, &[], w, h).paths.into_iter();
+            geom.filter_map(|s| {
+                let fill = s.fill_mode != PathFillMode::None;
+                Some((to_tiny_skia_path(&s.cmds)?, fill, s.stroke))
+            })
+            .collect()
+        });
+        paths.clone()
+    });
+    for (path, fill, stroke) in paths.iter() {
+        let Some(path) = path.clone().transform(Transform::from_translate(x, y)) else {
             continue;
         };
-        if styled.fill_mode != crate::render::geom_paths::PathFillMode::None {
+        if *fill {
             surf.fill_path(&path, p.accent_soft);
         }
-        if styled.stroke {
+        if *stroke {
             surf.stroke_path(&path, 1.2, p.accent);
         }
     }
@@ -2332,11 +2543,24 @@ pub fn paint_modal_overlay(
     ctx: &mut DrawCtx<'_>,
     hits: &mut HitMap<StudioHit>,
 ) -> Option<(u16, u16)> {
+    let area = view.layout.top.union(view.layout.status);
+    paint_modal_overlay_in(view, area, area, ctx, hits)
+}
+
+/// [`paint_modal_overlay`] laid out over `full_area` onto a surface whose
+/// pixel origin is `local_area`'s. Modals still dim and hit all of `full_area`.
+pub(super) fn paint_modal_overlay_in(
+    view: &StudioFrameView<'_>,
+    full_area: Rect,
+    local_area: Rect,
+    ctx: &mut DrawCtx<'_>,
+    hits: &mut HitMap<StudioHit>,
+) -> Option<(u16, u16)> {
     use EditMode::*;
     let ko = view.ui.ko;
     let mode = &view.ui.edit_mode;
     if matches!(mode, Normal | InlineText { .. }) {
-        paint_popover(view, ctx, hits);
+        paint_popover_in(view, full_area, local_area, ctx, hits);
         return None;
     }
     let (title, height) = match mode {
@@ -2349,12 +2573,13 @@ pub fn paint_modal_overlay(
         Help => (ActionId::OpenHelp.label(ko), 18),
         _ => return None,
     };
-    let area = view.layout.top.union(view.layout.status);
+    let area = full_area;
     if area.is_empty() {
         return None;
     }
     let p = view.palette;
     let mut bar = Chrome::new(view, area, ctx, hits);
+    bar.origin = local_area;
     let card = centered_modal_rect(area, 68, height);
     bar.card(card, true);
     let mut body = card.inner(Margin::new(2, 1));
@@ -2868,6 +3093,118 @@ pub(super) mod tests {
                 assert_eq!(r.intersection(card), r);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_bounds_cover_popovers_and_skip_dimmed_modals() -> anyhow::Result<()> {
+        use RibbonPopover as Menu;
+        let mut app = StudioApp::blank(false, false)?;
+        let mut fonts = StudioFonts::default();
+        let area = Rect::new(1, 3, 80, 24);
+        app.layout = StudioLayout::compute(area, &app.ui);
+        for menu in [
+            Menu::LayoutGallery,
+            Menu::ThemeGallery,
+            Menu::ShapeGallery,
+            Menu::ArrangeMenu,
+            Menu::FontPicker,
+            Menu::FontSizePicker,
+            Menu::ColorPicker(crate::studio::ColorTarget::Text),
+            Menu::Overflow,
+            Menu::TableStylePicker,
+            Menu::ContextMenu {
+                x: 70,
+                y: 20,
+                slide_index: None,
+            },
+        ] {
+            app.ui.active_popover = Some(menu);
+            let v = app.frame_view();
+            let (hits, _) = draw(&v, &mut fonts, area, |ctx, h| {
+                paint_top(&v, ctx, h);
+                paint_modal_overlay(&v, ctx, h);
+            });
+            let card = hits.find_rect(|h| *h == ModalCard).unwrap();
+            let bounds = overlay_bounds(&v, area, &hits, Some(&fonts.fonts)).unwrap();
+            assert_eq!(bounds.union(card), bounds, "{menu:?}");
+            assert_eq!(bounds.intersection(area), bounds);
+            if menu == Menu::ArrangeMenu {
+                assert!(bounds.width < area.width && bounds.height < area.height);
+                assert!(bounds.bottom() > card.bottom() && (bounds.x < card.x || card.x == area.x));
+            }
+        }
+        app.ui.active_popover = Some(Menu::ArrangeMenu);
+        let confirm = EditMode::Confirm(ConfirmSpec::standard("삭제", "삭제할까요?"));
+        for mode in [confirm, EditMode::Help, EditMode::Normal] {
+            app.ui.edit_mode = mode;
+            if matches!(app.ui.edit_mode, EditMode::Normal) {
+                app.perform_action(ActionId::ExportPdf);
+                assert!(matches!(app.ui.edit_mode, EditMode::Export(_)));
+                app.ui.active_popover = Some(Menu::ArrangeMenu);
+            }
+            let v = app.frame_view();
+            assert_eq!(overlay_bounds(&v, area, &HitMap::new(), None), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn canvas_cache_reuses_the_body_until_its_key_changes() -> anyhow::Result<()> {
+        let mut app = StudioApp::blank(false, false)?;
+        app.perform_action(ActionId::InsertTextBox);
+        app.cancel_inline_edit();
+        app.layout = StudioLayout::compute(AREA, &app.ui);
+        let mut fonts = StudioFonts::default();
+        let id = app.ui.selected_slide_id;
+        let scene = SlideScene::build(app.session.deck(), id, &mut fonts.fonts)?;
+        let (w_pt, h_pt) = (scene.width_pt, scene.height_pt);
+        app.viewport = SlideViewport::compute(app.layout.canvas, (10, 20), w_pt, h_pt, 0.8, false);
+        let uncached = stage(&app.frame_view(), &scene, &mut fonts);
+        let mut cache = CanvasRasterCache::default();
+        let canvas = app.layout.canvas;
+        let (w, h) = (u32::from(canvas.width) * 10, u32::from(canvas.height) * 20);
+        let mut paint = |v: &StudioFrameView<'_>, cache: &mut CanvasRasterCache| {
+            let mut px = vec![0; (w * h * 4) as usize];
+            let mut surf = PixelSurface::new(&mut px, w, h);
+            let (fonts, swash) = (&mut fonts.fonts, &mut fonts.swash);
+            let mut media = MediaCache::new();
+            let mut hits = HitMap::new();
+            paint_canvas_stage_cached(
+                v, &scene, &mut media, fonts, swash, cache, &mut surf, &mut hits,
+            );
+            assert_eq!(hits.entries(), &[(canvas, CanvasStage)]);
+            px
+        };
+        // Poisons the cached body; a hit keeps the poison, a miss renders over it.
+        let poison = |cache: &mut CanvasRasterCache| {
+            let data = cache.pixmap.as_mut().unwrap().data_mut();
+            data[..4].copy_from_slice(&[1, 2, 3, 255]);
+        };
+        let poisoned = |cache: &CanvasRasterCache| {
+            cache.pixmap.as_ref().unwrap().data()[..4] == [1, 2, 3, 255]
+        };
+        let mut v = app.frame_view();
+        assert_eq!(paint(&v, &mut cache), uncached.as_flattened());
+        let key = cache.key.unwrap();
+        poison(&mut cache);
+        paint(&v, &mut cache);
+        assert!(poisoned(&cache) && cache.key == Some(key));
+        v.scene_gen += 1;
+        paint(&v, &mut cache);
+        assert!(!poisoned(&cache) && cache.key.unwrap().scene_gen == key.scene_gen + 1);
+        poison(&mut cache);
+        v.viewport.slide_rect_px[0] += 0.25;
+        paint(&v, &mut cache);
+        assert!(!poisoned(&cache) && cache.key.unwrap().dst_bits != key.dst_bits);
+        // 400% scrolled up and left covers the whole surface; off screen clips to nothing.
+        let [ox, oy, cw, ch] = v.viewport.canvas_px;
+        v.viewport.slide_rect_px = [ox - 301.5, oy - 207.25, cw * 4., ch * 4.];
+        paint(&v, &mut cache);
+        assert_eq!(cache.key.unwrap().clip_px, [0, 0, w as i32, h as i32]);
+        v.viewport.slide_rect_px = [ox - cw * 9., oy + ch * 3., cw, ch];
+        paint(&v, &mut cache);
+        assert!(cache.key.is_none() && cache.pixmap.is_none());
         Ok(())
     }
 

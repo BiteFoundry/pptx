@@ -2,8 +2,8 @@
 use super::{
     actions,
     dialogs::{self, DialogOutcome},
-    slideshow, ActionId, DrawerKind, EditMode, FormatPainterMode, RibbonPopover, RibbonTabId,
-    StudioApp, StudioHit,
+    slideshow, ActionId, DirtySlots, DrawerKind, EditMode, FormatPainterMode, RibbonPopover,
+    RibbonTabId, StudioApp, StudioHit,
 };
 use bitefoundry_pptx::PptxEdit;
 use bitefoundry_tui_chrome::{is_actionable_key, PaletteOutcome};
@@ -29,11 +29,90 @@ pub enum InputOutcome {
 use InputOutcome::*;
 
 pub fn handle_event(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome {
+    let moved = matches!(ev, Event::Mouse(m) if m.kind == MouseEventKind::Moved);
+    let selection = (app.ui.selected_slide_id, app.ui.selected_shape_id);
     let outcome = route(app, ev, area);
-    if outcome != Ignored {
+    // Hovering keeps the selection, and with it the contextual tabs.
+    let same = selection == (app.ui.selected_slide_id, app.ui.selected_shape_id);
+    if outcome != Ignored && !(moved && same) {
         app.sync_focus_context();
     }
+    if outcome == NotesOnly {
+        app.mark_dirty_preserve_hits(DirtySlots::NOTES);
+    }
     outcome
+}
+
+/// The slot that paints `hit` and its hover state.
+fn hit_slot(app: &StudioApp, hit: StudioHit) -> DirtySlots {
+    use StudioHit::*;
+    let layout = &app.layout;
+    let slot = match hit {
+        RibbonTab(_) | RibbonOverflow | StatusBadgeReload => DirtySlots::TOP,
+        FilmstripSlide(_) | FilmstripToggle | FilmstripDivider => DirtySlots::LEFT,
+        CanvasStage | CanvasShape(_) | Placeholder(_) | TableCell(..) | MiniToolbarAction(_)
+        | CanvasCommentPin(_) | CanvasScrollbarH | CanvasScrollbarV => DirtySlots::CANVAS,
+        NotesDivider | NotesArea | NotesSave => DirtySlots::NOTES,
+        StatusPlay | StatusZoomOut | StatusZoomIn | StatusZoomFit | StatusLang | StatusTheme
+        | StatusLayout | StatusZoomSlider => DirtySlots::STATUS,
+        RightDrawerDivider | FormatField(_) | FormatToggle(_) | AuditQuickFix(_)
+        | CommentEdit(_) | CommentFilterToggle | CommentScopeToggle | CommentAuthorEdit
+        | FileBrowserEntry(_) | FileBrowserUp | FileRecent(_) => DirtySlots::RIGHT_DRAWER,
+        FindInput | ReplaceInput | FindPrev | FindNext | FindReplaceOne | FindReplaceAll
+        | FindToggleCase | FindToggleWord | FindClose => DirtySlots::FIND,
+        ModalItem(_) | ModalConfirm(_) | ModalBackdrop | ModalCard | ModalInput
+        | PopoverItem(_) | ContextMenuItem(_) | PopoverSearchInput | PopoverTab(_)
+        | TableGridCell(..) | DialogField(_) | DialogGridCell(..) | DialogButton(_) => {
+            DirtySlots::OVERLAY
+        }
+        // Commands sit in the ribbon, rail, status bar, drawers and overlays.
+        Action(_) => {
+            let regions = [
+                (
+                    layout.filmstrip_overlay.unwrap_or_default(),
+                    DirtySlots::OVERLAY,
+                ),
+                (
+                    layout.right_drawer_overlay.unwrap_or_default(),
+                    DirtySlots::OVERLAY,
+                ),
+                (layout.top, DirtySlots::TOP),
+                (layout.status, DirtySlots::STATUS),
+                (layout.left, DirtySlots::LEFT),
+                (layout.right_drawer, DirtySlots::RIGHT_DRAWER),
+                (layout.find_bar, DirtySlots::FIND),
+                (layout.canvas, DirtySlots::CANVAS),
+            ];
+            let mut slots = DirtySlots::NONE;
+            for (r, _) in app.hits.entries().iter().filter(|(_, h)| *h == hit) {
+                let found = regions
+                    .iter()
+                    .find(|(o, _)| o.contains(Position::new(r.x, r.y)));
+                slots |= found.map_or(DirtySlots::BASE, |&(_, slot)| slot);
+            }
+            return slots;
+        }
+    };
+    match slot {
+        DirtySlots::LEFT if layout.filmstrip_overlay.is_some() => DirtySlots::OVERLAY,
+        DirtySlots::RIGHT_DRAWER if layout.right_drawer_overlay.is_some() => DirtySlots::OVERLAY,
+        slot => slot,
+    }
+}
+
+/// Slots to repaint when the hover moves from `prev` to `next`, including the
+/// status bar tooltip unless a toast covers it.
+fn hover_slots(app: &StudioApp, prev: Option<StudioHit>, next: Option<StudioHit>) -> DirtySlots {
+    let mut slots = DirtySlots::NONE;
+    for hit in [prev, next].into_iter().flatten() {
+        slots |= hit_slot(app, hit);
+    }
+    let (ko, s) = (app.ui.ko, &app.session);
+    let tip = |hit| super::chrome::tooltip_for_hit(hit, ko, s.undo_label(), s.redo_label());
+    if app.toasts.current().is_none() && tip(prev) != tip(next) {
+        slots |= DirtySlots::STATUS;
+    }
+    slots
 }
 
 fn route(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome {
@@ -90,6 +169,9 @@ fn route(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome {
                 _ => None,
             };
             app.ui.active_popover = hover.map(|hover| RibbonPopover::TableGridPicker { hover });
+            if hover.is_some() {
+                app.mark_dirty(DirtySlots::OVERLAY);
+            }
             if !matches!(k.code, KeyCode::F(5 | 6)) {
                 return Base;
             }
@@ -100,6 +182,8 @@ fn route(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome {
                 KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right
                     if cols > 1 || matches!(k.code, KeyCode::Up | KeyCode::Down) =>
                 {
+                    let slots = DirtySlots::OVERLAY | hover_slots(app, app.ui.hover, None);
+                    app.mark_dirty(slots);
                     app.ui.hover = None;
                     let last = app.menu_items().len().saturating_sub(1);
                     let delta = match k.code {
@@ -630,15 +714,22 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> InputOutcome {
     let pos = Position::new(m.column, m.row);
     let hit = app.hits.hit(pos.x, pos.y);
     if m.kind == Moved {
+        let mut grid = false;
         if let (Some(RibbonPopover::TableGridPicker { hover }), Some(TableGridCell(r, c))) =
             (&mut app.ui.active_popover, hit)
         {
+            grid = *hover != (r, c);
             *hover = (r, c);
         }
-        if app.ui.hover == hit || matches!(app.ui.edit_mode, EditMode::InlineText { .. }) {
-            return Ignored;
+        if grid {
+            app.mark_dirty_preserve_hits(DirtySlots::OVERLAY);
         }
+        if app.ui.hover == hit || matches!(app.ui.edit_mode, EditMode::InlineText { .. }) {
+            return if grid { Base } else { Ignored };
+        }
+        let slots = hover_slots(app, app.ui.hover, hit);
         app.ui.hover = hit;
+        app.mark_dirty_preserve_hits(slots);
         return Base;
     }
     if matches!(m.kind, Drag(Left) | Up(Left)) {
@@ -704,7 +795,10 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> InputOutcome {
         return Base;
     }
     match hit {
-        RibbonTab(tab) => app.ui.active_tab = tab,
+        RibbonTab(tab) => {
+            app.ui.active_tab = tab;
+            app.mark_dirty(DirtySlots::TOP);
+        }
         // A double click on the brush keeps it for every following click.
         Action(ActionId::FormatPainter) | MiniToolbarAction(ActionId::FormatPainter)
             if app.clicks.record(pos).is_double() =>
@@ -716,7 +810,18 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> InputOutcome {
         Action(id) => app.perform_action(id),
         FilmstripToggle => app.perform_action(ActionId::ToggleFilmstrip),
         FilmstripSlide(id) => {
+            let before = (app.ui.focus_context, app.ui.active_tab);
             app.select_slide(id);
+            app.sync_focus_context();
+            let mut slots = DirtySlots::LEFT | DirtySlots::CANVAS | DirtySlots::NOTES;
+            slots |= DirtySlots::STATUS | DirtySlots::RIGHT_DRAWER;
+            if app.layout.filmstrip_overlay.is_some() || app.layout.right_drawer_overlay.is_some() {
+                slots |= DirtySlots::OVERLAY;
+            }
+            if before != (app.ui.focus_context, app.ui.active_tab) {
+                slots |= DirtySlots::TOP;
+            }
+            app.mark_dirty(slots);
             let mut drag = DragDropState::new();
             drag.begin_pending(id, "", pos);
             app.ui.drag_reorder = Some(drag);
@@ -757,6 +862,12 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> InputOutcome {
         // Canvas, drawer and find bar handlers consume their own hits before this pass.
         _ => return Ignored,
     }
+    if matches!(
+        hit,
+        StatusZoomOut | StatusZoomIn | StatusZoomFit | StatusZoomSlider
+    ) {
+        app.mark_dirty(DirtySlots::CANVAS | DirtySlots::STATUS);
+    }
     Base
 }
 
@@ -766,6 +877,12 @@ fn drag(app: &mut StudioApp, pos: Position, hit: Option<StudioHit>, release: boo
             app.ui.zoom = super::chrome::zoom_from_slider(r, pos.x);
         }
         app.zoom_drag &= !release;
+        // The slider keeps the pointer, so canvas hits rebuild on release.
+        let slots = DirtySlots::CANVAS | DirtySlots::STATUS;
+        app.mark_dirty_preserve_hits(slots);
+        if release {
+            app.mark_dirty(slots);
+        }
         return Base;
     }
     let max = app.layout.top.width / 2;
@@ -886,4 +1003,75 @@ fn cycle_shape(app: &mut StudioApp, back: bool) {
         });
     app.ui.table_cell = None;
     super::canvas_edit::select(app, [next]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::studio::StudioLayout;
+
+    fn moved(app: &mut StudioApp, column: u16, row: u16) -> InputOutcome {
+        let kind = MouseEventKind::Moved;
+        let ev = MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        handle_event(app, Event::Mouse(ev), Rect::new(0, 0, 144, 43))
+    }
+
+    #[test]
+    fn hover_marks_only_the_hit_slots_and_keeps_hits() -> anyhow::Result<()> {
+        let mut app = StudioApp::blank(false, false)?;
+        app.layout = StudioLayout::compute(Rect::new(0, 0, 144, 43), &app.ui);
+        app.hits.clear();
+        app.hits.push(
+            Rect::new(0, 0, 6, 1),
+            StudioHit::RibbonTab(RibbonTabId::Home),
+        );
+        app.hits.push(
+            Rect::new(6, 0, 6, 1),
+            StudioHit::RibbonTab(RibbonTabId::Insert),
+        );
+        app.hits
+            .push(Rect::new(0, 5, 6, 4), StudioHit::FilmstripSlide(1));
+        app.hits
+            .push(Rect::new(0, 9, 6, 4), StudioHit::FilmstripSlide(2));
+        let hits = app.hits.entries().to_vec();
+        let slots = |app: &mut StudioApp, column, row| {
+            app.finish_paint();
+            assert_eq!(moved(app, column, row), Base);
+            assert!(app.preserve_hits && app.hits.entries() == hits.as_slice());
+            app.dirty_slots
+        };
+        assert_eq!(slots(&mut app, 1, 0), DirtySlots::TOP | DirtySlots::STATUS);
+        assert_eq!(slots(&mut app, 7, 0), DirtySlots::TOP | DirtySlots::STATUS);
+        // Neither slide shows a tooltip, so the status bar stays.
+        assert_eq!(
+            slots(&mut app, 1, 6),
+            DirtySlots::LEFT | DirtySlots::TOP | DirtySlots::STATUS
+        );
+        assert_eq!(slots(&mut app, 1, 10), DirtySlots::LEFT);
+        app.finish_paint();
+        assert_eq!(moved(&mut app, 1, 11), Ignored);
+        assert_eq!(app.dirty_slots, DirtySlots::NONE);
+        Ok(())
+    }
+
+    #[test]
+    fn notes_typing_marks_notes_and_keeps_hits() -> anyhow::Result<()> {
+        let mut app = StudioApp::blank(false, false)?;
+        app.perform_action(ActionId::EditNotes);
+        app.finish_paint();
+        let key = Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert_eq!(
+            handle_event(&mut app, key, Rect::new(0, 0, 144, 43)),
+            NotesOnly
+        );
+        assert_eq!(app.draft, "a");
+        assert_eq!(app.dirty_slots, DirtySlots::NOTES);
+        assert!(app.preserve_hits);
+        Ok(())
+    }
 }
