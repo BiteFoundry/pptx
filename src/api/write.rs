@@ -1200,6 +1200,7 @@ pub fn run(scope: &PathScope, path: &Path, name: &str, a: &Value) -> Result<Valu
             strip_signatures: opts.strip_signatures,
             strip_macros: opts.strip_macros,
             allow_macro_loss: a["allow_macro_loss"] == true,
+            ..Default::default()
         },
     )?;
     Ok(json!({"saved":true,"slide_count":session.deck().slides().len()}))

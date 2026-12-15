@@ -1,6 +1,9 @@
 //! Translate terminal events into Studio actions and the smallest necessary repaint.
 use super::{
-    actions, slideshow, ActionId, DrawerKind, EditMode, RibbonPopover, StudioApp, StudioHit,
+    actions,
+    dialogs::{self, DialogOutcome},
+    slideshow, ActionId, DrawerKind, EditMode, FormatPainterMode, RibbonPopover, RibbonTabId,
+    StudioApp, StudioHit,
 };
 use bitefoundry_pptx::PptxEdit;
 use bitefoundry_tui_chrome::{is_actionable_key, PaletteOutcome};
@@ -26,7 +29,17 @@ pub enum InputOutcome {
 use InputOutcome::*;
 
 pub fn handle_event(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome {
+    let outcome = route(app, ev, area);
+    if outcome != Ignored {
+        app.sync_focus_context();
+    }
+    outcome
+}
+
+fn route(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome {
     if matches!(ev, Event::Resize(..) | Event::FocusLost) {
+        app.ui.filmstrip_drag = None;
+        app.ui.drawer_drag = None;
         app.manip.drag = None;
         app.manip.previews.clear();
         app.manip.snap_guides.clear();
@@ -45,12 +58,37 @@ pub fn handle_event(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome 
         if !is_actionable_key(k) {
             return Ignored;
         }
+        let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        // Shift+Space switches the Hangul IME only, before any editor sees the space.
+        if k.code == KeyCode::Char(' ')
+            && shift
+            && !k
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && app.ui.slideshow.is_none()
+        {
+            app.toggle_ime();
+            return draft_damage(app);
+        }
+        if app.ui.keytips_open {
+            keytip(app, k);
+            return Base;
+        }
         if app.ui.active_popover.is_some() {
+            let cols = app.ui.popover_cols.max(1);
             match k.code {
-                KeyCode::Up | KeyCode::Down => {
+                KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right
+                    if cols > 1 || matches!(k.code, KeyCode::Up | KeyCode::Down) =>
+                {
                     app.ui.hover = None;
                     let last = app.menu_items().len().saturating_sub(1);
-                    let delta = if k.code == KeyCode::Up { -1 } else { 1 };
+                    let delta = match k.code {
+                        KeyCode::Up => -(cols as isize),
+                        KeyCode::Down => cols as isize,
+                        KeyCode::Left => -1,
+                        _ => 1,
+                    };
                     app.ui.popover_selected = app
                         .ui
                         .popover_selected
@@ -64,11 +102,39 @@ pub fn handle_event(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome 
                 return Base;
             }
         }
-        if k.code == KeyCode::F(5)
+        let editing = matches!(app.ui.edit_mode, EditMode::InlineText { .. })
+            || app.manip.text_draft.is_some();
+        if k.code == KeyCode::F(5) && app.ui.slideshow.is_none() {
+            let files = app
+                .right_drawer
+                .as_ref()
+                .is_some_and(|d| d.kind == DrawerKind::Files);
+            if app.drawer_focus && files && !shift && matches!(app.ui.edit_mode, EditMode::Normal) {
+                app.index_files();
+                return Base;
+            }
+            // Play only what was committed. A failed commit keeps the editor open.
+            if editing {
+                if app.commit_active_edit() {
+                    app.start_slideshow(shift);
+                }
+                return Base;
+            }
+        }
+        if ctrl
+            && matches!(k.code, KeyCode::Char('f' | 'F' | 'h' | 'H'))
             && app.ui.slideshow.is_none()
-            && matches!(app.ui.edit_mode, EditMode::InlineText { .. })
+            && (editing || matches!(app.ui.edit_mode, EditMode::Normal))
         {
-            app.start_slideshow(k.modifiers.contains(KeyModifiers::SHIFT));
+            if editing && !app.commit_active_edit() {
+                return Base;
+            }
+            let find = matches!(k.code, KeyCode::Char('f' | 'F'));
+            app.perform_action(if find {
+                ActionId::FindText
+            } else {
+                ActionId::ReplaceText
+            });
             return Base;
         }
         if k.code == KeyCode::F(6) {
@@ -90,6 +156,16 @@ pub fn handle_event(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome 
             _ => Ignored,
         };
     }
+    if let EditMode::Dialog(state) = &mut app.ui.edit_mode {
+        return match dialogs::handle_dialog_event(state, &mut app.editor, &ev, &app.hits) {
+            DialogOutcome::Ignored => Ignored,
+            DialogOutcome::Redraw => Base,
+            done => {
+                app.finish_dialog(done);
+                Base
+            }
+        };
+    }
     if let Some(outcome) = super::export_dialog::handle_event(app, &ev) {
         return outcome;
     }
@@ -98,6 +174,26 @@ pub fn handle_event(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome 
             Event::Mouse(m) => mouse(app, m),
             _ => Ignored,
         };
+    }
+    if app.ui.find.open && app.ui.find.focused && matches!(app.ui.edit_mode, EditMode::Normal) {
+        let outcome = match &ev {
+            Event::Key(k) => find_key(app, *k),
+            Event::Paste(s) => {
+                let find = &mut app.ui.find;
+                let field = if find.focus_replace {
+                    &mut find.replace
+                } else {
+                    &mut find.query
+                };
+                app.editor.paste(field, s, false);
+                app.find_refresh();
+                Some(Base)
+            }
+            _ => None,
+        };
+        if let Some(outcome) = outcome {
+            return outcome;
+        }
     }
     let inline = matches!(app.ui.edit_mode, EditMode::InlineText { .. });
     if let Event::Mouse(m) = ev {
@@ -200,6 +296,8 @@ fn key(app: &mut StudioApp, k: KeyEvent) -> InputOutcome {
             _ => return Ignored,
         },
         EditMode::Export(_) => return super::export_dialog::key(app, k),
+        // Routed to the dialog before this point.
+        EditMode::Dialog(_) => return Ignored,
         EditMode::Help => match k.code {
             Esc | F(1) | Char('q' | 'Q') => app.cancel_inline_edit(),
             Up | Down | PageUp | PageDown => {
@@ -272,6 +370,13 @@ fn shortcut(app: &mut StudioApp, k: KeyEvent) -> InputOutcome {
     let shift = k.modifiers.contains(KeyModifiers::SHIFT);
     let action = if k.modifiers.contains(KeyModifiers::CONTROL) {
         match k.code {
+            F(1) => ToggleRibbonCollapse,
+            Char('f' | 'F') => FindText,
+            Char('h' | 'H') => ReplaceText,
+            Char('a' | 'A') => SelectAll,
+            // The Shift forms come first so Copy and Paste keep the plain keys.
+            Char('c' | 'C') if shift => FormatPainter,
+            Char('v' | 'V') if shift => PasteSpecial,
             Char('s' | 'S') if shift => SaveAs,
             Char('s' | 'S') => Save,
             Char('o' | 'O') => OpenDeck,
@@ -307,10 +412,17 @@ fn shortcut(app: &mut StudioApp, k: KeyEvent) -> InputOutcome {
             F(1) => OpenHelp,
             F(2) if shift => EditNotes,
             Enter | F(2) => EditTitle,
+            F(4) => EditSizePos,
             F(5) if shift => PlayFromCurrent,
             F(5) => PlayFromStart,
             F(8) => ToggleLang,
+            F(9) => ToggleKeyTips,
+            F(10) => ReloadDeck,
             F(12) => SaveAs,
+            Tab | BackTab => {
+                cycle_shape(app, shift || k.code == BackTab);
+                return Base;
+            }
             Delete => DeleteSlide,
             Char('m' | 'M') if k.modifiers.contains(KeyModifiers::ALT) => NewSlide,
             Up if k.modifiers.contains(KeyModifiers::ALT) => MoveSlideUp,
@@ -325,8 +437,20 @@ fn shortcut(app: &mut StudioApp, k: KeyEvent) -> InputOutcome {
                 app.select_slide_by_index(next);
                 return Base;
             }
+            // Keytips, popovers, dialogs and editors take Esc before this point.
+            Esc if app.ui.find.open => {
+                app.ui.find.open = false;
+                app.ui.find.focused = false;
+                return Base;
+            }
+            Esc if app.ui.format_painter != FormatPainterMode::Off => {
+                app.ui.format_painter = FormatPainterMode::Off;
+                return Base;
+            }
             Esc => {
                 app.ui.table_cell = None;
+                app.ui.table_selection = None;
+                app.ui.group_edit_id = None;
                 app.ui.selected_shape_id = None;
                 app.manip = Default::default();
                 app.ui.drag_reorder = None;
@@ -425,6 +549,19 @@ fn pointer(app: &mut StudioApp, m: MouseEvent) -> Option<InputOutcome> {
         }
     }
     app.drawer_focus = drawer;
+    app.ui.find.focused = matches!(
+        hit,
+        Some(
+            FindInput
+                | ReplaceInput
+                | FindPrev
+                | FindNext
+                | FindReplaceOne
+                | FindReplaceAll
+                | FindToggleCase
+                | FindToggleWord
+        )
+    );
     None
 }
 
@@ -441,6 +578,11 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> InputOutcome {
     let pos = Position::new(m.column, m.row);
     let hit = app.hits.hit(pos.x, pos.y);
     if m.kind == Moved {
+        if let (Some(RibbonPopover::TableGridPicker { hover }), Some(TableGridCell(r, c))) =
+            (&mut app.ui.active_popover, hit)
+        {
+            *hover = (r, c);
+        }
         if app.ui.hover == hit || matches!(app.ui.edit_mode, EditMode::InlineText { .. }) {
             return Ignored;
         }
@@ -456,6 +598,11 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> InputOutcome {
     if app.ui.active_popover.is_some() {
         match hit {
             PopoverItem(i) | ContextMenuItem(i) => activate_item(app, i),
+            TableGridCell(r, c) => {
+                app.ui.active_popover = None;
+                app.next_table = Some((r + 1, c + 1));
+                app.perform_action(ActionId::InsertTable);
+            }
             ModalCard => return Ignored,
             _ => app.ui.active_popover = None,
         }
@@ -532,6 +679,51 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> InputOutcome {
         StatusZoomFit => app.perform_action(ActionId::ZoomFit),
         StatusLang => app.perform_action(ActionId::ToggleLang),
         StatusTheme => app.perform_action(ActionId::ToggleTheme),
+        StatusBadgeReload => app.perform_action(ActionId::ReloadDeck),
+        MiniToolbarAction(id) => app.perform_action(id),
+        StatusZoomSlider => {
+            let r = app.hits.find_rect(|h| *h == StatusZoomSlider).unwrap();
+            let frac = f32::from(pos.x - r.x) / f32::from(r.width.saturating_sub(1).max(1));
+            app.ui.zoom_fit = false;
+            app.ui.zoom = (0.25 + frac * 3.75).clamp(0.25, 4.);
+        }
+        FilmstripDivider => {
+            let mut divider = PaneDividerDrag::new();
+            divider.start(0, pos.x, app.layout.left.width);
+            app.ui.filmstrip_drag = Some(divider);
+        }
+        RightDrawerDivider => {
+            let mut divider = PaneDividerDrag::new();
+            divider.start(0, pos.x, app.layout.right_drawer.width);
+            app.ui.drawer_drag = Some(divider);
+        }
+        FindInput | ReplaceInput => {
+            app.editor.flush();
+            app.ui.find.focus_replace = hit == ReplaceInput;
+            let find = &app.ui.find;
+            app.editor.caret = if find.focus_replace {
+                &find.replace
+            } else {
+                &find.query
+            }
+            .len();
+        }
+        FindPrev | FindNext => app.find_step(if hit == FindPrev { -1 } else { 1 }),
+        FindReplaceAll => {
+            if let Err(e) = app.find_replace_all() {
+                app.toasts.error(e.to_string());
+            }
+        }
+        FindToggleCase | FindToggleWord => {
+            let find = &mut app.ui.find;
+            if hit == FindToggleCase {
+                find.case_sensitive = !find.case_sensitive;
+            } else {
+                find.whole_word = !find.whole_word;
+            }
+            app.find_refresh();
+        }
+        FindClose => app.ui.find.open = false,
         // Canvas and drawer handlers consume their own hits before this pass.
         _ => return Ignored,
     }
@@ -539,6 +731,28 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> InputOutcome {
 }
 
 fn drag(app: &mut StudioApp, pos: Position, hit: Option<StudioHit>, release: bool) -> InputOutcome {
+    let max = app.layout.top.width / 2;
+    if let Some(divider) = &mut app.ui.filmstrip_drag {
+        if let Some(width) = divider.update(pos.x, 12, max.max(12)) {
+            app.ui.filmstrip_width = Some(width);
+        }
+        if release {
+            app.ui.filmstrip_drag = None;
+        }
+        return Base;
+    }
+    if let Some(divider) = &mut app.ui.drawer_drag {
+        if let (Some(width), Some(drawer)) = (
+            divider.update_reversed(pos.x, 24, max.max(24)),
+            &mut app.right_drawer,
+        ) {
+            drawer.width = Some(width);
+        }
+        if release {
+            app.ui.drawer_drag = None;
+        }
+        return Base;
+    }
     if let Some(divider) = &mut app.ui.notes_drag {
         let max = app.layout.left.height.saturating_sub(4);
         if let Some(rows) = divider.update_reversed(pos.y, 2, max) {
@@ -590,4 +804,114 @@ fn drag(app: &mut StudioApp, pos: Position, hit: Option<StudioHit>, release: boo
         }
     }
     Base
+}
+
+/// Keys while the find bar has focus. Control shortcuts and unknown keys fall through.
+fn find_key(app: &mut StudioApp, k: KeyEvent) -> Option<InputOutcome> {
+    use KeyCode::*;
+    let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+    let alt = k.modifiers.contains(KeyModifiers::ALT);
+    match k.code {
+        Esc => {
+            app.editor.flush();
+            app.ui.find.open = false;
+            app.ui.find.focused = false;
+        }
+        Enter if app.ui.find.focus_replace => {
+            app.editor.flush();
+            if let Err(e) = app.find_replace_all() {
+                app.toasts.error(e.to_string());
+            }
+        }
+        Enter | F(3) => {
+            app.editor.flush();
+            app.find_step(if shift { -1 } else { 1 });
+        }
+        Tab | BackTab | Up | Down if app.ui.find.replace_open => {
+            app.editor.flush();
+            let find = &mut app.ui.find;
+            find.focus_replace = !find.focus_replace;
+            app.editor.caret = if find.focus_replace {
+                &find.replace
+            } else {
+                &find.query
+            }
+            .len();
+        }
+        Char('c' | 'C') if alt => {
+            app.ui.find.case_sensitive = !app.ui.find.case_sensitive;
+            app.find_refresh();
+        }
+        Char('w' | 'W') if alt => {
+            app.ui.find.whole_word = !app.ui.find.whole_word;
+            app.find_refresh();
+        }
+        _ if k
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            return None
+        }
+        _ => {
+            let find = &mut app.ui.find;
+            let query = !find.focus_replace;
+            let field = if query {
+                &mut find.query
+            } else {
+                &mut find.replace
+            };
+            if !app.editor.edit(field, k, true) {
+                return None;
+            }
+            if query {
+                app.find_refresh();
+            }
+        }
+    }
+    Some(Base)
+}
+
+/// Type a tab's keytip, such as `H` or `JD`. Any other key closes the tips.
+fn keytip(app: &mut StudioApp, k: KeyEvent) {
+    let ui = &mut app.ui;
+    let KeyCode::Char(c) = k.code else {
+        ui.keytips_open = false;
+        ui.keytip_prefix = None;
+        return;
+    };
+    let typed: String = ui
+        .keytip_prefix
+        .into_iter()
+        .chain([c.to_ascii_uppercase()])
+        .collect();
+    let tabs = || RibbonTabId::STANDARD.iter().chain(ui.focus_context.tabs());
+    if let Some(&tab) = tabs().find(|t| t.keytip() == typed) {
+        ui.active_tab = tab;
+    } else if typed.len() == 1 && tabs().any(|t| t.keytip().starts_with(&typed)) {
+        ui.keytip_prefix = typed.chars().next();
+        return;
+    }
+    ui.keytips_open = false;
+    ui.keytip_prefix = None;
+}
+
+/// Tab with nothing selected picks the first shape, or the last one going back.
+fn cycle_shape(app: &mut StudioApp, back: bool) {
+    let Ok(shapes) = app.session.deck().shapes(app.ui.selected_slide_id) else {
+        return;
+    };
+    let ids: Vec<u32> = shapes.iter().map(|s| s.id).collect();
+    let Some(&id) = (if back { ids.last() } else { ids.first() }) else {
+        return;
+    };
+    let next = app
+        .ui
+        .selected_shape_id
+        .and_then(|cur| ids.iter().position(|&i| i == cur))
+        .map_or(id, |i| {
+            let n = ids.len();
+            ids[if back { (i + n - 1) % n } else { (i + 1) % n }]
+        });
+    app.ui.table_cell = None;
+    super::canvas_edit::select(app, [next]);
 }
