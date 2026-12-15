@@ -919,9 +919,7 @@ fn hex(fill: Option<&FillSpec>) -> String {
 fn fields(view: &StudioFrameView<'_>) -> Vec<Vec<Item>> {
     let ko = view.ui.ko;
     let t = |en: &'static str, kr: &'static str| if ko { kr } else { en };
-    let shape = view.ui.selected_shape_id.and_then(|id| {
-        super::selected_shape(view.deck.shapes(view.ui.selected_slide_id).ok()?, id)
-    });
+    let shape = (view.ui.selected_shape_id).and_then(|id| super::canvas_edit::view_shape(view, id));
     let title = match shape.as_ref().map(|s| &s.kind) {
         None if view.manip.text_draft.is_none() => t("Format Slide", "슬라이드 서식"),
         Some(ShapeKind::Picture { .. }) => t("Format Picture", "그림 서식"),
@@ -1711,7 +1709,6 @@ fn key(app: &mut StudioApp, k: KeyEvent) -> Option<InputOutcome> {
     {
         return None;
     }
-    let items: Vec<Item> = fields(&app.frame_view()).into_iter().flatten().collect();
     let focus = app.ui.format_focus;
     if app.ui.format_editing {
         match k.code {
@@ -1722,20 +1719,27 @@ fn key(app: &mut StudioApp, k: KeyEvent) -> Option<InputOutcome> {
             Enter => {
                 app.ui.format_editing = false;
                 let draft = std::mem::take(&mut app.ui.format_draft);
-                if let Some(Command::Edit(field, _)) = items.get(focus).map(|i| &i.action) {
-                    if let Err(e) = commit(app, *field, &draft) {
+                let items = fields(&app.frame_view());
+                let item = items.into_iter().flatten().nth(focus);
+                if let Some(Command::Edit(field, _)) = item.map(|i| i.action) {
+                    if let Err(e) = commit(app, field, &draft) {
                         app.toasts.error(e.to_string());
                     }
                 }
             }
             Backspace => {
                 app.ui.format_draft.pop();
+                app.mark_dirty_preserve_hits(super::geom::DirtySlots::RIGHT_DRAWER);
             }
-            Char(c) => app.ui.format_draft.push(c),
+            Char(c) => {
+                app.ui.format_draft.push(c);
+                app.mark_dirty_preserve_hits(super::geom::DirtySlots::RIGHT_DRAWER);
+            }
             _ => {}
         }
         return Some(InputOutcome::Base);
     }
+    let items: Vec<Item> = fields(&app.frame_view()).into_iter().flatten().collect();
     match k.code {
         Esc => app.right_drawer = None,
         Down | Tab => move_focus(app, &items, 1),

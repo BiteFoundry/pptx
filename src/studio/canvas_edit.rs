@@ -10,9 +10,9 @@ use crate::render::{
 use anyhow::{ensure, Context, Result};
 use bitefoundry_pixel_ui::{PixelSurface, UiFontRole};
 use bitefoundry_pptx::{
-    shapes::Affine2D, BulletSpec, CustomPath, FillSpec, GraphicFrameKind, LineSpec, PlaceholderRef,
-    PptxEdit, ShapeGeom, ShapeKind, ShapeLock, ShapeNode, SlideSize, TableData, TextBody,
-    TextParagraph, TextRun, TextStyle, Transform2D,
+    shapes::Affine2D, BulletSpec, CustomPath, FillSpec, GraphicFrameKind, Inheritance, LineSpec,
+    PlaceholderRef, PptxEdit, ShapeGeom, ShapeKind, ShapeLock, ShapeNode, SlideSize, TableData,
+    TextBody, TextParagraph, TextRun, TextStyle, Transform2D,
 };
 use bitefoundry_tui_mouse::{ClickKind, HitMap};
 use cosmic_text::{FontSystem, SwashCache};
@@ -20,7 +20,7 @@ use ratatui::{
     crossterm::event::{Event, KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind},
     layout::{Position, Rect},
 };
-use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeSet, rc::Rc};
 use tiny_skia::{PathBuilder, Point, Transform};
 
 type Pt = [f32; 2];
@@ -357,6 +357,25 @@ fn flat(shapes: &[ShapeNode]) -> Vec<&ShapeNode> {
     out
 }
 
+/// The shapes of `slide_id`, from the frame's parsed active slide when it is that slide.
+pub(super) fn view_shapes<'a>(view: &StudioFrameView<'a>, slide_id: u32) -> Cow<'a, [ShapeNode]> {
+    let active = view.deck.slides().get(view.active_slide_index);
+    match view.active_shapes {
+        Some(shapes) if active.is_some_and(|s| s.slide_id == slide_id) => Cow::Borrowed(shapes),
+        _ => Cow::Owned(view.deck.shapes(slide_id).unwrap_or_default()),
+    }
+}
+
+/// Shape `id` at any depth of `shapes`.
+pub(super) fn find_shape(shapes: &[ShapeNode], id: u32) -> Option<&ShapeNode> {
+    flat(shapes).into_iter().find(|s| s.id == id)
+}
+
+/// The selected slide's shape `id`.
+pub(super) fn view_shape(view: &StudioFrameView<'_>, id: u32) -> Option<ShapeNode> {
+    find_shape(&view_shapes(view, view.ui.selected_slide_id), id).cloned()
+}
+
 fn union(shapes: &[ShapeNode], ids: &BTreeSet<u32>) -> Option<Bounds> {
     flat(shapes)
         .into_iter()
@@ -421,9 +440,9 @@ fn drag(
         if release && !shift && kind == DragKind::Move && ids.len() > 1 {
             select(app, app.ui.selected_shape_id);
         }
-        if release {
-            // Drop a live preview that ended where it began.
-            app.scene = None;
+        // Drop a live preview that ended where it began. Outline drags never replace the scene.
+        if release && reshapes(kind) {
+            app.clear_scene();
         }
         return Ok(());
     }
@@ -431,7 +450,8 @@ fn drag(
     if kind == DragKind::Marquee && !release {
         return Ok(());
     }
-    let shapes = app.session.deck().shapes(slide_id)?;
+    let parsed = snapshot(app, slide_id)?;
+    let shapes = &parsed.shapes;
     if kind == DragKind::Marquee {
         let r = Bounds::new(a, p);
         let scene = app.ensure_scene(slide_id)?;
@@ -447,12 +467,7 @@ fn drag(
         select(app, ids);
         return Ok(());
     }
-    if let DragKind::AdjustHandle(_)
-    | DragKind::Vertex(..)
-    | DragKind::ConnectorEnd { .. }
-    | DragKind::TableRowBorder(..)
-    | DragKind::TableColBorder(..) = kind
-    {
+    if reshapes(kind) {
         let id = match kind {
             DragKind::TableRowBorder(id, _) | DragKind::TableColBorder(id, _) => Some(id),
             _ => app.ui.selected_shape_id,
@@ -466,7 +481,7 @@ fn drag(
             DragKind::Vertex(path, i) => move_vertex(&mut node, path, i, p),
             DragKind::ConnectorEnd { start } => connect(
                 &mut node,
-                &shapes,
+                shapes,
                 start,
                 p,
                 shift,
@@ -479,7 +494,7 @@ fn drag(
             None => Ok(()),
         };
     }
-    let nodes = flat(&shapes);
+    let nodes = flat(shapes);
     let multi = ids.len() > 1;
     let mut delta = [p[0] - a[0], p[1] - a[1]];
     match kind {
@@ -488,12 +503,12 @@ fn drag(
                 // Keep the dominant direction only.
                 delta[usize::from(delta[0].abs() > delta[1].abs())] = 0.;
             }
-            if let Some(group) = union(&shapes, &ids).filter(|_| snapping) {
+            if let Some(group) = union(shapes, &ids).filter(|_| snapping) {
                 let marks = [0, 1].map(|axis| match shift && delta[axis] == 0. {
                     true => vec![],
                     false => group.marks(axis).to_vec(),
                 });
-                snap(app, &shapes, &ids, marks, &mut delta);
+                snap(app, shapes, &ids, marks, &mut delta);
             }
         }
         DragKind::Resize(h) if !multi && snapping && !shift => {
@@ -508,12 +523,12 @@ fn drag(
                     true => vec![],
                     false => vec![m],
                 });
-                snap(app, &shapes, &ids, marks, &mut delta);
+                snap(app, shapes, &ids, marks, &mut delta);
             }
         }
         _ => {}
     }
-    let scaled = match (kind, union(&shapes, &ids)) {
+    let scaled = match (kind, union(shapes, &ids)) {
         (DragKind::Resize(h), Some(b)) if multi => {
             let from = frame_of(b);
             Some((from, resize(from, h, delta, shift)))
@@ -604,14 +619,60 @@ fn preview_node(app: &mut StudioApp, node: &ShapeNode) -> Result<()> {
             }
         }
     }
-    let deck = app.session.deck();
     let slide = app.ui.selected_slide_id;
-    let mut shapes = deck.shapes(slide)?;
+    let snap = snapshot(app, slide)?;
+    let mut shapes = snap.shapes.clone();
     put(&mut shapes, node);
-    let inherit = deck.slide_resolved(slide)?.slide;
-    let scene = SlideScene::from_parts(deck, slide, &mut app.fonts.fonts, &inherit, &shapes)?;
-    app.scene = Some((app.deck_epoch, slide, scene));
+    let deck = app.session.deck();
+    // Stage 3C: call SlideScene::rebuild_shape before from_parts fallback
+    let scene = SlideScene::from_parts(deck, slide, &mut app.fonts.fonts, &snap.inherit, &shapes)?;
+    app.set_scene(slide, scene);
     Ok(())
+}
+
+/// Drags that show the edited shape itself, through [preview_node].
+fn reshapes(kind: DragKind) -> bool {
+    matches!(
+        kind,
+        DragKind::AdjustHandle(_)
+            | DragKind::Vertex(..)
+            | DragKind::ConnectorEnd { .. }
+            | DragKind::TableRowBorder(..)
+            | DragKind::TableColBorder(..)
+    )
+}
+
+/// One slide's shapes and inheritance, parsed once per document revision for
+/// drags and live text previews.
+struct SlideSnapshot {
+    /// (session_id, deck_epoch, package revision, slide_id)
+    key: (u64, u64, u64, u32),
+    shapes: Vec<ShapeNode>,
+    inherit: Inheritance,
+}
+
+fn snapshot(app: &StudioApp, slide: u32) -> Result<Rc<SlideSnapshot>> {
+    let (s, e, r) = doc_key(app);
+    let key = (s, e, r, slide);
+    SNAPSHOT.with_borrow_mut(|cache| {
+        if let Some(snap) = cache.as_ref().filter(|c| c.key == key) {
+            return Ok(snap.clone());
+        }
+        let (shapes, inherit) = app.session.deck().shapes_with_inheritance(slide)?;
+        let snap = Rc::new(SlideSnapshot {
+            key,
+            shapes,
+            inherit,
+        });
+        *cache = Some(snap.clone());
+        Ok(snap)
+    })
+}
+
+/// The open document revision: (session_id, deck_epoch, package revision).
+fn doc_key(app: &StudioApp) -> (u64, u64, u64) {
+    let revision = app.session.deck().package().revision();
+    (app.session_id, app.deck_epoch, revision)
 }
 
 /// Arm the canvas so the next press and drag draws a `preset` shape.
@@ -1534,7 +1595,7 @@ type Cell = (u32, usize, usize);
 
 #[derive(Clone)]
 struct Working {
-    owner: usize,
+    owner: (u64, u64, u64),
     body: TextBody,
     guide: Option<PlaceholderGuide>,
     /// Style for text typed next at this caret, set by an empty-caret format toggle.
@@ -1548,9 +1609,8 @@ const HISTORY: usize = 64;
 
 impl Working {
     fn check_owner(&self, app: &StudioApp) -> Result<()> {
-        // The immutable package buffer survives moves of StudioApp during an edit.
         ensure!(
-            self.owner == app.session.deck().package().source_bytes().as_ptr().addr(),
+            self.owner == doc_key(app),
             "The active document changed. Reopen the text editor."
         );
         Ok(())
@@ -1561,6 +1621,14 @@ impl Working {
 // The shared InPlaceTextDraft holds the byte/style map used by both renderers.
 thread_local! {
     static WORKING: std::cell::RefCell<Option<Working>> = const { std::cell::RefCell::new(None) };
+    static SNAPSHOT: std::cell::RefCell<Option<Rc<SlideSnapshot>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Forget the open text draft and the parsed slide behind previews.
+#[allow(dead_code)] // Stage 3C
+pub(super) fn clear_working() {
+    WORKING.set(None);
+    SNAPSHOT.set(None);
 }
 
 pub(super) fn placeholder(guide: &PlaceholderGuide, body: TextBody) -> ShapeNode {
@@ -1615,10 +1683,11 @@ fn preview(app: &mut StudioApp, id: u32, working: &Working) -> Result<()> {
             }
         }
     }
-    let deck = app.session.deck();
     let slide = app.ui.selected_slide_id;
-    let mut shapes = deck.shapes(slide)?;
-    let mut inherit = deck.slide_resolved(slide)?.slide;
+    let snap = snapshot(app, slide)?;
+    let deck = app.session.deck();
+    let mut shapes = snap.shapes.clone();
+    let mut inherit = Cow::Borrowed(&snap.inherit);
     if let Some(g) = &working.guide {
         let mut node = placeholder(g, working.body.clone());
         let slot = deck
@@ -1636,13 +1705,14 @@ fn preview(app: &mut StudioApp, id: u32, working: &Working) -> Result<()> {
         info.layout = node.placeholder.clone();
         node.id = id;
         node.effective_xfrm = slot.effective_xfrm.or(slot.raw_xfrm);
-        inherit.placeholders.push(info);
+        inherit.to_mut().placeholders.push(info);
         shapes.push(node);
     } else {
         replace(&mut shapes, id, &working.body, app.ui.table_cell);
     }
+    // Stage 3C: call SlideScene::rebuild_shape before from_parts fallback
     let scene = SlideScene::from_parts(deck, slide, &mut app.fonts.fonts, &inherit, &shapes)?;
-    app.scene = Some((app.deck_epoch, slide, scene));
+    app.set_scene(slide, scene);
     Ok(())
 }
 
@@ -2001,7 +2071,7 @@ fn start_draft(app: &mut StudioApp, id: u32, guide: Option<PlaceholderGuide>) ->
         app.editor.caret = app.draft.len();
     }
     let working = Working {
-        owner: app.session.deck().package().source_bytes().as_ptr().addr(),
+        owner: doc_key(app),
         body: target.original.clone(),
         guide,
         typing: None,
@@ -2935,6 +3005,16 @@ fn route(app: &mut StudioApp, event: &Event) -> Result<bool> {
                 true
             };
             settle_typing(app);
+            // Typing redraws only the slide; the chrome around it stays.
+            if let Event::Key(k) = event {
+                if matches!(k.code, Char(_) | Backspace)
+                    && !k
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                {
+                    app.mark_dirty_preserve_hits(super::geom::DirtySlots::CANVAS);
+                }
+            }
             return Ok(handled);
         }
         EditMode::Normal => {}
@@ -3304,10 +3384,11 @@ fn paint_selection(view: &StudioFrameView<'_>, scene: &SlideScene, surf: &mut Pi
         }
     }
     if single && state.text_draft.is_none() {
-        let node = view.ui.selected_shape_id.and_then(|id| {
-            super::selected_shape(view.deck.shapes(view.ui.selected_slide_id).ok()?, id)
-        });
-        if let Some(node) = node {
+        if let Some(node) = view
+            .ui
+            .selected_shape_id
+            .and_then(|id| view_shape(view, id))
+        {
             paint_handles(view, scene, surf, &node);
         }
     }
@@ -3635,12 +3716,14 @@ pub fn paint_canvas_stage(
 ) -> Option<(u16, u16)> {
     if view.manip.text_draft.is_some() || popovers::active(view) {
         // Both editors paint their own caret in place of the legacy strip.
+        // Stage 3C: remove ui clone once chrome checks draw_inline_strip
         let ui = super::StudioUiState {
             edit_mode: EditMode::Normal,
             ..view.ui.clone()
         };
         let base = StudioFrameView {
             ui: &ui,
+            draw_inline_strip: false,
             deck_title: view.deck_title.clone(),
             active_notes: view.active_notes.clone(),
             active_layout_name: view.active_layout_name.clone(),
@@ -3745,6 +3828,45 @@ mod tests {
 
     fn press(app: &mut StudioApp, code: KeyCode, mods: KeyModifiers) -> Result<()> {
         assert!(route(app, &Event::Key(KeyEvent::new(code, mods)))?);
+        Ok(())
+    }
+
+    #[test]
+    fn text_draft_belongs_to_one_document_revision() -> Result<()> {
+        let mut app = workspace()?;
+        let slide = app.ui.selected_slide_id;
+        app.perform_action(ActionId::InsertRect);
+        let draft = Working {
+            owner: doc_key(&app),
+            body: TextBody::default(),
+            guide: None,
+            typing: None,
+            undo: vec![],
+            redo: vec![],
+        };
+        let bytes = app.session.deck().package().source_bytes().as_ptr();
+        draft.check_owner(&app)?;
+        app.deck_epoch += 1;
+        assert!(draft.check_owner(&app).is_err());
+        let (epoch, shape) = (
+            app.deck_epoch - 1,
+            app.session.deck().shapes(slide)?.remove(0),
+        );
+        let mut xfrm = transform(&shape).unwrap();
+        xfrm.off_x += 12700;
+        let edit = PptxEdit::MoveResizeRotateShape {
+            slide_id: slide,
+            shape_id: shape.id,
+            xfrm,
+        };
+        app.apply_deck_edits(&[edit], None)?;
+        app.deck_epoch = epoch;
+        assert_eq!(app.session.deck().package().source_bytes().as_ptr(), bytes);
+        assert!(draft.check_owner(&app).is_err());
+        WORKING.set(Some(draft));
+        snapshot(&app, slide)?;
+        clear_working();
+        assert!(WORKING.with_borrow(Option::is_none) && SNAPSHOT.with_borrow(Option::is_none));
         Ok(())
     }
 

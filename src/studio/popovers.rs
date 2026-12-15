@@ -306,11 +306,10 @@ pub(super) fn paint(view: &StudioFrameView<'_>, slot: &mut Slot<'_, '_>) -> Opti
     });
     let row = chrome::rows(&mut area, 2);
     let id = view.ui.selected_shape_id?;
-    let shapes = view.deck.shapes(view.ui.selected_slide_id).ok()?;
     if let Some(ShapeNode {
         kind: ShapeKind::Shape { fill, line, .. },
         ..
-    }) = super::selected_shape(shapes, id)
+    }) = super::canvas_edit::view_shape(view, id)
     {
         let menu = StyleMenu {
             fill: !matches!(fill, FillSpec::None | FillSpec::Inherit),
@@ -1069,6 +1068,7 @@ pub fn load_picture(path: &Path) -> Result<LoadedPicture> {
         );
         let scale = (1024. / w.max(h)).min(1.);
         let px = |v: f64| ((v * scale).round() as u32).max(1);
+        // Stage 3C: switch to render::svg_to_png_fitted
         let png = crate::render::svg_to_png_bytes(&raw, px(w), px(h))?;
         return Ok((png, Some(raw), (w, h)));
     }

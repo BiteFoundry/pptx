@@ -2,8 +2,7 @@ use super::{
     audit_drawer, canvas_edit,
     chrome::{columns, rows, trailing, Chrome},
     input::InputOutcome,
-    selected_shape, ActionId, DrawerKind, EditMode, StudioApp, StudioFrameView, StudioHit,
-    StudioUiState,
+    ActionId, DrawerKind, EditMode, StudioApp, StudioFrameView, StudioHit, StudioUiState,
 };
 use crate::{
     index::{self, IndexStats, SearchHit, SearchMatchKind},
@@ -25,8 +24,10 @@ use ratatui::{
     Frame,
 };
 use std::{
+    borrow::Cow,
     cell::RefCell,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::mpsc,
 };
 
@@ -291,7 +292,12 @@ fn open_template(app: &mut StudioApp, theme: usize) -> Result<()> {
     )
 }
 
-type IndexJob = mpsc::Receiver<std::result::Result<IndexStats, String>>;
+/// The indexed folder and database, and the run's outcome.
+type IndexJob = (
+    PathBuf,
+    PathBuf,
+    mpsc::Receiver<std::result::Result<IndexStats, String>>,
+);
 thread_local! {static INDEXER: RefCell<Option<IndexJob>> = const { RefCell::new(None) };}
 
 /// Index the browsed folder on a worker thread. A read-only session never
@@ -311,20 +317,21 @@ pub fn start_indexing(app: &mut StudioApp) {
     let root = files_root(app);
     let db = index::default_db_path();
     let (tx, rx) = mpsc::channel();
+    let job = (root.clone(), db.clone(), rx);
     std::thread::spawn(move || {
         let result = index::open_index_rw(&db)
             .and_then(|mut conn| index::index_root(&mut conn, &root))
             .map_err(|e| e.to_string());
         let _ = tx.send(result);
     });
-    INDEXER.set(Some(rx));
+    INDEXER.set(Some(job));
     app.ui.files_indexing = true;
 }
 
 /// Take a finished index run, if any, and refresh the Files drawer.
 /// Returns true when something changed and the frame needs a repaint.
 pub fn poll_index_result(app: &mut StudioApp) -> bool {
-    let result = INDEXER.with_borrow(|job| match job.as_ref()?.try_recv() {
+    let result = INDEXER.with_borrow(|job| match job.as_ref()?.2.try_recv() {
         Ok(result) => Some(result),
         Err(mpsc::TryRecvError::Empty) => None,
         Err(mpsc::TryRecvError::Disconnected) => Some(Err("indexer stopped".into())),
@@ -332,8 +339,14 @@ pub fn poll_index_result(app: &mut StudioApp) -> bool {
     let Some(result) = result else {
         return false;
     };
-    INDEXER.set(None);
+    let Some((root, db, _)) = INDEXER.take() else {
+        return false;
+    };
     app.ui.files_indexing = false;
+    // A run for a folder or database the drawer no longer shows says nothing about it.
+    if !files_root(app).starts_with(&root) || db != index::default_db_path() {
+        return true;
+    }
     match result {
         Ok(s) => app.toasts.success(if app.ui.ko {
             format!("색인 완료: 추가 {} · 갱신 {}", s.added, s.updated)
@@ -368,6 +381,28 @@ pub struct CommentRow {
     pub slide_id: u32,
     pub slide_index: usize,
     pub comment: CommentEntry,
+}
+
+/// [comment_rows] for the frame, parsed once per document revision and filter.
+fn view_comment_rows(view: &StudioFrameView<'_>) -> Result<Rc<Vec<CommentRow>>> {
+    type Key = (u64, u64, u64, usize, bool, bool);
+    thread_local! {static ROWS: RefCell<Option<(Key, Rc<Vec<CommentRow>>)>> = const { RefCell::new(None) };}
+    let key = (
+        view.session_id,
+        view.deck_epoch,
+        view.deck.package().revision(),
+        view.active_slide_index,
+        view.ui.comment_deck_wide,
+        view.ui.comment_filter_unresolved,
+    );
+    ROWS.with_borrow_mut(|cache| {
+        if let Some((_, rows)) = cache.as_ref().filter(|(k, _)| *k == key) {
+            return Ok(rows.clone());
+        }
+        let rows = Rc::new(comment_rows(view.deck, view.ui, view.active_slide_index)?);
+        *cache = Some((key, rows.clone()));
+        Ok(rows)
+    })
 }
 
 /// The Review drawer's threads, in slide order: the current slide or the
@@ -818,7 +853,7 @@ fn list(view: &StudioFrameView<'_>, width: u16) -> List {
         DrawerKind::Audit => audit_drawer::findings(view, width),
         DrawerKind::Review => {
             let mut rows = vec![];
-            let comments = match comment_rows(view.deck, view.ui, view.active_slide_index) {
+            let comments = match view_comment_rows(view) {
                 Ok(c) => c,
                 Err(e) => {
                     return List {
@@ -1311,11 +1346,14 @@ pub fn paint_comment_pins(
     let Some(slide) = view.deck.slides().get(view.active_slide_index).cloned() else {
         return;
     };
-    let comments = view.deck.comments(slide.slide_id).unwrap_or_default();
+    let comments = view.active_comments.map_or_else(
+        || Cow::Owned(view.deck.comments(slide.slide_id).unwrap_or_default()),
+        Cow::Borrowed,
+    );
     if area.width < 2 || area.height == 0 || comments.is_empty() {
         return;
     }
-    let shapes = view.deck.shapes(slide.slide_id).unwrap_or_default();
+    let shapes = canvas_edit::view_shapes(view, slide.slide_id);
     let (cw, ch) = (f32::from(view.cell_px.0), f32::from(view.cell_px.1));
     let [ox, oy, ..] = view.viewport.canvas_px;
     let pt = |emu: i64| emu as f32 / 12_700.;
@@ -1326,7 +1364,7 @@ pub fn paint_comment_pins(
             // Legacy positions count eighths of a point.
             CommentAnchor::Pos(x, y) => [x as f32 / 8., y as f32 / 8.],
             CommentAnchor::Shape(id) | CommentAnchor::TextRange { shape_id: id, .. } => {
-                selected_shape(shapes.clone(), id)
+                canvas_edit::find_shape(&shapes, id)
                     .and_then(|s| s.effective_xfrm.or(s.raw_xfrm))
                     .map_or(stacked, |x| [pt(x.off_x + x.ext_cx), pt(x.off_y)])
             }

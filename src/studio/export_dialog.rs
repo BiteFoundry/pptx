@@ -20,7 +20,7 @@ use ratatui::{
     crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind},
     layout::{Margin, Rect},
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 const FORMATS: [ActionId; 6] = [
     ActionId::ExportPdf,
@@ -42,9 +42,14 @@ type Layout = PdfLayout;
 const DPI: [u32; 3] = [96, 150, 300];
 const PRINT: usize = 3;
 
+/// (session_id, deck_epoch, media_epoch, font_gen, slide_id, width px, height px)
+type PreviewKey = (u64, u64, u64, u64, u32, u32, u32);
+
 thread_local! {
     /// The text field the dialog's editor buffer belongs to: slides or path.
     static RANGE_FOCUS: Cell<bool> = const { Cell::new(false) };
+    /// The last slide preview, so typing in the dialog does not render it again.
+    static PREVIEW: RefCell<Option<(PreviewKey, tiny_skia::Pixmap)>> = const { RefCell::new(None) };
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -479,6 +484,17 @@ pub fn paint(
     ctx: &mut DrawCtx<'_>,
     hits: &mut HitMap<StudioHit>,
 ) -> Option<(u16, u16)> {
+    paint_with_media(view, state, &mut MediaCache::new(), ctx, hits)
+}
+
+/// [paint] decoding preview media through the Studio's `media` cache.
+pub(super) fn paint_with_media(
+    view: &StudioFrameView<'_>,
+    state: &ExportDialogState,
+    media: &mut MediaCache,
+    ctx: &mut DrawCtx<'_>,
+    hits: &mut HitMap<StudioHit>,
+) -> Option<(u16, u16)> {
     use ExportHit::*;
     use StudioHit::ModalItem;
     let area = view.layout.top.union(view.layout.status);
@@ -497,7 +513,7 @@ pub fn paint(
             ..body
         };
         body.width = body.width.saturating_sub(32);
-        paint_preview(view, state, &mut bar, pane);
+        paint_preview(view, state, media, &mut bar, pane);
     }
     let mut header = rows(&mut body, 2);
     let w = header.width.saturating_sub(6);
@@ -644,6 +660,7 @@ pub fn paint(
 fn paint_preview(
     view: &StudioFrameView<'_>,
     state: &ExportDialogState,
+    media: &mut MediaCache,
     bar: &mut Chrome<'_, '_>,
     mut pane: Rect,
 ) {
@@ -709,20 +726,52 @@ fn paint_preview(
         let id = slides
             .first()
             .and_then(|&i| view.deck.slides().get(i).map(|s| s.slide_id));
-        if let Some(scene) = id.and_then(|id| SlideScene::build(view.deck, id, bar.ctx.fonts).ok())
-        {
-            let ctx = &mut *bar.ctx;
-            render_scene_to_surface(
-                &scene,
-                view.deck,
-                view.deck_epoch,
-                &mut MediaCache::new(),
-                ctx.fonts,
-                ctx.swash,
-                ctx.surf,
-                sheet,
-            );
-        }
+        let Some(id) = id else { return };
+        let size = [pw, ph].map(|v| v.round().max(1.) as u32);
+        let key = (
+            view.session_id,
+            view.deck_epoch,
+            view.media_epoch,
+            view.font_gen,
+            id,
+            size[0],
+            size[1],
+        );
+        PREVIEW.with_borrow_mut(|cache| {
+            if cache.as_ref().is_none_or(|(k, _)| *k != key) {
+                *cache = None;
+                let ctx = &mut *bar.ctx;
+                let (Ok(scene), Some(mut pix)) = (
+                    SlideScene::build(view.deck, id, ctx.fonts),
+                    tiny_skia::Pixmap::new(size[0], size[1]),
+                ) else {
+                    return;
+                };
+                let mut surf =
+                    bitefoundry_pixel_ui::PixelSurface::new(pix.data_mut(), size[0], size[1]);
+                render_scene_to_surface(
+                    &scene,
+                    view.deck,
+                    // Stage 3C: pass chrome::studio_media_key(view.session_id, view.media_epoch)
+                    view.deck_epoch,
+                    media,
+                    ctx.fonts,
+                    ctx.swash,
+                    &mut surf,
+                    [0., 0., pw, ph],
+                );
+                *cache = Some((key, pix));
+            }
+            if let Some((_, pix)) = cache.as_ref() {
+                bar.ctx.surf.draw_pixmap(
+                    pix.as_ref(),
+                    tiny_skia::Transform::from_translate(sheet[0], sheet[1]),
+                    tiny_skia::FilterQuality::Nearest,
+                    1.,
+                    None,
+                );
+            }
+        });
         return;
     }
     let [sx, sy, sw, sh] = sheet;
