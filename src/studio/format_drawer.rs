@@ -1940,7 +1940,16 @@ pub(super) fn render_text(
         } else {
             Paragraph::new(shown(view, item, focused)).style(style)
         };
-        frame.render_widget(if heading { value } else { value.centered() }, rect);
+        let draw_rect =
+            if !heading && item.swatch.is_none() && rect.right() < area.right() && rect.width > 2 {
+                Rect {
+                    width: rect.width - 1,
+                    ..rect
+                }
+            } else {
+                rect
+            };
+        frame.render_widget(if heading { value } else { value.centered() }, draw_rect);
     });
 }
 

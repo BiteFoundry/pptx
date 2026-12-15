@@ -1,7 +1,7 @@
 //! Cell projection of the shared Studio state. All hits use terminal coordinates.
 use super::{actions, ActionId, EditMode, RibbonTabId, StudioFrameView, StudioHit};
 use super::{
-    chrome::{columns, rows},
+    chrome::{columns, rows, trailing},
     RibbonPopover,
 };
 use crate::{
@@ -38,7 +38,12 @@ pub(super) fn paint_row(buf: &mut Buffer, row: Rect, label: &str, style: Style) 
 }
 
 // Divide a short row among all controls, giving spare cells back to longer labels.
-fn buttons(buf: &mut Buffer, hits: &mut Hits, row: Rect, items: &[(&str, Style, StudioHit)]) {
+pub(super) fn buttons(
+    buf: &mut Buffer,
+    hits: &mut Hits,
+    row: Rect,
+    items: &[(&str, Style, StudioHit)],
+) {
     if row.is_empty() {
         return;
     }
@@ -93,18 +98,62 @@ fn top(buf: &mut Buffer, view: &StudioFrameView<'_>, hits: &mut Hits) {
     let reserve = controls.iter().map(|a| a.0.width() + 2).sum::<usize>();
     quick.width = (reserve as u16).min(row.width.saturating_sub(12));
     quick.x = row.right() - quick.width;
+    let mut left = Rect::new(row.x, row.y, row.width - quick.width, 1);
+    for (on, en, ko_label, style, hit) in [
+        (
+            view.external_changed,
+            "CHANGED · F10",
+            "외부 변경 · F10",
+            s.warn_pill_style(),
+            Some(StatusBadgeReload),
+        ),
+        (
+            view.has_macros,
+            "MACROS",
+            "매크로",
+            s.warn_pill_style(),
+            None,
+        ),
+        (
+            view.is_protected,
+            "PROTECTED",
+            "보호됨",
+            s.tag_pill_style(),
+            None,
+        ),
+        (view.is_signed, "SIGNED", "서명됨", s.tag_pill_style(), None),
+        (
+            view.read_only,
+            "READ-ONLY",
+            "읽기 전용",
+            s.tag_pill_style(),
+            None,
+        ),
+    ] {
+        let label = format!(" {} ", if ko { ko_label } else { en });
+        let w = label.width() as u16;
+        if !on || left.width < w + 14 {
+            continue;
+        }
+        let r = trailing(&mut left, w);
+        paint_row(buf, r, &label, style);
+        if let Some(hit) = hit {
+            hits.push(r, hit);
+        }
+        trailing(&mut left, 1);
+    }
+    if view.dirty && left.width >= 3 {
+        let r = trailing(&mut left, 3);
+        buf.set_stringn(r.x, r.y, " * ", 3, s.warn_pill_style());
+    }
     let title = format!(" PPTX  {}", view.deck_title);
-    let width = (row.width - quick.width).saturating_sub(if view.dirty { 3 } else { 0 });
     buf.set_stringn(
-        row.x,
-        row.y,
-        truncate_width(&title, width as usize),
-        width as usize,
+        left.x,
+        left.y,
+        truncate_width(&title, left.width as usize),
+        left.width as usize,
         s.title(true),
     );
-    if view.dirty {
-        buf.set_stringn(row.x + width, row.y, " * ", 3, s.warn_pill_style());
-    }
     buttons(buf, hits, quick, &controls);
     let mut ribbon = area.rows().skip(view.layout.title_rows as usize);
     let Some(tabs) = ribbon.next() else { return };
@@ -637,6 +686,15 @@ fn status(buf: &mut Buffer, view: &StudioFrameView<'_>, hits: &mut Hits) {
             Action(ActionId::ToggleTextUi),
         ),
         (
+            if view.ui.ime_hangul { "한" } else { "A" },
+            if view.ui.ime_hangul {
+                s.brand_pill_style(false)
+            } else {
+                s.keycap_style()
+            },
+            Action(ActionId::ToggleIme),
+        ),
+        (
             if ko { "한국어" } else { "EN" },
             s.keycap_style(),
             StatusLang,
@@ -748,42 +806,57 @@ fn export(
             s.keycap_style()
         }
     };
-    // Same order as the pixel dialog's format and layout rows.
+    // Same order as the pixel dialog's format row.
     let formats = if ko {
         ["PDF", "PNG", "마크다운", "인쇄", "HTML", "SVG"]
     } else {
         ["PDF", "PNG", "Markdown", "Print", "HTML", "SVG"]
     };
-    let layouts = if ko {
-        ["슬라이드", "노트", "2쪽", "4쪽", "6쪽", "3쪽"]
+    // Show 3-up between 2-up and 4-up while keeping ExportHit::PdfLayout(5) for Handout3.
+    let layouts: [(usize, crate::export::PdfLayout, &str); 6] = if ko {
+        [
+            (0, Deck, "슬라이드"),
+            (1, Notes, "노트"),
+            (2, Handout2, "2쪽"),
+            (5, Handout3, "3쪽"),
+            (3, Handout4, "4쪽"),
+            (4, Handout6, "6쪽"),
+        ]
     } else {
-        ["Slides", "Notes", "2-up", "4-up", "6-up", "3-up"]
+        [
+            (0, Deck, "Slides"),
+            (1, Notes, "Notes"),
+            (2, Handout2, "2-up"),
+            (5, Handout3, "3-up"),
+            (3, Handout4, "4-up"),
+            (4, Handout6, "6-up"),
+        ]
     };
-    let mut options = |labels: &[&str], selected: usize, id: fn(usize) -> Hit| {
-        let items = labels
+    let mut row_buttons = |items: &[(&str, bool, Hit)]| {
+        let built: Vec<_> = items
             .iter()
-            .enumerate()
-            .map(|(i, label)| (*label, active(i == selected), hit(id(i))))
-            .collect::<Vec<_>>();
-        buttons(frame.buffer_mut(), hits, rows(&mut area, 1), &items);
+            .map(|&(label, on, id)| (label, active(on), hit(id)))
+            .collect();
+        buttons(frame.buffer_mut(), hits, rows(&mut area, 1), &built);
     };
-    options(&formats, state.format_idx, Hit::Format);
-    options(
-        &layouts,
-        [Deck, Notes, Handout2, Handout4, Handout6, Handout3]
-            .iter()
-            .position(|&v| v == state.layout)
-            .unwrap_or(usize::MAX),
-        Hit::PdfLayout,
-    );
-    options(
-        &["96 DPI", "150 DPI", "300 DPI"],
-        [96, 150, 300]
-            .iter()
-            .position(|&v| v == state.dpi)
-            .unwrap_or(usize::MAX),
-        Hit::Dpi,
-    );
+    let format_items: Vec<_> = formats
+        .iter()
+        .enumerate()
+        .map(|(i, &label)| (label, i == state.format_idx, Hit::Format(i)))
+        .collect();
+    row_buttons(&format_items);
+    let layout_items: Vec<_> = layouts
+        .iter()
+        .map(|&(idx, layout, label)| (label, layout == state.layout, Hit::PdfLayout(idx)))
+        .collect();
+    row_buttons(&layout_items);
+    let dpi_items = [96, 150, 300]
+        .iter()
+        .enumerate()
+        .zip(["96 DPI", "150 DPI", "300 DPI"])
+        .map(|((i, &v), label)| (label, v == state.dpi, Hit::Dpi(i)))
+        .collect::<Vec<_>>();
+    row_buttons(&dpi_items);
     let toggle = rows(&mut area, 1);
     let label = format!(
         "[{}] {}",
@@ -956,6 +1029,13 @@ fn modal(
             );
             let field = card.inner(Margin::new(1, 1));
             hits.push(card, ModalCard);
+            if !super::popovers::active(view) && card.width > 12 {
+                let done = if ko { "[완료]" } else { "[Done]" };
+                let w = done.width() as u16;
+                let pill = Rect::new(card.right() - w - 1, card.y, w, 1);
+                paint_row(frame.buffer_mut(), pill, done, s.brand_pill_style(false));
+                hits.push(pill, NotesSave);
+            }
             hits.push(field, ModalInput);
             input(frame, view, field, true);
             return;
@@ -1594,6 +1674,143 @@ mod tests {
         assert!(state.overwrite);
         click(&mut app, ModalItem(export_hit_id(Cancel)))?;
         assert!(matches!(app.ui.edit_mode, EditMode::Normal));
+        Ok(())
+    }
+
+    #[test]
+    fn text_ui_dogfood_regressions() -> anyhow::Result<()> {
+        use super::super::export_dialog::{export_hit_id, ExportHit::PdfLayout};
+        use crate::audit::SlideAudit;
+        use bitefoundry_pptx::{CommentAnchor, PptxEdit};
+        let mut app = StudioApp::blank(false, true)?;
+        // 1. IME indicator toggles A -> 한.
+        let (text, hits) = draw(&mut app, 120, 40)?;
+        assert!(hits
+            .find_rect(|h| *h == Action(ActionId::ToggleIme))
+            .is_some());
+        assert!(!text.contains(" 한 "));
+        app.perform_action(ActionId::ToggleIme);
+        assert!(draw(&mut app, 120, 40)?.0.contains(" 한 "));
+        app.perform_action(ActionId::ToggleIme);
+
+        // 2. InsertTableGrid in Text UI opens InsertTable dialog instead of empty grid popover.
+        app.perform_action(ActionId::InsertTableGrid);
+        assert!(matches!(app.ui.edit_mode, EditMode::Dialog(_)));
+        assert!(app.ui.active_popover.is_none());
+        app.cancel_inline_edit();
+
+        // 3. Default inserted table with text has zero low_contrast audit findings.
+        super::super::popovers::table_grid_insert(&mut app, 2, 2)?;
+        let slide_id = app.ui.selected_slide_id;
+        let table_id = app.ui.selected_shape_id.unwrap();
+        let mut table = app
+            .session
+            .deck()
+            .tables(slide_id)?
+            .into_iter()
+            .find(|(id, _)| *id == table_id)
+            .unwrap()
+            .1;
+        table.rows[0].cells[0].text = super::super::text_body("Item", false);
+        table.rows[1].cells[0].text = super::super::text_body("10", false);
+        app.apply_deck_edits(
+            &[PptxEdit::SetTable {
+                slide_id,
+                shape_id: Some(table_id),
+                xfrm: None,
+                table,
+            }],
+            None,
+        )?;
+        let report = SlideAudit::run(app.session.deck())?;
+        assert!(
+            !report.findings.iter().any(|f| f.check == "low_contrast"),
+            "{:?}",
+            report.findings
+        );
+
+        // 4. Inline edit renders [Done], updates title on F8 mid-edit, and commits cleanly.
+        app.perform_action(ActionId::EditTitle);
+        assert!(draw(&mut app, 120, 40)?.0.contains("Edit title"));
+        app.perform_action(ActionId::ToggleLang);
+        let (text, hits) = draw(&mut app, 120, 40)?;
+        assert!(text.contains("제목 편집") && text.contains("[완료]"));
+        assert!(hits.find_rect(|h| *h == NotesSave).is_some());
+        app.perform_action(ActionId::ToggleLang);
+        app.cancel_inline_edit();
+
+        // 5. Review drawer separates Resolve/Delete and offers CommentEdit on comment headings.
+        app.apply_deck_edits(
+            &[PptxEdit::AddComment {
+                slide_id,
+                author: "Ada".into(),
+                text: "Check".into(),
+                anchor: CommentAnchor::Slide,
+            }],
+            None,
+        )?;
+        app.perform_action(ActionId::ToggleReviewDrawer);
+        let (text, hits) = draw(&mut app, 120, 40)?;
+        assert!(text.contains("Resolve Delete"), "{text}");
+        assert!(hits.find_rect(|h| *h == CommentEdit(0)).is_some());
+
+        // 6. Audit summary fits cleanly inside 120x40 docked drawer.
+        app.perform_action(ActionId::ToggleAuditDrawer);
+        let (text, _) = draw(&mut app, 120, 40)?;
+        assert!(text.contains("info"), "{text}");
+        app.right_drawer = None;
+
+        // 7. Export modal shows 3-up between 2-up and 4-up while keeping PdfLayout(5).
+        app.perform_action(ActionId::ExportPdf);
+        let (_, hits) = draw(&mut app, 100, 30)?;
+        let x = |i| {
+            hits.find_rect(|h| *h == ModalItem(export_hit_id(PdfLayout(i))))
+                .unwrap()
+                .x
+        };
+        assert!(x(2) < x(5) && x(5) < x(3) && x(3) < x(4));
+        app.cancel_inline_edit();
+
+        // 8. --read-only badge is visible and blocks edits immediately.
+        app.dirty = false;
+        app.read_only = true;
+        assert!(draw(&mut app, 120, 40)?.0.contains("READ-ONLY"));
+        let slides_before = app.session.deck().slides().len();
+        app.perform_action(ActionId::NewSlide);
+        assert_eq!(app.session.deck().slides().len(), slides_before);
+        assert!(!app.dirty);
+        app.perform_action(ActionId::EditTitle);
+        assert!(matches!(app.ui.edit_mode, EditMode::Normal));
+
+        // 9. CLI help lists enum values and schema validation reports accepted enum values.
+        use clap::CommandFactory;
+        let mut cmd = crate::cli::Cli::command();
+        let chart = cmd.find_subcommand_mut("chart").unwrap();
+        let help = chart.render_long_help().to_string();
+        assert!(help.contains("col | bar"), "{help}");
+        assert!(cmd
+            .find_subcommand("core-properties")
+            .unwrap()
+            .get_arguments()
+            .any(|a| a.get_id() == "category"));
+        let err = crate::api::execute(
+            &crate::ops::PathScope::default(),
+            "chart",
+            &serde_json::json!({
+                "path": "x.pptx",
+                "action": "upsert",
+                "slide_id": 256,
+                "kind": "column",
+                "series": []
+            }),
+            4000,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("expected one of:") && err.contains("col"),
+            "{err}"
+        );
         Ok(())
     }
 }
