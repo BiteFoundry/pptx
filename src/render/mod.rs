@@ -20,9 +20,9 @@ use std::{
     collections::VecDeque,
     hash::{DefaultHasher, Hasher},
     io::Cursor,
-    sync::Arc,
+    sync::{Arc, LazyLock, Mutex, PoisonError},
 };
-use tiny_skia::{ColorU8, FillRule, Paint, Pixmap, Stroke, Transform};
+use tiny_skia::{ColorU8, FillRule, LineJoin, Mask, Path, Pixmap, Stroke, Transform};
 
 #[derive(Clone)]
 pub struct MediaEntry {
@@ -30,12 +30,73 @@ pub struct MediaEntry {
     pub pixmap: Option<Arc<tiny_skia::Pixmap>>,
 }
 
+/// Values by key within a byte budget, least recently used first.
+struct Lru<V> {
+    items: VecDeque<(u64, V, usize)>,
+    bytes: usize,
+    budget: usize,
+}
+
+impl<V: Clone> Lru<V> {
+    const fn new(budget: usize) -> Self {
+        Self {
+            items: VecDeque::new(),
+            bytes: 0,
+            budget,
+        }
+    }
+
+    fn get(&mut self, key: u64) -> Option<V> {
+        let pos = self.items.iter().position(|e| e.0 == key)?;
+        let entry = self.items.remove(pos)?;
+        let value = entry.1.clone();
+        self.items.push_back(entry);
+        Some(value)
+    }
+
+    /// The newest value stays even when it alone exceeds the budget.
+    fn insert(&mut self, key: u64, value: V, bytes: usize) -> V {
+        self.bytes += bytes;
+        self.items.push_back((key, value.clone(), bytes));
+        while self.bytes > self.budget && self.items.len() > 1 {
+            if let Some((_, _, b)) = self.items.pop_front() {
+                self.bytes -= b;
+            }
+        }
+        value
+    }
+}
+
+fn hash(parts: &[&[u8]]) -> u64 {
+    let mut h = DefaultHasher::new();
+    for p in parts {
+        h.write(p);
+    }
+    h.finish()
+}
+
 /// Least recently used entries are at the front. Increment the epoch on deck edits.
-#[derive(Default)]
 pub struct MediaCache {
     entries: VecDeque<(u64, String, MediaEntry)>,
-    svgs: VecDeque<(u64, [u32; 2], Arc<Pixmap>)>,
+    /// Rasterized SVGs by source and size.
+    svgs: Lru<Arc<Pixmap>>,
+    /// Parsed SVGs, so a new size skips parsing.
+    trees: Lru<Arc<usvg::Tree>>,
+    /// Blurred effect layers by path, effect and scale.
+    effects: Lru<Arc<(Pixmap, [f32; 4])>>,
     fontdb: Option<Arc<fontdb::Database>>,
+}
+
+impl Default for MediaCache {
+    fn default() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            svgs: Lru::new(128 << 20),
+            trees: Lru::new(64 << 20),
+            effects: Lru::new(64 << 20),
+            fontdb: None,
+        }
+    }
 }
 
 impl MediaCache {
@@ -79,28 +140,45 @@ impl MediaCache {
 
     /// The SVG rasterized at `size` pixels.
     pub fn svg(&mut self, fonts: &FontSystem, svg: &[u8], size: [u32; 2]) -> Option<Arc<Pixmap>> {
-        let mut hash = DefaultHasher::new();
-        hash.write(svg);
-        let key = hash.finish();
-        if let Some(pos) = self
-            .svgs
-            .iter()
-            .position(|(k, s, _)| *k == key && *s == size)
-        {
-            let entry = self.svgs.remove(pos).unwrap();
-            self.svgs.push_back(entry);
-        } else {
-            let db = self
-                .fontdb
-                .get_or_insert_with(|| Arc::new(fonts.db().clone()))
-                .clone();
-            let pix = svg_pixmap(&svg_tree(svg, db)?, size)?;
-            if self.svgs.len() == 64 {
-                self.svgs.pop_front();
-            }
-            self.svgs.push_back((key, size, Arc::new(pix)));
+        let id = hash(&[svg]);
+        let key = hash(&[
+            &id.to_le_bytes(),
+            &size[0].to_le_bytes(),
+            &size[1].to_le_bytes(),
+        ]);
+        if let Some(pix) = self.svgs.get(key) {
+            return Some(pix);
         }
-        self.svgs.back().map(|e| e.2.clone())
+        let tree = match self.trees.get(id) {
+            Some(tree) => tree,
+            None => {
+                let db = self
+                    .fontdb
+                    .get_or_insert_with(|| Arc::new(fonts.db().clone()))
+                    .clone();
+                let tree = Arc::new(svg_tree(svg, db)?);
+                self.trees.insert(id, tree, svg.len())
+            }
+        };
+        let pix = Arc::new(svg_pixmap(&tree, size)?);
+        let bytes = pix.data().len();
+        Some(self.svgs.insert(key, pix, bytes))
+    }
+
+    /// [effect_pixmap], kept for repeated frames.
+    pub fn effect(
+        &mut self,
+        path: &[PathCmd],
+        effect: &SceneEffect,
+        scale: f32,
+    ) -> Option<Arc<(Pixmap, [f32; 4])>> {
+        let key = hash(&[format!("{path:?}{effect:?}{scale}").as_bytes()]);
+        if let Some(layer) = self.effects.get(key) {
+            return Some(layer);
+        }
+        let layer = Arc::new(effect_pixmap(path, effect, scale)?);
+        let bytes = layer.0.data().len();
+        Some(self.effects.insert(key, layer, bytes))
     }
 }
 
@@ -127,6 +205,9 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<tiny_skia::Pixmap> {
     bitefoundry_pixel_ui::rgba_to_premultiplied_pixmap(w, h, &rgba)
 }
 
+/// EMF and WMF parts converted to SVG, by content, so each converts once.
+static METAFILES: Mutex<Lru<Option<Arc<[u8]>>>> = Mutex::new(Lru::new(64 << 20));
+
 /// A vector media part as SVG: SVG parts as stored, EMF and WMF converted.
 /// None for raster parts.
 pub fn vector_media(deck: &PptxDeck, part: &str) -> Option<Arc<[u8]>> {
@@ -142,9 +223,22 @@ pub fn vector_media(deck: &PptxDeck, part: &str) -> Option<Arc<[u8]>> {
     if ext == "svg" {
         return Some(bytes.into());
     }
-    metafile::to_svg(&bytes, Default::default())
+    let key = hash(&[&bytes]);
+    let cached = METAFILES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(key);
+    if let Some(svg) = cached {
+        return svg;
+    }
+    let svg: Option<Arc<[u8]>> = metafile::to_svg(&bytes, Default::default())
         .ok()
-        .map(|r| r.svg.into_bytes().into())
+        .map(|r| r.svg.into_bytes().into());
+    let size = svg.as_ref().map_or(1, |s| s.len());
+    METAFILES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key, svg, size)
 }
 
 pub(crate) fn svg_tree(svg: &[u8], fontdb: Arc<fontdb::Database>) -> Option<usvg::Tree> {
@@ -166,10 +260,24 @@ fn svg_pixmap(tree: &usvg::Tree, [w, h]: [u32; 2]) -> Option<Pixmap> {
     Some(pix)
 }
 
+/// System fonts for SVG text outside a session, loaded once.
+static SYSTEM_FONTS: LazyLock<Arc<fontdb::Database>> = LazyLock::new(|| {
+    let mut db = fontdb::Database::new();
+    db.load_system_fonts();
+    Arc::new(db)
+});
+
 /// Rasterize an SVG to a PNG of `w` x `h` pixels, e.g. the fallback image a picture stores beside it.
+/// Sizes follow the image decoder's limits.
 pub fn svg_to_png_bytes(svg: &[u8], w: u32, h: u32) -> anyhow::Result<Vec<u8>> {
-    let mut options = usvg::Options::default();
-    options.fontdb_mut().load_system_fonts();
+    anyhow::ensure!(
+        w.max(h) <= 8192 && u64::from(w) * u64::from(h) <= 16_777_216,
+        "SVG raster size {w}x{h} exceeds 8192 pixels per side or 16,777,216 pixels"
+    );
+    let options = usvg::Options {
+        fontdb: SYSTEM_FONTS.clone(),
+        ..Default::default()
+    };
     let tree = usvg::Tree::from_data(svg, &options)?;
     let pix = svg_pixmap(&tree, [w, h])
         .ok_or_else(|| anyhow::anyhow!("Invalid SVG raster size {w}x{h}"))?;
@@ -239,7 +347,7 @@ impl ImageEffects {
                 continue;
             }
             let mut c = [px.red(), px.green(), px.blue()].map(|v| v as f32 / a as f32);
-            let luma = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+            let luma = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
             if let Some([dark, light]) = self.duotone {
                 c = [0, 1, 2]
                     .map(|i| (dark[i] as f32 + (light[i] as f32 - dark[i] as f32) * luma) / 255.);
@@ -277,46 +385,65 @@ pub fn tile_rects(r: [f32; 4], tile: &ImageTile, px: [u32; 2]) -> Vec<[f32; 4]> 
     out
 }
 
-/// `a:pattFill` presets as 8 x 8 bitmaps, most significant bit leftmost.
+/// `a:pattFill` presets (`ST_PresetPatternVal`) as 8 x 8 bitmaps, top row first and
+/// most significant bit leftmost: the GDI+ hatch bitmaps PowerPoint draws. `lgGrid` is
+/// GDI+'s alias of `cross`, and unknown names draw `pct50`.
 pub fn pattern_bits(preset: &str) -> [u8; 8] {
-    let rows = |a: u8, b: u8| [a, b, a, b, a, b, a, b];
-    let inv = |p: [u8; 8]| p.map(|v| !v);
     match preset {
-        "pct5" => [0x80, 0, 0, 0, 0x08, 0, 0, 0],
-        "pct10" => [0x80, 0, 0x08, 0, 0x80, 0, 0x08, 0],
-        "pct20" => [0x88, 0, 0x22, 0, 0x88, 0, 0x22, 0],
-        "pct25" => rows(0x88, 0x22),
-        "pct30" => [0xaa, 0x44, 0xaa, 0x11, 0xaa, 0x44, 0xaa, 0x11],
-        "pct40" => [0xaa, 0x55, 0xaa, 0x15, 0xaa, 0x55, 0xaa, 0x51],
-        "pct60" => inv(pattern_bits("pct40")),
-        "pct70" => inv(pattern_bits("pct30")),
-        "pct75" => inv(pattern_bits("pct25")),
-        "pct80" => inv(pattern_bits("pct20")),
-        "pct90" => inv(pattern_bits("pct10")),
-        "horz" => [0xff, 0, 0, 0, 0, 0, 0, 0],
-        "ltHorz" => [0xff, 0, 0, 0, 0xff, 0, 0, 0],
-        "narHorz" => rows(0xff, 0),
-        "dkHorz" => [0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0],
-        "dashHorz" => [0xf0, 0, 0, 0, 0x0f, 0, 0, 0],
-        "vert" => [0x80; 8],
-        "ltVert" => [0x88; 8],
-        "narVert" => [0xaa; 8],
-        "dkVert" => [0xcc; 8],
-        "dashVert" => [0x80, 0x80, 0x80, 0x80, 0x08, 0x08, 0x08, 0x08],
-        "cross" | "lgGrid" => [0xff, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
-        "smGrid" => [0xff, 0x88, 0x88, 0x88, 0xff, 0x88, 0x88, 0x88],
+        "horz" => [0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        "vert" => [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
         "dnDiag" => [0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01],
         "upDiag" => [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80],
+        "cross" | "lgGrid" => [0xff, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
+        "diagCross" => [0x81, 0x42, 0x24, 0x18, 0x18, 0x24, 0x42, 0x81],
+        "pct5" => [0x80, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00],
+        "pct10" => [0x80, 0x00, 0x08, 0x00, 0x80, 0x00, 0x08, 0x00],
+        "pct20" => [0x88, 0x00, 0x22, 0x00, 0x88, 0x00, 0x22, 0x00],
+        "pct25" => [0x88, 0x22, 0x88, 0x22, 0x88, 0x22, 0x88, 0x22],
+        "pct30" => [0xaa, 0x44, 0xaa, 0x11, 0xaa, 0x44, 0xaa, 0x11],
+        "pct40" => [0xaa, 0x55, 0xaa, 0x51, 0xaa, 0x55, 0xaa, 0x15],
+        "pct50" => [0xaa, 0x55, 0xaa, 0x55, 0xaa, 0x55, 0xaa, 0x55],
+        "pct60" => [0xee, 0x55, 0xbb, 0x55, 0xee, 0x55, 0xbb, 0x55],
+        "pct70" => [0x77, 0xdd, 0x77, 0xdd, 0x77, 0xdd, 0x77, 0xdd],
+        "pct75" => [0x77, 0xff, 0xdd, 0xff, 0x77, 0xff, 0xdd, 0xff],
+        "pct80" => [0xef, 0xff, 0xfe, 0xff, 0xef, 0xff, 0xfe, 0xff],
+        "pct90" => [0xff, 0xff, 0xff, 0xf7, 0xff, 0xff, 0xff, 0x7f],
         "ltDnDiag" => [0x88, 0x44, 0x22, 0x11, 0x88, 0x44, 0x22, 0x11],
         "ltUpDiag" => [0x11, 0x22, 0x44, 0x88, 0x11, 0x22, 0x44, 0x88],
         "dkDnDiag" => [0xcc, 0x66, 0x33, 0x99, 0xcc, 0x66, 0x33, 0x99],
         "dkUpDiag" => [0x33, 0x66, 0xcc, 0x99, 0x33, 0x66, 0xcc, 0x99],
         "wdDnDiag" => [0xc1, 0xe0, 0x70, 0x38, 0x1c, 0x0e, 0x07, 0x83],
         "wdUpDiag" => [0x83, 0x07, 0x0e, 0x1c, 0x38, 0x70, 0xe0, 0xc1],
-        "diagCross" => [0x81, 0x42, 0x24, 0x18, 0x18, 0x24, 0x42, 0x81],
-        "smCheck" => [0xcc, 0xcc, 0x33, 0x33, 0xcc, 0xcc, 0x33, 0x33],
+        "ltVert" => [0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88],
+        "ltHorz" => [0xff, 0x00, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00],
+        "narVert" => [0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55],
+        "narHorz" => [0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00],
+        "dkVert" => [0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc],
+        "dkHorz" => [0xff, 0xff, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00],
+        "dashDnDiag" => [0x00, 0x00, 0x88, 0x44, 0x22, 0x11, 0x00, 0x00],
+        "dashUpDiag" => [0x00, 0x00, 0x11, 0x22, 0x44, 0x88, 0x00, 0x00],
+        "dashHorz" => [0xf0, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00],
+        "dashVert" => [0x80, 0x80, 0x80, 0x80, 0x08, 0x08, 0x08, 0x08],
+        "smConfetti" => [0x80, 0x08, 0x40, 0x02, 0x10, 0x01, 0x20, 0x04],
+        "lgConfetti" => [0xb1, 0x30, 0x03, 0x1b, 0xd8, 0xc0, 0x0c, 0x8d],
+        "zigZag" => [0x81, 0x42, 0x24, 0x18, 0x81, 0x42, 0x24, 0x18],
+        "wave" => [0x00, 0x18, 0x25, 0xc0, 0x00, 0x18, 0x25, 0xc0],
+        "diagBrick" => [0x01, 0x02, 0x04, 0x08, 0x18, 0x24, 0x42, 0x81],
+        "horzBrick" => [0xff, 0x80, 0x80, 0x80, 0xff, 0x08, 0x08, 0x08],
+        "weave" => [0x88, 0x54, 0x22, 0x45, 0x88, 0x14, 0x22, 0x51],
+        "plaid" => [0xaa, 0x55, 0xaa, 0x55, 0xf0, 0xf0, 0xf0, 0xf0],
+        "divot" => [0x00, 0x10, 0x08, 0x10, 0x00, 0x80, 0x01, 0x80],
+        "dotGrid" => [0xaa, 0x00, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00],
+        "dotDmnd" => [0x80, 0x00, 0x22, 0x00, 0x08, 0x00, 0x22, 0x00],
+        "shingle" => [0x03, 0x84, 0x48, 0x30, 0x0c, 0x02, 0x01, 0x01],
+        "trellis" => [0xff, 0x66, 0xff, 0x99, 0xff, 0x66, 0xff, 0x99],
+        "sphere" => [0x77, 0x89, 0x8f, 0x8f, 0x77, 0x98, 0xf8, 0xf8],
+        "smGrid" => [0xff, 0x88, 0x88, 0x88, 0xff, 0x88, 0x88, 0x88],
+        "smCheck" => [0x99, 0x66, 0x66, 0x99, 0x99, 0x66, 0x66, 0x99],
         "lgCheck" => [0xf0, 0xf0, 0xf0, 0xf0, 0x0f, 0x0f, 0x0f, 0x0f],
-        _ => rows(0xaa, 0x55),
+        "openDmnd" => [0x82, 0x44, 0x28, 0x10, 0x28, 0x44, 0x82, 0x01],
+        "solidDmnd" => [0x10, 0x38, 0x7c, 0xfe, 0x7c, 0x38, 0x10, 0x00],
+        _ => [0xaa, 0x55, 0xaa, 0x55, 0xaa, 0x55, 0xaa, 0x55],
     }
 }
 
@@ -335,8 +462,100 @@ pub fn pattern_tile(preset: &str, fg: Color, bg: Color) -> Option<Pixmap> {
     bitefoundry_pixel_ui::rgba_to_premultiplied_pixmap(8, 8, &rgba)
 }
 
+fn mul(a: u8, b: u8) -> u8 {
+    ((u16::from(a) * u16::from(b) + 127) / 255) as u8
+}
+
+/// Pixels of a canvas covering `r` points.
+fn canvas_size(r: [f32; 4], scale: f32) -> [u32; 2] {
+    [r[2], r[3]].map(|v| (v * scale).ceil().max(1.) as u32)
+}
+
+/// Maps path points moved by `offset` onto the canvas of `r`.
+fn to_canvas(r: [f32; 4], offset: [f32; 2], scale: f32) -> Transform {
+    Transform::from_row(
+        scale,
+        0.,
+        0.,
+        scale,
+        (offset[0] - r[0]) * scale,
+        (offset[1] - r[1]) * scale,
+    )
+}
+
+/// The coverage of `p` grown by `spread` points, or shrunk when it is negative.
+fn coverage(p: &Path, [w, h]: [u32; 2], ts: Transform, spread: f32, scale: f32) -> Option<Mask> {
+    let mut m = Mask::new(w, h)?;
+    m.fill_path(p, FillRule::Winding, true, ts);
+    let stroke = Stroke {
+        width: 2. * spread.abs(),
+        line_join: LineJoin::Round,
+        ..Default::default()
+    };
+    if let Some(edge) = p.stroke(&stroke, scale).filter(|_| spread != 0.) {
+        let mut band = Mask::new(w, h)?;
+        band.fill_path(&edge, FillRule::Winding, true, ts);
+        for (a, &b) in m.data_mut().iter_mut().zip(band.data()) {
+            *a = if spread > 0. {
+                (*a).max(b)
+            } else {
+                mul(*a, 255 - b)
+            };
+        }
+    }
+    Some(m)
+}
+
+/// Box radius in pixels for three passes that together reach `support_pt` points.
+fn box_radius(support_pt: f32, scale: f32) -> usize {
+    (support_pt * scale / 3.).round().max(0.) as usize
+}
+
+/// Three box passes per axis approximate a Gaussian blur of `channels`-byte pixels.
+fn box_blur(data: &mut [u8], w: usize, h: usize, channels: usize, radius: usize) {
+    if radius == 0 {
+        return;
+    }
+    let r = radius as isize;
+    let n = 2 * radius as u32 + 1;
+    let mut line = vec![0u8; w.max(h) * channels];
+    for (len, count, step, stride) in [
+        (w, h, channels, w * channels),
+        (h, w, w * channels, channels),
+    ] {
+        for i in 0..count {
+            for _ in 0..3 {
+                for k in 0..len {
+                    line[k * channels..(k + 1) * channels]
+                        .copy_from_slice(&data[i * stride + k * step..][..channels]);
+                }
+                for c in 0..channels {
+                    let at = |k: isize| {
+                        line[k.clamp(0, len as isize - 1) as usize * channels + c] as u32
+                    };
+                    let mut sum: u32 = (-r..=r).map(at).sum();
+                    for k in 0..len as isize {
+                        data[i * stride + k as usize * step + c] = ((sum + n / 2) / n) as u8;
+                        sum = sum + at(k + r + 1) - at(k - r);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `color` at each pixel's coverage, premultiplied.
+fn tint(m: &Mask, [r, g, b, a]: Color) -> Option<Pixmap> {
+    let mut pix = Pixmap::new(m.width(), m.height())?;
+    for (px, &c) in pix.pixels_mut().iter_mut().zip(m.data()) {
+        *px = ColorU8::from_rgba(r, g, b, mul(c, a)).premultiply();
+    }
+    Some(pix)
+}
+
 /// The bitmap an effect layer draws, at `scale` pixels per point, with its
-/// rectangle in the path's points.
+/// rectangle in the path's points. A blur reaches half its radius to each side
+/// of the edge; a glow grows the shape by half its radius and fades over the rest.
 pub fn effect_pixmap(
     path: &[PathCmd],
     effect: &SceneEffect,
@@ -349,68 +568,136 @@ pub fn effect_pixmap(
             color,
             blur_pt,
             offset,
-        } => (color, 0., offset, blur_pt),
-        SceneEffect::Glow { color, radius_pt } => (color, radius_pt, [0.; 2], radius_pt / 2.),
+        } => (color, 0., offset, blur_pt / 2.),
+        SceneEffect::Glow { color, radius_pt } => (color, radius_pt / 2., [0.; 2], radius_pt / 2.),
     };
-    let pad = spread + blur;
+    let pad = spread + blur + 1. / scale;
     let r = [
         b.left() + offset[0] - pad,
         b.top() + offset[1] - pad,
         b.width() + 2. * pad,
         b.height() + 2. * pad,
     ];
-    let mut pix = Pixmap::new(
-        (r[2] * scale).ceil().max(1.) as u32,
-        (r[3] * scale).ceil().max(1.) as u32,
-    )?;
-    let ts = Transform::from_row(
-        scale,
-        0.,
-        0.,
-        scale,
-        (offset[0] - r[0]) * scale,
-        (offset[1] - r[1]) * scale,
+    let px = canvas_size(r, scale);
+    let mut m = coverage(&p, px, to_canvas(r, offset, scale), spread, scale)?;
+    box_blur(
+        m.data_mut(),
+        px[0] as usize,
+        px[1] as usize,
+        1,
+        box_radius(blur, scale),
     );
-    let mut paint = Paint::default();
-    paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
-    pix.fill_path(&p, &paint, FillRule::Winding, ts, None);
-    if spread > 0. {
-        let stroke = Stroke {
-            width: 2. * spread,
-            line_join: tiny_skia::LineJoin::Round,
-            ..Default::default()
-        };
-        pix.stroke_path(&p, &paint, &stroke, ts, None);
-    }
-    blur_pixmap(&mut pix, (blur * scale / 2.).round() as usize);
-    Some((pix, r))
+    Some((tint(&m, color)?, r))
 }
 
-/// Three box passes per axis approximate a Gaussian blur of the premultiplied pixels.
-fn blur_pixmap(pix: &mut Pixmap, radius: usize) {
-    if radius == 0 {
-        return;
+/// `a:innerShdw`: the area around the shape, moved by `offset` and blurred, kept
+/// inside the shape. Draw it over the shape's fill.
+pub fn inner_shadow_pixmap(
+    path: &[PathCmd],
+    color: Color,
+    blur_pt: f32,
+    offset: [f32; 2],
+    scale: f32,
+) -> Option<(Pixmap, [f32; 4])> {
+    let p = geom_paths::to_tiny_skia_path(path)?;
+    let b = p.bounds();
+    let pad = blur_pt / 2. + 1. / scale;
+    let r = [
+        b.left() - pad,
+        b.top() - pad,
+        b.width() + 2. * pad,
+        b.height() + 2. * pad,
+    ];
+    let px = canvas_size(r, scale);
+    let mut m = coverage(&p, px, to_canvas(r, offset, scale), 0., scale)?;
+    m.invert();
+    box_blur(
+        m.data_mut(),
+        px[0] as usize,
+        px[1] as usize,
+        1,
+        box_radius(blur_pt / 2., scale),
+    );
+    let inside = coverage(&p, px, to_canvas(r, [0.; 2], scale), 0., scale)?;
+    for (a, &b) in m.data_mut().iter_mut().zip(inside.data()) {
+        *a = mul(*a, b);
     }
-    let (w, h) = (pix.width() as usize, pix.height() as usize);
-    let data = pix.data_mut();
-    let mut line = vec![0u8; w.max(h) * 4];
-    for (len, count, step, stride) in [(w, h, 4, w * 4), (h, w, w * 4, 4)] {
-        for i in 0..count {
-            for _ in 0..3 {
-                for k in 0..len {
-                    line[k * 4..k * 4 + 4].copy_from_slice(&data[i * stride + k * step..][..4]);
-                }
-                for c in 0..4 {
-                    let at = |k: isize| line[k.clamp(0, len as isize - 1) as usize * 4 + c] as u32;
-                    let mut sum: u32 = (-(radius as isize)..=radius as isize).map(at).sum();
-                    let n = 2 * radius as u32 + 1;
-                    for k in 0..len {
-                        data[i * stride + k * step + c] = (sum / n) as u8;
-                        sum = sum + at(k as isize + radius as isize + 1)
-                            - at(k as isize - radius as isize);
-                    }
-                }
-            }
+    Some((tint(&m, color)?, r))
+}
+
+/// `a:softEdge`: fades `layer`, the shape drawn alone at `scale` pixels per point over
+/// `rect` points, to transparent over `radius_pt` inside the shape's edge.
+pub fn soft_edge(layer: &mut Pixmap, rect: [f32; 4], path: &[PathCmd], radius_pt: f32, scale: f32) {
+    let px = [layer.width(), layer.height()];
+    let Some(mut m) = geom_paths::to_tiny_skia_path(path).and_then(|p| {
+        coverage(
+            &p,
+            px,
+            to_canvas(rect, [0.; 2], scale),
+            -radius_pt / 2.,
+            scale,
+        )
+    }) else {
+        return;
+    };
+    box_blur(
+        m.data_mut(),
+        px[0] as usize,
+        px[1] as usize,
+        1,
+        box_radius(radius_pt / 2., scale),
+    );
+    for (pixel, &c) in layer
+        .data_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(m.data())
+    {
+        for v in pixel {
+            *v = mul(*v, c);
         }
     }
+}
+
+/// `a:reflection` in points, with opacities from 0 to 1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Reflection {
+    pub blur_pt: f32,
+    /// From the shape's bottom edge to the reflection's top edge.
+    pub offset: [f32; 2],
+    pub start_alpha: f32,
+    pub end_alpha: f32,
+    /// Where the fade reaches `end_alpha`, as a fraction of the height.
+    pub end_pos: f32,
+}
+
+/// `layer`, the shape drawn alone at `scale` pixels per point over `rect` points,
+/// mirrored below its bottom edge and faded, with its rectangle in points.
+pub fn reflection_pixmap(
+    layer: &Pixmap,
+    rect: [f32; 4],
+    r: &Reflection,
+    scale: f32,
+) -> Option<(Pixmap, [f32; 4])> {
+    let (w, h) = (layer.width() as usize, layer.height() as usize);
+    let mut out = Pixmap::new(w as u32, h as u32)?;
+    for (y, row) in out.data_mut().chunks_exact_mut(w * 4).enumerate() {
+        let t = (y as f32 + 0.5) / h as f32;
+        let alpha = if t < r.end_pos {
+            r.start_alpha + (r.end_alpha - r.start_alpha) * t / r.end_pos
+        } else {
+            r.end_alpha
+        };
+        let a = (alpha.clamp(0., 1.) * 255.).round() as u8;
+        for (d, &s) in row
+            .iter_mut()
+            .zip(&layer.data()[(h - 1 - y) * w * 4..][..w * 4])
+        {
+            *d = mul(s, a);
+        }
+    }
+    box_blur(out.data_mut(), w, h, 4, box_radius(r.blur_pt / 2., scale));
+    let [x, y, rw, rh] = rect;
+    Some((out, [x + r.offset[0], y + rh + r.offset[1], rw, rh]))
 }
