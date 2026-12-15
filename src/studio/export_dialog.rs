@@ -289,6 +289,7 @@ pub fn paint(
         PdfLayout::Deck => ("Deck", "슬라이드"),
         PdfLayout::Notes => ("Notes", "발표자 노트"),
         PdfLayout::Handout2 => ("Handout 2-up", "유인물 2장"),
+        PdfLayout::Handout3 => ("Handout 3-up", "유인물 3장"),
         PdfLayout::Handout4 => ("Handout 4-up", "유인물 4장"),
         PdfLayout::Handout6 => ("Handout 6-up", "유인물 6장"),
     };

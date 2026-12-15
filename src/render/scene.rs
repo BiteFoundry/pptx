@@ -2,7 +2,7 @@
 use super::{
     geom_paths::{self as geom, PathCmd, PathFillMode},
     text_layout::TextBoxMeasure,
-    ImageEffects, ImageTile,
+    ImageEffects, ImageTile, Reflection,
 };
 use bitefoundry_pptx::{
     inherit::PlaceholderProps,
@@ -60,10 +60,15 @@ pub struct ShapedTextRun {
     pub source_byte_span: Range<usize>,
     pub text: String,
 }
-/// Bitmap effects drawn below a shape, rasterized by [super::effect_pixmap].
+/// Bitmap effects rasterized by [super::effect_pixmap].
 #[derive(Clone, Debug, PartialEq)]
 pub enum SceneEffect {
     OuterShadow {
+        color: Color,
+        blur_pt: f32,
+        offset: [f32; 2],
+    },
+    InnerShadow {
         color: Color,
         blur_pt: f32,
         offset: [f32; 2],
@@ -111,6 +116,14 @@ pub enum SceneOp {
     EffectLayer {
         path: Vec<PathCmd>,
         effect: SceneEffect,
+    },
+    /// Offscreen shape layer in local points for `a:softEdge` and `a:reflection`.
+    FilteredGroup {
+        rect_pt: [f32; 4],
+        outline: Vec<PathCmd>,
+        soft_edge_pt: Option<f32>,
+        reflection: Option<Reflection>,
+        ops: Vec<SceneOp>,
     },
     DrawImage {
         media_part: String,
@@ -588,28 +601,38 @@ impl Builder<'_> {
         }
         let (dash, cap, join) = geom::stroke_style(line, width_pt);
         let ends = geom::line_ends(&path, line, width_pt);
-        let gradient = geom::to_tiny_skia_path(&path).and_then(|p| {
+        let body = if line.head.is_some() || line.tail.is_some() {
+            geom::shorten_line_ends(&path, line, width_pt)
+        } else {
+            path
+        };
+        let gradient = geom::to_tiny_skia_path(&body).and_then(|p| {
             let b = p.bounds();
             self.gradient(&line.fill, [b.left(), b.top(), b.width(), b.height()])
         });
-        self.scene.ops.push(match gradient {
-            Some(fill) => SceneOp::GradientStroke {
-                path,
-                fill,
-                width_pt,
-                dash,
-                cap,
-                join,
-            },
-            None => SceneOp::StrokePath {
-                path,
-                color,
-                width_pt,
-                dash,
-                cap,
-                join,
-            },
-        });
+        for (band_path, band_width) in geom::compound_strokes(&body, line, width_pt) {
+            if band_path.len() < 2 || band_width <= 0. {
+                continue;
+            }
+            self.scene.ops.push(match &gradient {
+                Some(fill) => SceneOp::GradientStroke {
+                    path: band_path,
+                    fill: fill.clone(),
+                    width_pt: band_width,
+                    dash: dash.clone(),
+                    cap,
+                    join,
+                },
+                None => SceneOp::StrokePath {
+                    path: band_path,
+                    color,
+                    width_pt: band_width,
+                    dash: dash.clone(),
+                    cap,
+                    join,
+                },
+            });
+        }
         for (open, p) in ends {
             if open {
                 self.stroke(p, color, width_pt)
@@ -715,7 +738,7 @@ impl Builder<'_> {
         })
     }
 
-    fn effects(&mut self, path: &[PathCmd], e: &EffectSpec) {
+    fn effects_below(&mut self, path: &[PathCmd], e: &EffectSpec) {
         if let Some(s) = &e.outer_shadow {
             if let Some(color) = self.color(&s.color) {
                 let (sin, cos) = (s.direction_60k as f32 / 60000.).to_radians().sin_cos();
@@ -740,6 +763,35 @@ impl Builder<'_> {
                     },
                 });
             }
+        }
+    }
+
+    fn effects_inner(&mut self, path: &[PathCmd], e: &EffectSpec) {
+        if let Some(s) = &e.inner_shadow {
+            if let Some(color) = self.color(&s.color) {
+                let (sin, cos) = (s.direction_60k as f32 / 60000.).to_radians().sin_cos();
+                let d = pt(s.distance_emu);
+                self.scene.ops.push(SceneOp::EffectLayer {
+                    path: path.to_vec(),
+                    effect: SceneEffect::InnerShadow {
+                        color,
+                        blur_pt: pt(s.blur_emu),
+                        offset: [d * cos, d * sin],
+                    },
+                });
+            }
+        }
+    }
+
+    fn reflection_effect(r: &ReflectionSpec) -> Reflection {
+        let (sin, cos) = (r.direction_60k as f32 / 60000.).to_radians().sin_cos();
+        let d = pt(r.distance_emu);
+        Reflection {
+            blur_pt: pt(r.blur_emu),
+            offset: [d * cos, d * sin],
+            start_alpha: r.start_alpha.map_or(1., |v| v as f32 / 100000.),
+            end_alpha: r.end_alpha.map_or(0., |v| v as f32 / 100000.),
+            end_pos: r.end_pos.map_or(1., |v| v as f32 / 100000.),
         }
     }
 
@@ -862,16 +914,52 @@ impl Builder<'_> {
                     });
                 let g = geom::shape_geom(geom.as_ref().or(ph_geom.as_ref()), "rect", w, h);
                 let fill = self.style_fill(fill, ph, style);
-                if !matches!(fill, FillSpec::None | FillSpec::Inherit | FillSpec::Group) {
-                    let effects = self.style_effects(effects, ph, style);
-                    self.effects(&g.outline(), &effects);
+                let resolved_line = self.style_line(line.as_deref(), ph, style);
+                let has_fill =
+                    !matches!(fill, FillSpec::None | FillSpec::Inherit | FillSpec::Group);
+                let has_line = resolved_line
+                    .as_ref()
+                    .is_some_and(|l| l.fill != FillSpec::None && l.width_emu != Some(0));
+                let effects = self.style_effects(effects, ph, style);
+                let outline = if has_fill || has_line {
+                    g.outline()
+                } else {
+                    Default::default()
+                };
+                if has_fill {
+                    self.effects_below(&outline, &effects);
                 }
+                let soft_edge_pt = has_fill
+                    .then_some(effects.soft_edge_emu)
+                    .flatten()
+                    .filter(|&v| v > 0)
+                    .map(pt);
+                let reflection = (has_fill || has_line)
+                    .then(|| effects.reflection.as_ref().map(Self::reflection_effect))
+                    .flatten();
+                let group_start = (soft_edge_pt.is_some() || reflection.is_some())
+                    .then_some(self.scene.ops.len());
                 for p in &g.paths {
                     self.fill(p.cmds.clone(), r, &fill, owner, p.fill_mode);
                 }
-                if let Some(l) = self.style_line(line.as_deref(), ph, style) {
+                if has_fill {
+                    self.effects_inner(&outline, &effects);
+                }
+                if let Some(l) = resolved_line {
                     for p in g.paths.iter().filter(|p| p.stroke) {
                         self.line(p.cmds.clone(), &l);
+                    }
+                }
+                if let Some(start) = group_start {
+                    let ops: Vec<_> = self.scene.ops.drain(start..).collect();
+                    if !ops.is_empty() {
+                        self.scene.ops.push(SceneOp::FilteredGroup {
+                            rect_pt: r,
+                            outline,
+                            soft_edge_pt,
+                            reflection,
+                            ops,
+                        });
                     }
                 }
                 if let Some(body) = text {
