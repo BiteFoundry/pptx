@@ -15,6 +15,12 @@ pub struct StudioLayout {
     pub ribbon_rows: u16,
     pub rail_cols: u16,
     pub notes_divider_y: Option<u16>,
+    /// Find and replace rows taken from the top of the canvas.
+    pub find_bar: Rect,
+    /// Column of the docked filmstrip's right edge.
+    pub filmstrip_divider_x: Option<u16>,
+    /// Column of the docked right drawer's left edge.
+    pub right_drawer_divider_x: Option<u16>,
 }
 
 impl StudioLayout {
@@ -81,12 +87,24 @@ impl StudioLayout {
         } else {
             0
         };
-        let canvas = Rect::new(left.right(), left.y, width, rows - notes_rows);
+        let mut canvas = Rect::new(left.right(), left.y, width, rows - notes_rows);
         let notes = if notes_rows == 0 {
             Rect::ZERO
         } else {
             Rect::new(canvas.x, canvas.bottom(), width, notes_rows)
         };
+        let find_rows = if canvas.height >= 4 && width > 0 {
+            ui.find.rows()
+        } else {
+            0
+        };
+        let find_bar = if find_rows == 0 {
+            Rect::ZERO
+        } else {
+            Rect::new(canvas.x, canvas.y, width, find_rows)
+        };
+        canvas.y += find_rows;
+        canvas.height -= find_rows;
         Self {
             top,
             left,
@@ -101,6 +119,10 @@ impl StudioLayout {
             ribbon_rows,
             rail_cols,
             notes_divider_y: (notes_rows > 0).then_some(notes.y),
+            find_bar,
+            filmstrip_divider_x: (dock && strip > 0 && rows > 0)
+                .then(|| left.right().saturating_sub(1)),
+            right_drawer_divider_x: (!right_drawer.is_empty()).then_some(right_drawer.x),
         }
     }
 }
@@ -139,10 +161,20 @@ fn exact_partition_in_studio_and_show() {
                     notes_open,
                     ..Default::default()
                 };
-                for open in [false, true] {
+                for (open, find) in [(false, 0), (true, 0), (false, 1), (true, 2)] {
+                    ui.find.open = find > 0;
+                    ui.find.replace_open = find > 1;
                     let drawer = open.then(RightDrawerState::default);
                     let l = StudioLayout::with_drawer(area, &ui, drawer.as_ref());
-                    let slots = [l.top, l.left, l.canvas, l.notes, l.status, l.right_drawer];
+                    let slots = [
+                        l.top,
+                        l.left,
+                        l.find_bar,
+                        l.canvas,
+                        l.notes,
+                        l.status,
+                        l.right_drawer,
+                    ];
                     assert_eq!(slots.iter().map(|r| r.area()).sum::<u32>(), area.area());
                     for (i, r) in slots.iter().enumerate() {
                         assert!(r.is_empty() || r.intersection(area) == *r);
@@ -150,6 +182,27 @@ fn exact_partition_in_studio_and_show() {
                     }
                     assert_eq!(l.filmstrip_overlay.is_some(), filmstrip_open && w == 92);
                     assert_eq!(l.left.width > l.rail_cols, filmstrip_open && w >= 100);
+                    assert_eq!(
+                        l.filmstrip_divider_x,
+                        (filmstrip_open && w >= 100).then(|| l.left.right() - 1)
+                    );
+                    assert_eq!(
+                        l.right_drawer_divider_x,
+                        (!l.right_drawer.is_empty()).then_some(l.right_drawer.x)
+                    );
+                    let bar = l.find_bar;
+                    if find > 0 && bar.height > 0 {
+                        assert_eq!(bar.height, find);
+                        assert_eq!(
+                            (bar.x, bar.width, bar.bottom()),
+                            (l.canvas.x, l.canvas.width, l.canvas.y)
+                        );
+                    } else {
+                        assert_eq!(bar, Rect::ZERO);
+                    }
+                    if find > 0 && (l.canvas.height + bar.height) >= 4 && l.canvas.width > 0 {
+                        assert_eq!(bar.height, find);
+                    }
                     if notes_open && h >= 24 {
                         assert_eq!(
                             l.notes,

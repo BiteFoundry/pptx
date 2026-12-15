@@ -7,6 +7,7 @@ pub mod notes_pane;
 pub mod actions;
 pub mod audit_drawer;
 pub mod canvas_edit;
+pub mod dialogs;
 pub mod export_dialog;
 pub mod format_drawer;
 pub mod geom;
@@ -18,20 +19,21 @@ pub mod review_drawer;
 pub mod slideshow;
 pub mod text_ui;
 
-pub use actions::{ActionId, RibbonTabId};
+pub use actions::{ActionId, FocusContext, RibbonTabId};
 pub use geom::{
-    ColorTarget, DirectManipState, DragKind, DrawerKind, EditMode, ExportDialogState,
-    InPlaceTextDraft, ResizeHandle, RibbonPopover, RightDrawerState, SlideViewport, SlideshowState,
-    SnapGuide, StudioFrameView, StudioHit, StudioUiState,
+    ColorTarget, DirectManipState, DragKind, DrawerKind, EditMode, ExportDialogState, FindMatch,
+    FindReplaceState, FormatPainterMode, InPlaceTextDraft, RecentFiles, ResizeHandle,
+    RibbonPopover, RightDrawerState, SlideViewport, SlideshowState, SnapGuide, StudioFrameView,
+    StudioHit, StudioUiState, TriState,
 };
 pub use layout::StudioLayout;
 
 use crate::{
     audit::{plain, SlideAudit},
     cli::{ProtocolArg, UiFlags},
-    ops::PathScope,
+    ops::{OpsError, PathScope},
     render::{MediaCache, SlideScene},
-    session::DeckSession,
+    session::{DeckSession, SaveOptions},
 };
 use anyhow::{Context, Result};
 use bitefoundry_media::{
@@ -41,17 +43,19 @@ use bitefoundry_media::{
 use bitefoundry_pixel_ui::{DrawCtx, PixelCompositor, RegionSpec, StudioPalette};
 use bitefoundry_pptx::{
     builtin_themes, BulletSpec, ChartEditPayload, ChartGrouping, ChartKind, ChartSeriesData,
-    ColorSpec, FillSpec, HyperlinkAction, LayoutInfo, LineSpec, PlaceholderRef, PptxEdit,
-    ShapeGeom, ShapeKind, ShapeNode, SlideSize, TableCell, TableData, TableRow, TextAlign,
-    TextBody, TextParagraph, TextRun, TextStyle, Transform2D,
+    ColorSpec, CoreProperties, EditOptions, EditReplay, FillSpec, GraphicFrameKind,
+    HeaderFooterSpec, HyperlinkAction, LayoutInfo, LineSpec, PackagePatch, PlaceholderRef,
+    PptxEdit, PptxError, ShapeGeom, ShapeKind, ShapeNode, SlideSize, TableCell, TableData,
+    TableRow, TextAlign, TextBody, TextParagraph, TextRun, TextStyle, Transform2D,
 };
-use bitefoundry_runtime::sanitize_terminal_inline;
+use bitefoundry_runtime::{sanitize_terminal_inline, FileStampTracker};
 use bitefoundry_theme::{builtin_theme, editorial_dark, SemanticStyles};
 use bitefoundry_tui_chrome::{
     is_safe_terminal_area, refresh_cell_px_paused, ConfirmSpec, Editor, EventReader, FramePacer,
     PaletteState, SyncGuard, TerminalGuard, TerminalOptions, ToastQueue,
 };
 use bitefoundry_tui_mouse::{ClickTracker, HitMap};
+use dialogs::{DialogField, DialogKind, DialogOutcome, DialogState};
 use input::InputOutcome;
 use ratatui::{
     backend::CrosstermBackend,
@@ -61,7 +65,7 @@ use ratatui::{
 };
 use std::{
     io::{self, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::mpsc::RecvTimeoutError,
     time::{Duration, Instant},
 };
@@ -73,7 +77,8 @@ pub const SLOT_CANVAS: usize = 2;
 pub const SLOT_NOTES: usize = 3;
 pub const SLOT_STATUS: usize = 4;
 pub const SLOT_RIGHT_DRAWER: usize = 5;
-pub const SLOT_KITTY_BASES: [u32; 6] = [15000, 15200, 4300, 15400, 15600, 15800];
+pub const SLOT_FIND: usize = 6;
+pub const SLOT_KITTY_BASES: [u32; 7] = [15000, 15200, 4300, 15400, 15600, 15800, 16000];
 pub type StudioCompositor = PixelCompositor<{ SLOT_KITTY_BASES.len() }>;
 
 pub struct StudioFonts {
@@ -116,7 +121,7 @@ pub struct StudioApp {
     clicks: ClickTracker,
     drawer_focus: bool,
     scope: PathScope,
-    read_only: bool,
+    pub read_only: bool,
     pub layout: StudioLayout,
     pub viewport: SlideViewport,
     pub protocol: TerminalImageProtocol,
@@ -125,6 +130,17 @@ pub struct StudioApp {
     save_offset: Option<isize>,
     pending_confirm: Option<ActionId>,
     inline_target: Option<InlineTarget>,
+    /// Badge only. [`DeckSession`] alone decides whether a save may replace the file.
+    stamp_tracker: Option<FileStampTracker>,
+    pub external_changed: bool,
+    last_stamp_poll: Instant,
+    pub recent: RecentFiles,
+    /// A save waiting for an overwrite, macro or signature decision.
+    pending_save: Option<(Option<PathBuf>, SaveOptions)>,
+    /// Edits waiting for consent to remove the deck's edit protection.
+    pending_edits: Option<(Vec<PptxEdit>, Option<String>)>,
+    /// Rows and columns for the next inserted table.
+    next_table: Option<(usize, usize)>,
 }
 
 // Expand at the borrow site so the view can coexist with mutable painters,
@@ -135,6 +151,7 @@ macro_rules! frame_view {
         let active_slide_index = $app.current_slide_index();
         let slide = deck.slides().get(active_slide_index);
         let styles = $app.styles();
+        let [bold_state, italic_state, underline_state] = $app.text_states();
         StudioFrameView {
             deck,
             deck_epoch: $app.deck_epoch,
@@ -171,6 +188,17 @@ macro_rules! frame_view {
             active_layout_name: slide
                 .and_then(|s| s.layout_name.clone())
                 .unwrap_or_default(),
+            read_only: $app.read_only,
+            external_changed: $app.external_changed,
+            is_signed: $app.session.is_signed(),
+            is_protected: $app.session.is_protected(),
+            has_macros: $app.session.has_macros(),
+            undo_label: $app.session.undo_label(),
+            redo_label: $app.session.redo_label(),
+            recent_files: &$app.recent.paths,
+            bold_state,
+            italic_state,
+            underline_state,
         }
     }};
 }
@@ -178,7 +206,7 @@ macro_rules! frame_view {
 impl StudioApp {
     pub fn new(session: DeckSession, ko: bool, text_ui: bool) -> Self {
         let selected_slide_id = session.deck().slides().first().map_or(0, |s| s.slide_id);
-        Self {
+        let mut app = Self {
             session,
             deck_epoch: 0,
             dirty: false,
@@ -186,6 +214,7 @@ impl StudioApp {
             manip: Default::default(),
             ui: StudioUiState {
                 ko,
+                ime_hangul: ko,
                 selected_slide_id,
                 ..Default::default()
             },
@@ -210,7 +239,16 @@ impl StudioApp {
             save_offset: Some(0),
             pending_confirm: None,
             inline_target: None,
-        }
+            stamp_tracker: None,
+            external_changed: false,
+            last_stamp_poll: Instant::now(),
+            recent: RecentFiles::default(),
+            pending_save: None,
+            pending_edits: None,
+            next_table: None,
+        };
+        app.watch_source();
+        app
     }
 
     pub fn blank(ko: bool, text_ui: bool) -> Result<Self> {
@@ -391,13 +429,71 @@ impl StudioApp {
     }
 
     pub fn apply_deck_edits(&mut self, edits: &[PptxEdit], toast_msg: Option<&str>) -> Result<()> {
-        if self.session.apply_edits(edits, &Default::default())? {
-            self.deck_changed(self.save_offset.filter(|n| *n >= 0).map(|n| n + 1));
+        if self.apply_labeled_edits(edits, None, None)? {
             if let Some(msg) = toast_msg {
                 self.toasts.success(msg);
             }
         }
         Ok(())
+    }
+
+    /// Apply `edits` as one undo step named `label`, then select slide index
+    /// `select`. A protected deck asks before its protection is removed.
+    pub(super) fn apply_labeled_edits(
+        &mut self,
+        edits: &[PptxEdit],
+        label: Option<&str>,
+        select: Option<usize>,
+    ) -> Result<bool> {
+        let result = self
+            .session
+            .apply_edits_labeled(edits, &Default::default(), label);
+        if matches!(&result, Err(OpsError::Forbidden(m)) if *m == PptxError::Protected.to_string())
+        {
+            self.pending_edits = Some((edits.to_vec(), label.map(str::to_owned)));
+            let ko = self.ui.ko;
+            let t = |en: &'static str, kr: &'static str| if ko { kr } else { en };
+            let mut dialog = DialogState::confirm(
+                DialogKind::SignatureMacroConsent,
+                ko,
+                t("Protected presentation", "보호된 프레젠테이션"),
+                t(
+                    "Remove the editing protection and apply this change?",
+                    "편집 보호를 해제하고 변경 내용을 적용할까요?",
+                ),
+                t("Unprotect", "보호 해제"),
+            );
+            dialog.payload_tag = "unprotect".into();
+            self.open_dialog(dialog);
+            return Ok(false);
+        }
+        let changed = result?;
+        self.edited(changed, select);
+        Ok(changed)
+    }
+
+    /// Apply a patch built elsewhere, such as a snapshot from another deck,
+    /// as one undo step.
+    // The clipboard module's cross-deck paste calls this in the next stage.
+    #[allow(dead_code)]
+    pub(super) fn apply_session_patch(
+        &mut self,
+        patch: PackagePatch,
+        replay: EditReplay,
+        label: Option<&str>,
+    ) -> Result<bool> {
+        let changed = self.session.apply_patch(patch, replay, label)?;
+        self.edited(changed, None);
+        Ok(changed)
+    }
+
+    fn edited(&mut self, changed: bool, select: Option<usize>) {
+        if changed {
+            self.deck_changed(self.save_offset.filter(|n| *n >= 0).map(|n| n + 1));
+        }
+        if let Some(index) = select {
+            self.select_slide_by_index(index);
+        }
     }
 
     fn replace_session(&mut self, session: DeckSession) {
@@ -411,8 +507,12 @@ impl StudioApp {
         self.ui.slideshow = None;
         self.ui.filmstrip_scroll = 0;
         self.ui.selected_slide_id = 0;
+        self.ui.find = Default::default();
+        self.ui.table_selection = None;
+        self.ui.group_edit_id = None;
         self.deck_changed(Some(0));
         self.cancel_inline_edit();
+        self.watch_source();
     }
 
     pub fn start_slideshow(&mut self, from_current: bool) {
@@ -465,7 +565,7 @@ impl StudioApp {
         use ActionId::*;
         let ko = self.ui.ko;
         if matches!(self.ui.edit_mode, EditMode::Palette(_)) {
-            self.editor = Editor::new(ko);
+            self.editor = Editor::new(self.ui.ime_hangul);
             self.ui.edit_mode = EditMode::Normal;
         }
         if action == DeleteSlide {
@@ -487,7 +587,7 @@ impl StudioApp {
         let current = || slides.get(idx).context("No slide selected");
         if !confirmed {
             let prompt = match action {
-                NewDeck | OpenDeck | Quit if self.dirty => Some(if ko {
+                NewDeck | OpenDeck | Quit | ReloadDeck if self.dirty => Some(if ko {
                     "저장하지 않은 변경 내용을 버리시겠습니까?"
                 } else {
                     "Discard unsaved changes?"
@@ -518,10 +618,7 @@ impl StudioApp {
             NewDeck => self.replace_session(DeckSession::blank()?),
             OpenDeck => self.begin_input(EditMode::OpenPath, String::new()),
             Save | SaveAs if self.read_only => anyhow::bail!("writes disabled by --read-only"),
-            Save if self.session.path().is_some() => {
-                self.session.save(Default::default())?;
-                self.saved();
-            }
+            Save if self.session.path().is_some() => self.save_to(None, SaveOptions::default())?,
             Save | SaveAs => self.begin_input(EditMode::SaveAs, String::new()),
             Quit => self.quit = true,
             Undo | Redo => {
@@ -685,11 +782,9 @@ impl StudioApp {
                     _ => 1.,
                 };
             }
-            ToggleLang => {
-                self.editor.flush();
-                self.ui.ko = !ko;
-                self.editor.hangul = !ko;
-            }
+            // The UI language only. Shift+Space switches the Hangul IME.
+            ToggleLang => self.ui.ko = !ko,
+            ToggleIme => self.toggle_ime(),
             OpenPalette => {
                 self.editor.flush();
                 self.ui.edit_mode = EditMode::Palette(PaletteState::new(
@@ -743,11 +838,71 @@ impl StudioApp {
                 anyhow::ensure!(!self.read_only, "writes disabled by --read-only");
                 export_dialog::open(self, action);
             }
-            Copy | Cut | Paste | GroupShapes | UngroupShapes | BringForward | SendBackward
-            | BringToFront | SendToBack | AlignLeft | AlignCenter | AlignRight | AlignTop
-            | AlignMiddle | AlignBottom | DistributeH | DistributeV => {
-                canvas_edit::perform_action(self, action)?
+            ReloadDeck => self.reload_deck()?,
+            DocProperties | SanitizeDeck | SlideSize | HeaderFooter | EditSizePos => {
+                let dialog = self.build_dialog(action)?;
+                self.open_dialog(dialog);
             }
+            InsertTableGrid => self.toggle_menu(RibbonPopover::TableGridPicker { hover: (0, 0) }),
+            // Dialogs the format and export modules build.
+            ExportHtml | ExportSvg | ImportMarkdown | FillTemplate | FormatBackground => {
+                popovers::open_dialog(self, action)?
+            }
+            PasteSpecial => self.toggle_menu(RibbonPopover::PasteSpecialMenu),
+            TableStyleGallery => self.toggle_menu(RibbonPopover::TableStylePicker),
+            FormatPainter => {
+                self.ui.format_painter = match self.ui.format_painter {
+                    FormatPainterMode::Off => FormatPainterMode::Single,
+                    _ => FormatPainterMode::Off,
+                }
+            }
+            FindText | ReplaceText => {
+                let find = &mut self.ui.find;
+                find.open = true;
+                find.focused = true;
+                find.replace_open = action == ReplaceText;
+                find.focus_replace = false;
+                self.editor.flush();
+                self.editor.caret = find.query.len();
+                self.find_refresh();
+            }
+            SelectAll => {
+                let ids: Vec<u32> = deck
+                    .shapes(current()?.slide_id)?
+                    .iter()
+                    .map(|s| s.id)
+                    .collect();
+                canvas_edit::select(self, ids);
+            }
+            RemoveHyperlink => {
+                let shape_id = self
+                    .ui
+                    .selected_shape_id
+                    .context("Select a shape with text")?;
+                let edit = PptxEdit::SetHyperlink {
+                    slide_id: current()?.slide_id,
+                    shape_id,
+                    paragraph: 0,
+                    run: 0,
+                    action: None,
+                };
+                canvas_edit::apply(self, &[edit], canvas_edit::selection(self))?;
+            }
+            ToggleSnap => self.ui.snap_enabled = !self.ui.snap_enabled,
+            ToggleRibbonCollapse => self.ui.ribbon_collapsed = !self.ui.ribbon_collapsed,
+            ToggleKeyTips => {
+                self.ui.keytips_open = !self.ui.keytips_open;
+                self.ui.keytip_prefix = None;
+            }
+            // Text, table, picture and chart commands the canvas module owns.
+            ToggleStrikethrough | ToggleSubscript | ToggleSuperscript | ClearFormatting
+            | ToggleNumbering | IndentIncrease | IndentDecrease | EditChartData
+            | ReplacePicture | CropPicture | OpenHyperlink | TableInsertRow | TableDeleteRow
+            | TableInsertCol | TableDeleteCol | TableMergeCells | TableUnmergeCells | FlipH
+            | FlipV | Rotate90Cw | Rotate90Ccw | ToggleLock | Copy | Cut | Paste | GroupShapes
+            | UngroupShapes | BringForward | SendBackward | BringToFront | SendToBack
+            | AlignLeft | AlignCenter | AlignRight | AlignTop | AlignMiddle | AlignBottom
+            | DistributeH | DistributeV => canvas_edit::perform_action(self, action)?,
         }
         Ok(())
     }
@@ -877,7 +1032,7 @@ impl StudioApp {
         let previous = self.right_drawer.take();
         self.drawer_focus = true;
         if matches!(self.ui.edit_mode, EditMode::Normal) {
-            self.editor = Editor::new(self.ui.ko);
+            self.editor = Editor::new(self.ui.ime_hangul);
         }
         if previous.as_ref().is_none_or(|d| d.kind != kind) {
             self.right_drawer = Some(RightDrawerState {
@@ -894,6 +1049,8 @@ impl StudioApp {
     fn saved(&mut self) {
         self.dirty = false;
         self.save_offset = Some(0);
+        self.pending_save = None;
+        self.watch_source();
         self.toasts.success(if self.ui.ko {
             "저장했습니다"
         } else {
@@ -903,7 +1060,7 @@ impl StudioApp {
 
     fn begin_input(&mut self, mode: EditMode, draft: String) {
         self.drawer_focus = false;
-        self.editor = Editor::new(self.ui.ko);
+        self.editor = Editor::new(self.ui.ime_hangul);
         self.editor.caret = draft.len();
         self.draft = draft;
         self.ui.edit_mode = mode;
@@ -972,13 +1129,22 @@ impl StudioApp {
         let result = if self.manip.text_draft.is_some() {
             canvas_edit::finish_text(self, true)
         } else {
-            self.submit_input().map(|()| self.cancel_inline_edit())
+            self.submit_input().map(|()| {
+                // A save can stop to ask about an overwrite. Keep that question open.
+                let dialog = matches!(self.ui.edit_mode, EditMode::Dialog(_))
+                    .then(|| std::mem::replace(&mut self.ui.edit_mode, EditMode::Normal));
+                self.cancel_inline_edit();
+                if let Some(mode) = dialog {
+                    self.ui.edit_mode = mode;
+                }
+            })
         };
         if let Err(err) = result {
             self.toasts.error(err.to_string());
             return false;
         }
-        true
+        // A question about an overwrite or protection is still open: nothing is committed yet.
+        !matches!(self.ui.edit_mode, EditMode::Dialog(_))
     }
 
     fn submit_input(&mut self) -> Result<()> {
@@ -1033,9 +1199,7 @@ impl StudioApp {
                 if matches!(self.ui.edit_mode, EditMode::OpenPath) {
                     self.replace_session(DeckSession::open(path)?);
                 } else {
-                    anyhow::ensure!(!self.read_only, "writes disabled by --read-only");
-                    self.session.save_as(path, Default::default())?;
-                    self.saved();
+                    self.save_to(Some(path), SaveOptions::default())?;
                 }
             }
             EditMode::InlineText {
@@ -1113,7 +1277,7 @@ impl StudioApp {
     pub fn cancel_inline_edit(&mut self) {
         self.ui.active_popover = None;
         self.clear_inline_state();
-        self.editor = Editor::new(self.ui.ko);
+        self.editor = Editor::new(self.ui.ime_hangul);
         self.draft.clear();
         self.inline_target = None;
         self.pending_confirm = None;
@@ -1150,7 +1314,9 @@ impl StudioApp {
             )
         };
         if !self.ui.zoom_fit && self.ui.slideshow.is_none() {
-            self.viewport.slide_rect_px[1] -= self.ui.pan_pt[1] * self.viewport.scale_px_per_pt;
+            let scale = self.viewport.scale_px_per_pt;
+            self.viewport.slide_rect_px[0] -= self.ui.pan_pt[0] * scale;
+            self.viewport.slide_rect_px[1] -= self.ui.pan_pt[1] * scale;
         }
         self.editor
             .set_width(self.layout.notes.width.saturating_sub(2));
@@ -1192,6 +1358,7 @@ impl StudioApp {
                 layout.notes,
                 layout.status,
                 layout.right_drawer,
+                layout.find_bar,
             ];
             let specs = std::array::from_fn(|i| RegionSpec {
                 rect: rects[i],
@@ -1294,10 +1461,22 @@ impl StudioApp {
                             cursor = notes_pane::paint_notes(&view, &mut ctx, hits).or(cursor)
                         }
                         SLOT_STATUS => chrome::paint_status(&view, &mut ctx, hits),
+                        SLOT_FIND => {
+                            let mut g = dialogs::Px {
+                                ctx: &mut ctx,
+                                area: view.layout.find_bar,
+                                cell: view.cell_px,
+                                p: &view.palette,
+                            };
+                            cursor = paint_find_bar(&mut g, &view, hits).or(cursor)
+                        }
                         _ => unreachable!(),
                     }
                 }
             }
+        }
+        if full {
+            push_divider_hits(&layout, hits);
         }
         if let Some(strip) = layout.filmstrip_overlay {
             compositor
@@ -1346,10 +1525,20 @@ impl StudioApp {
                         hits,
                     };
                     slot.tile(&view, area, |bar| {
-                        cursor = if let EditMode::Export(state) = &view.ui.edit_mode {
-                            export_dialog::paint(&view, state, bar.ctx, bar.hits)
-                        } else {
-                            chrome::paint_modal_overlay(&view, bar.ctx, bar.hits)
+                        cursor = match &view.ui.edit_mode {
+                            EditMode::Export(state) => {
+                                export_dialog::paint(&view, state, bar.ctx, bar.hits)
+                            }
+                            EditMode::Dialog(state) => dialogs::paint_dialog_pixel(
+                                bar.ctx,
+                                area,
+                                view.cell_px,
+                                &view.palette,
+                                state,
+                                view.editor,
+                                bar.hits,
+                            ),
+                            _ => chrome::paint_modal_overlay(&view, bar.ctx, bar.hits),
                         };
                     });
                 })
@@ -1412,6 +1601,23 @@ impl StudioApp {
             );
         } else {
             text_ui::draw_text_ui_scrolled(frame, &view, &mut self.hits, self.ui.help_scroll);
+            // Above the base view only. A modal or popover keeps its own hits on top.
+            if self.ui.active_popover.is_none()
+                && matches!(
+                    self.ui.edit_mode,
+                    EditMode::Normal | EditMode::InlineText { .. }
+                )
+            {
+                push_divider_hits(&self.layout, &mut self.hits);
+                let styles = &view.styles;
+                let mut g = dialogs::Cells {
+                    buf: frame.buffer_mut(),
+                    styles,
+                };
+                if let Some(pos) = paint_find_bar(&mut g, &view, &mut self.hits) {
+                    frame.set_cursor_position(pos);
+                }
+            }
         }
         if self.no_color {
             // Slide content can supply its own RGB fills independently of the theme.
@@ -1599,6 +1805,9 @@ pub(crate) fn run_scoped(
             if app.toasts.tick(now) && app.ui.slideshow.is_none() {
                 damage = InputOutcome::Base;
             }
+            if app.poll_external_change(now) && app.ui.slideshow.is_none() {
+                damage = InputOutcome::Base;
+            }
             if hud_due.is_some_and(|due| now >= due) {
                 damage = damage.max(InputOutcome::Overlay);
                 hud_due = None;
@@ -1624,10 +1833,15 @@ pub(crate) fn run_scoped(
                         s.started_at + Duration::from_secs(s.started_at.elapsed().as_secs() + 1)
                     });
             }
-            let deadline = [frame, hud_due, app.toasts.next_expiry()]
-                .into_iter()
-                .flatten()
-                .min();
+            let deadline = [
+                frame,
+                hud_due,
+                app.toasts.next_expiry(),
+                app.next_stamp_poll(),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             let ev = match deadline {
                 None => reader.recv()?,
                 Some(at) => match reader.recv_timeout(at.saturating_duration_since(Instant::now()))
@@ -1667,6 +1881,739 @@ pub(crate) fn run_scoped(
     guard.restore()?;
     cleanup?;
     result
+}
+
+const STAMP_POLL: Duration = Duration::from_secs(1);
+
+impl StudioApp {
+    /// Shift+Space: the Hangul IME only, never the UI language.
+    pub fn toggle_ime(&mut self) {
+        self.editor.flush();
+        self.ui.ime_hangul = !self.ui.ime_hangul;
+        self.editor.hangul = self.ui.ime_hangul;
+    }
+
+    /// Track the open file for the changed-on-disk badge and the recent list.
+    fn watch_source(&mut self) {
+        let path = self.session.path().map(Path::to_path_buf);
+        self.stamp_tracker = path.as_deref().map(FileStampTracker::from_path);
+        self.external_changed = false;
+        self.last_stamp_poll = Instant::now();
+        if let Some(path) = path {
+            self.recent.push(path);
+        }
+    }
+
+    /// Refresh the changed-on-disk badge at most once per [`STAMP_POLL`].
+    /// Returns true when the badge flipped. Saves never consult it.
+    pub(super) fn poll_external_change(&mut self, now: Instant) -> bool {
+        if now.saturating_duration_since(self.last_stamp_poll) < STAMP_POLL {
+            return false;
+        }
+        self.last_stamp_poll = now;
+        let changed = match (&self.stamp_tracker, self.session.path()) {
+            (Some(tracker), Some(path)) => tracker.changed(path),
+            _ => false,
+        };
+        std::mem::replace(&mut self.external_changed, changed) != changed
+    }
+
+    fn next_stamp_poll(&self) -> Option<Instant> {
+        self.stamp_tracker
+            .is_some()
+            .then_some(self.last_stamp_poll + STAMP_POLL)
+    }
+
+    fn reload_deck(&mut self) -> Result<()> {
+        let index = self.current_slide_index();
+        self.session.reload()?;
+        self.cancel_inline_edit();
+        self.ui.table_cell = None;
+        self.ui.table_selection = None;
+        self.ui.group_edit_id = None;
+        self.thumbs.clear();
+        self.deck_changed(Some(0));
+        let last = self.session.deck().slides().len().saturating_sub(1);
+        self.select_slide_by_index(index.min(last));
+        self.watch_source();
+        self.toasts.success(if self.ui.ko {
+            "다시 불러왔습니다"
+        } else {
+            "Reloaded from disk"
+        });
+        Ok(())
+    }
+
+    /// Derive the contextual ribbon tabs from the selection. A contextual tab
+    /// that no longer applies falls back to Home.
+    pub fn sync_focus_context(&mut self) {
+        let shape = self.ui.selected_shape_id.and_then(|id| {
+            selected_shape(
+                self.session.deck().shapes(self.ui.selected_slide_id).ok()?,
+                id,
+            )
+        });
+        let context = match shape.map(|s| s.kind) {
+            None => FocusContext::None,
+            Some(ShapeKind::GraphicFrame(GraphicFrameKind::Table(_))) => FocusContext::Table,
+            Some(ShapeKind::GraphicFrame(GraphicFrameKind::Chart(_))) => FocusContext::Chart,
+            Some(ShapeKind::Picture { .. }) => FocusContext::Picture,
+            Some(_) => FocusContext::Shape,
+        };
+        self.ui.focus_context = context;
+        if self.ui.active_tab.is_contextual() && !context.tabs().contains(&self.ui.active_tab) {
+            self.ui.active_tab = RibbonTabId::Home;
+        }
+    }
+
+    /// Bold, italic and underline across the runs of the selected shapes.
+    fn text_states(&self) -> [TriState; 3] {
+        let ids = canvas_edit::selection(self);
+        if ids.is_empty() {
+            return Default::default();
+        }
+        let shapes = self
+            .session
+            .deck()
+            .shapes(self.ui.selected_slide_id)
+            .unwrap_or_default();
+        let styles: Vec<&TextStyle> = shapes
+            .iter()
+            .filter(|s| ids.contains(&s.id))
+            .filter_map(|s| match &s.kind {
+                ShapeKind::Shape { text: Some(t), .. } => Some(t),
+                _ => None,
+            })
+            .flat_map(|t| &t.paragraphs)
+            .flat_map(|p| &p.runs)
+            .map(|r| &r.style)
+            .collect();
+        [
+            TriState::from_values(styles.iter().map(|s| s.bold == Some(true))),
+            TriState::from_values(styles.iter().map(|s| s.italic == Some(true))),
+            TriState::from_values(
+                styles
+                    .iter()
+                    .map(|s| s.underline.as_deref().is_some_and(|u| u != "none")),
+            ),
+        ]
+    }
+
+    pub(super) fn open_dialog(&mut self, state: DialogState) {
+        self.drawer_focus = false;
+        self.ui.active_popover = None;
+        self.editor = Editor::new(self.ui.ime_hangul);
+        self.editor.caret = state.focused_len();
+        self.ui.edit_mode = EditMode::Dialog(Box::new(state));
+    }
+
+    /// Close or submit the open dialog. A failed submit reopens the form with the error.
+    pub(super) fn finish_dialog(&mut self, outcome: DialogOutcome) {
+        match outcome {
+            DialogOutcome::Cancel => {
+                self.pending_save = None;
+                self.pending_edits = None;
+                self.cancel_inline_edit();
+            }
+            DialogOutcome::Submit { secondary } => {
+                let EditMode::Dialog(state) =
+                    std::mem::replace(&mut self.ui.edit_mode, EditMode::Normal)
+                else {
+                    return;
+                };
+                let mut retry = state.clone();
+                if let Err(e) = self.submit_dialog(*state, secondary) {
+                    let msg = sanitize_terminal_inline(&e.to_string()).into_owned();
+                    if matches!(self.ui.edit_mode, EditMode::Normal) {
+                        retry.error = Some(msg);
+                        self.ui.edit_mode = EditMode::Dialog(retry);
+                    } else {
+                        self.toasts.error(msg);
+                    }
+                }
+            }
+            DialogOutcome::Ignored | DialogOutcome::Redraw => {}
+        }
+    }
+
+    fn submit_dialog(&mut self, state: DialogState, secondary: bool) -> Result<()> {
+        use DialogKind::*;
+        let label = state.title.clone();
+        let label = Some(label.as_str());
+        let slide_id = self.current_slide_id().context("No slide selected");
+        let text = |id: &str| Some(state.text(id).trim().to_owned()).filter(|s| !s.is_empty());
+        match state.kind {
+            SignatureMacroConsent if state.payload_tag == "unprotect" => {
+                let (edits, label) = self.pending_edits.take().context("Nothing to apply")?;
+                let opts = EditOptions {
+                    force_unprotect: true,
+                    ..Default::default()
+                };
+                let changed = self
+                    .session
+                    .apply_edits_labeled(&edits, &opts, label.as_deref())?;
+                self.edited(changed, None);
+            }
+            SaveOverwriteConsent | SignatureMacroConsent => {
+                let (path, mut opts) = self
+                    .pending_save
+                    .take()
+                    .unwrap_or((state.target_path.clone(), SaveOptions::default()));
+                match state.payload_tag.as_str() {
+                    "overwrite" => opts.allow_overwrite_target.clone_from(&path),
+                    "macros" => opts.allow_macro_loss = true,
+                    // A signed original stays intact: save a copy elsewhere.
+                    _ => {
+                        self.begin_input(EditMode::SaveAs, String::new());
+                        return Ok(());
+                    }
+                }
+                self.save_to(path, opts)?;
+            }
+            ShapeGeometry => {
+                let slide_id = slide_id?;
+                let shape_id = state.target_id.context("Select a shape")?;
+                let shape = selected_shape(self.session.deck().shapes(slide_id)?, shape_id)
+                    .context("Missing shape")?;
+                let mut xfrm = canvas_edit::transform(&shape).context("Missing shape bounds")?;
+                let emu = |id: &str, old: i64| {
+                    state
+                        .number(id)
+                        .map_or(old, |pt| (pt * 12700.).round() as i64)
+                };
+                xfrm.off_x = emu("x", xfrm.off_x);
+                xfrm.off_y = emu("y", xfrm.off_y);
+                xfrm.ext_cx = emu("w", xfrm.ext_cx).max(1);
+                xfrm.ext_cy = emu("h", xfrm.ext_cy).max(1);
+                if let Some(deg) = state.number("rot") {
+                    xfrm.rot_60k = (deg.rem_euclid(360.) * 60_000.).round() as i32 % 21_600_000;
+                }
+                let edit = PptxEdit::MoveResizeRotateShape {
+                    slide_id,
+                    shape_id,
+                    xfrm,
+                };
+                canvas_edit::apply(self, &[edit], [shape_id].into())?;
+            }
+            SlideSize => {
+                let inch = |id: &str| state.number(id).map(|v| (v * 914_400.).round() as i64);
+                let size = match state.selected("preset") {
+                    0 => bitefoundry_pptx::SlideSize {
+                        cx_emu: 12_192_000,
+                        cy_emu: 6_858_000,
+                        kind: None,
+                    },
+                    1 => bitefoundry_pptx::SlideSize {
+                        cx_emu: 9_144_000,
+                        cy_emu: 6_858_000,
+                        kind: Some("screen4x3".into()),
+                    },
+                    _ => bitefoundry_pptx::SlideSize {
+                        cx_emu: inch("w").context("Width")?,
+                        cy_emu: inch("h").context("Height")?,
+                        kind: None,
+                    },
+                };
+                self.apply_labeled_edits(&[PptxEdit::SetSlideSize(size)], label, None)?;
+            }
+            HeaderFooter => {
+                let spec = HeaderFooterSpec {
+                    sld_num: state.checked("number"),
+                    dt: state.checked("date"),
+                    ftr: state.checked("footer"),
+                    dt_text: text("date_text"),
+                    ftr_text: text("footer_text"),
+                    ..Default::default()
+                };
+                let slide_id = if secondary { None } else { Some(slide_id?) };
+                self.apply_labeled_edits(
+                    &[PptxEdit::SetHeaderFooter { slide_id, spec }],
+                    label,
+                    None,
+                )?;
+            }
+            DocProperties => {
+                let old = self.session.deck().core_properties()?.unwrap_or_default();
+                // Only changed fields, so an untouched empty field stays absent.
+                let pick = |id: &str, old: &Option<String>| {
+                    let value = state.text(id).trim();
+                    (value != old.as_deref().unwrap_or_default()).then(|| value.to_owned())
+                };
+                let props = CoreProperties {
+                    title: pick("title", &old.title),
+                    subject: pick("subject", &old.subject),
+                    creator: pick("creator", &old.creator),
+                    keywords: pick("keywords", &old.keywords),
+                    category: pick("category", &old.category),
+                    description: pick("description", &old.description),
+                    ..Default::default()
+                };
+                if props != CoreProperties::default() {
+                    self.apply_labeled_edits(&[PptxEdit::SetCoreProperties(props)], label, None)?;
+                }
+            }
+            Sanitize => {
+                let edit = PptxEdit::Sanitize {
+                    doc_props: state.checked("doc_props"),
+                    thumbnail: state.checked("thumbnail"),
+                    comments: state.checked("comments"),
+                    notes: state.checked("notes"),
+                    hidden_slides: state.checked("hidden_slides"),
+                };
+                self.apply_labeled_edits(&[edit], label, None)?;
+            }
+            _ => popovers::apply_dialog(self, state, secondary)?,
+        }
+        Ok(())
+    }
+
+    fn build_dialog(&self, action: ActionId) -> Result<DialogState> {
+        use ActionId::*;
+        let ko = self.ui.ko;
+        let t = |en: &'static str, kr: &'static str| if ko { kr } else { en };
+        let title = action.label(ko);
+        let deck = self.session.deck();
+        let field = DialogField::checkbox;
+        let mut d = match action {
+            DocProperties => {
+                let p = deck.core_properties()?.unwrap_or_default();
+                let v = |s: &Option<String>| s.clone().unwrap_or_default();
+                DialogState::new(
+                    DialogKind::DocProperties,
+                    ko,
+                    title,
+                    vec![
+                        DialogField::text("title", t("Title", "제목"), v(&p.title)),
+                        DialogField::text("subject", t("Subject", "주제"), v(&p.subject)),
+                        DialogField::text("creator", t("Author", "작성자"), v(&p.creator)),
+                        DialogField::text("keywords", t("Keywords", "키워드"), v(&p.keywords)),
+                        DialogField::text("category", t("Category", "범주"), v(&p.category)),
+                        DialogField::multiline(
+                            "description",
+                            t("Comments", "설명"),
+                            v(&p.description),
+                        ),
+                    ],
+                )
+            }
+            SanitizeDeck => {
+                let mut d = DialogState::new(
+                    DialogKind::Sanitize,
+                    ko,
+                    title,
+                    vec![
+                        field("doc_props", t("Document properties", "문서 속성"), true),
+                        field("thumbnail", t("Thumbnail", "미리 보기 그림"), true),
+                        field("comments", t("Comments", "댓글"), true),
+                        field("notes", t("Speaker notes", "발표자 노트"), false),
+                        field("hidden_slides", t("Hidden slides", "숨긴 슬라이드"), false),
+                    ],
+                );
+                d.confirm_label = t("Remove", "제거").into();
+                d
+            }
+            SlideSize => {
+                let size = &deck.summary().slide_size;
+                let inch = |emu: i64| emu as f64 / 914_400.;
+                let preset = match (size.cx_emu, size.cy_emu) {
+                    (12_192_000, 6_858_000) => 0,
+                    (9_144_000, 6_858_000) => 1,
+                    _ => 2,
+                };
+                let range = (Some(1.), Some(56.));
+                DialogState::new(
+                    DialogKind::SlideSize,
+                    ko,
+                    title,
+                    vec![
+                        DialogField::choice(
+                            "preset",
+                            t("Size", "크기"),
+                            &[
+                                t("Widescreen 16:9", "와이드스크린 16:9"),
+                                t("Standard 4:3", "표준 4:3"),
+                                t("Custom", "사용자 지정"),
+                            ],
+                            preset,
+                        ),
+                        DialogField::number(
+                            "w",
+                            t("Width", "너비"),
+                            inch(size.cx_emu),
+                            range,
+                            0.1,
+                            "in",
+                        ),
+                        DialogField::number(
+                            "h",
+                            t("Height", "높이"),
+                            inch(size.cy_emu),
+                            range,
+                            0.1,
+                            "in",
+                        ),
+                    ],
+                )
+            }
+            HeaderFooter => {
+                let mut d = DialogState::new(
+                    DialogKind::HeaderFooter,
+                    ko,
+                    title,
+                    vec![
+                        field("number", t("Slide number", "슬라이드 번호"), true),
+                        field("date", t("Date", "날짜"), false),
+                        DialogField::text("date_text", t("Date text", "날짜 텍스트"), ""),
+                        field("footer", t("Footer", "바닥글"), false),
+                        DialogField::text("footer_text", t("Footer text", "바닥글 텍스트"), ""),
+                    ],
+                );
+                d.confirm_label = t("Apply", "적용").into();
+                d.secondary_label = Some(t("Apply to all", "모두 적용").into());
+                d
+            }
+            EditSizePos => {
+                let shape_id = self
+                    .ui
+                    .selected_shape_id
+                    .context(t("Select a shape", "도형을 선택하세요"))?;
+                let shape = selected_shape(deck.shapes(self.ui.selected_slide_id)?, shape_id)
+                    .context("Missing shape")?;
+                let x = canvas_edit::transform(&shape).context("Missing shape bounds")?;
+                let pt = |emu: i64| emu as f64 / 12700.;
+                let any = (None, None);
+                let size = (Some(0.01), None);
+                let mut d = DialogState::new(
+                    DialogKind::ShapeGeometry,
+                    ko,
+                    title,
+                    vec![
+                        DialogField::number("x", "X", pt(x.off_x), any, 1., "pt"),
+                        DialogField::number("y", "Y", pt(x.off_y), any, 1., "pt"),
+                        DialogField::number("w", t("Width", "너비"), pt(x.ext_cx), size, 1., "pt"),
+                        DialogField::number("h", t("Height", "높이"), pt(x.ext_cy), size, 1., "pt"),
+                        DialogField::number(
+                            "rot",
+                            t("Rotation", "회전"),
+                            f64::from(x.rot_60k) / 60_000.,
+                            (Some(0.), Some(360.)),
+                            15.,
+                            "°",
+                        ),
+                    ],
+                );
+                d.target_id = Some(shape_id);
+                d
+            }
+            _ => anyhow::bail!("No dialog for {action:?}"),
+        };
+        d.ko = ko;
+        Ok(d)
+    }
+
+    /// Folder for file pickers and indexing: the last used one, else the deck's.
+    fn browse_dir(&self) -> PathBuf {
+        self.ui
+            .files_dir
+            .clone()
+            .or_else(|| {
+                self.session
+                    .path()
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf)
+            })
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default()
+    }
+
+    /// Save in place (`None`) or to `path`. An overwrite, macro loss or signed
+    /// original stops at a question instead of failing.
+    fn save_to(&mut self, path: Option<PathBuf>, opts: SaveOptions) -> Result<()> {
+        anyhow::ensure!(!self.read_only, "writes disabled by --read-only");
+        let result = match &path {
+            Some(p) => self.session.save_as(p, opts.clone()),
+            None => self.session.save(opts.clone()),
+        };
+        let ko = self.ui.ko;
+        let t = |en: &'static str, kr: &'static str| if ko { kr } else { en };
+        let (kind, tag, [title, message, confirm]) = match result {
+            Ok(()) => {
+                self.saved();
+                return Ok(());
+            }
+            Err(OpsError::Conflict(m)) if m == "output already exists" && path.is_some() => (
+                DialogKind::SaveOverwriteConsent,
+                "overwrite",
+                [
+                    t("Replace file?", "파일 바꾸기"),
+                    t(
+                        "{name} already exists. Replace it?",
+                        "{name} 파일이 이미 있습니다. 바꿀까요?",
+                    ),
+                    t("Replace", "바꾸기"),
+                ],
+            ),
+            Err(OpsError::Forbidden(m)) if m == PptxError::MacroLossRequiresConsent.to_string() => {
+                (
+                    DialogKind::SignatureMacroConsent,
+                    "macros",
+                    [
+                        t("Macros will be removed", "매크로 제거"),
+                        t(
+                            "A .pptx file cannot keep this deck's macros. Save without them?",
+                            "pptx 파일에는 매크로를 저장할 수 없습니다. 매크로 없이 저장할까요?",
+                        ),
+                        t("Save without macros", "매크로 없이 저장"),
+                    ],
+                )
+            }
+            Err(OpsError::Forbidden(m)) if m == PptxError::SignedOriginalOverwrite.to_string() => (
+                DialogKind::SignatureMacroConsent,
+                "signed",
+                [
+                    t("Digitally signed", "디지털 서명됨"),
+                    t(
+                        "Saving over the signed original would break its signature. Save a copy?",
+                        "서명된 원본에 저장하면 서명이 깨집니다. 사본으로 저장할까요?",
+                    ),
+                    t("Save a copy", "사본으로 저장"),
+                ],
+            ),
+            Err(e) => return Err(e.into()),
+        };
+        let name = path
+            .as_deref()
+            .or(self.session.path())
+            .and_then(Path::file_name)
+            .map(|n| sanitize_terminal_inline(&n.to_string_lossy()).into_owned())
+            .unwrap_or_default();
+        let message = message.replace("{name}", &name);
+        let mut dialog = DialogState::confirm(kind, ko, title, message, confirm);
+        dialog.payload_tag = tag.into();
+        dialog.target_path.clone_from(&path);
+        self.pending_save = Some((path, opts));
+        self.open_dialog(dialog);
+        Ok(())
+    }
+
+    /// Index the Files drawer's folder for search. Under --read-only the index is never opened.
+    pub(super) fn index_files(&mut self) {
+        let ko = self.ui.ko;
+        if self.read_only {
+            self.toasts.info(if ko {
+                "읽기 전용 모드에서는 색인하지 않습니다"
+            } else {
+                "Read-only: indexing is off"
+            });
+            return;
+        }
+        let root = self.browse_dir();
+        let result = crate::index::open_index_rw(&crate::index::default_db_path())
+            .and_then(|mut db| crate::index::index_root(&mut db, &root));
+        match result {
+            Ok(stats) => {
+                self.toasts.success(if ko {
+                    format!("색인: 추가 {} · 갱신 {}", stats.added, stats.updated)
+                } else {
+                    format!("Indexed: {} added · {} updated", stats.added, stats.updated)
+                });
+                review_drawer::populate_files(self);
+            }
+            Err(e) => self.toasts.error(e.to_string()),
+        }
+    }
+
+    /// Recompute the find matches in shape text and notes. ASCII case folding
+    /// keeps byte offsets valid for the source text.
+    pub(super) fn find_refresh(&mut self) {
+        let find = &self.ui.find;
+        let deck = self.session.deck();
+        let fold = |s: &str| {
+            if find.case_sensitive {
+                s.to_owned()
+            } else {
+                s.to_ascii_lowercase()
+            }
+        };
+        let needle = fold(&find.query);
+        let mut matches = vec![];
+        for slide in deck.slides().iter().filter(|_| !needle.is_empty()) {
+            let mut sources: Vec<(Option<u32>, &str, String)> = deck
+                .shapes(slide.slide_id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|s| match s.kind {
+                    ShapeKind::Shape { text: Some(t), .. } => {
+                        Some((Some(s.id), "shape", plain(&t)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if let Ok(Some(notes)) = deck.notes(slide.slide_id) {
+                sources.push((None, "notes", plain(&notes.body)));
+            }
+            for (shape_id, kind, text) in sources {
+                for (start, _) in fold(&text).match_indices(&needle) {
+                    let end = start + needle.len();
+                    let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+                    if find.whole_word
+                        && (word(text[..start].chars().next_back())
+                            || word(text[end..].chars().next()))
+                    {
+                        continue;
+                    }
+                    let from = text[..start]
+                        .char_indices()
+                        .rev()
+                        .nth(19)
+                        .map_or(0, |(i, _)| i);
+                    let to = text[end..]
+                        .char_indices()
+                        .nth(20)
+                        .map_or(text.len(), |(i, _)| end + i);
+                    matches.push(FindMatch {
+                        slide_id: slide.slide_id,
+                        slide_index: slide.index,
+                        shape_id,
+                        source_kind: kind.into(),
+                        start_byte: start,
+                        end_byte: end,
+                        snippet: text[from..to].replace('\n', " "),
+                    });
+                }
+            }
+        }
+        let find = &mut self.ui.find;
+        find.current = find.current.min(matches.len().saturating_sub(1));
+        find.matches = matches;
+    }
+
+    /// Move to the match `delta` steps away and show it. Zero shows the current one.
+    pub(super) fn find_step(&mut self, delta: isize) {
+        let n = self.ui.find.matches.len();
+        if n == 0 {
+            return;
+        }
+        let current = (self.ui.find.current as isize + delta).rem_euclid(n as isize) as usize;
+        self.ui.find.current = current;
+        let m = self.ui.find.matches[current].clone();
+        if self.current_slide_id() != Some(m.slide_id) {
+            self.select_slide(m.slide_id);
+        }
+        if let Some(id) = m.shape_id {
+            canvas_edit::select(self, [id]);
+        }
+    }
+
+    pub(super) fn find_replace_all(&mut self) -> Result<()> {
+        let find = &self.ui.find;
+        anyhow::ensure!(!find.query.is_empty(), "Enter text to find");
+        let edit = PptxEdit::ReplaceText {
+            find: find.query.clone(),
+            replace: find.replace.clone(),
+        };
+        let label = ActionId::ReplaceText.label(self.ui.ko);
+        if self.apply_labeled_edits(&[edit], Some(label), None)? {
+            self.toasts.success(label);
+        }
+        self.find_refresh();
+        Ok(())
+    }
+
+    /// One row per find bar line: the label, the text, and whether it has focus.
+    fn find_rows(find: &FindReplaceState, ko: bool) -> Vec<(String, &str, bool)> {
+        let n = find.matches.len();
+        let count = if n == 0 {
+            String::new()
+        } else {
+            format!("{}/{n}", find.current + 1)
+        };
+        let flags = format!(
+            "{}{}",
+            if find.case_sensitive { " Aa" } else { "" },
+            if find.whole_word { " W" } else { "" }
+        );
+        let mut rows = vec![(
+            format!("{} {count}{flags}", ActionId::FindText.label(ko)),
+            find.query.as_str(),
+            find.focused && !find.focus_replace,
+        )];
+        if find.replace_open {
+            rows.push((
+                ActionId::ReplaceText.label(ko).into(),
+                &find.replace,
+                find.focused && find.focus_replace,
+            ));
+        }
+        rows
+    }
+}
+
+/// Divider columns sit over the pane edges, so they win the hit test there.
+fn push_divider_hits(layout: &StudioLayout, hits: &mut HitMap<StudioHit>) {
+    if let Some(x) = layout.filmstrip_divider_x {
+        let left = layout.left;
+        hits.push(
+            Rect::new(x, left.y, 1, left.height),
+            StudioHit::FilmstripDivider,
+        );
+    }
+    if let Some(x) = layout.right_drawer_divider_x {
+        let drawer = layout.right_drawer;
+        hits.push(
+            Rect::new(x, drawer.y, 1, drawer.height),
+            StudioHit::RightDrawerDivider,
+        );
+    }
+}
+
+/// The find bar on either backend: a labeled input per row and a close box.
+/// Returns the caret cell.
+fn paint_find_bar(
+    g: &mut impl dialogs::Surface,
+    view: &StudioFrameView<'_>,
+    hits: &mut HitMap<StudioHit>,
+) -> Option<(u16, u16)> {
+    use dialogs::Role;
+    let area = view.layout.find_bar;
+    g.fill(area, Role::Bar);
+    let rows = StudioApp::find_rows(&view.ui.find, view.ui.ko);
+    let mut cursor = None;
+    for (i, (mut row, (label, value, focused))) in area.rows().zip(rows).enumerate() {
+        let input = if i == 0 {
+            StudioHit::FindInput
+        } else {
+            StudioHit::ReplaceInput
+        };
+        hits.push(row, input);
+        let lead = dialogs::take_left(&mut row, label.width() as u16 + 2);
+        let margin = ratatui::layout::Margin::new(1, 0);
+        g.text(
+            lead.inner(margin),
+            &label,
+            Role::Label {
+                focused,
+                error: false,
+            },
+        );
+        if i == 0 && row.width > 4 {
+            row.width -= 3;
+            let close = Rect::new(row.right(), row.y, 3, 1);
+            g.text(
+                close,
+                " ×",
+                Role::Label {
+                    focused: false,
+                    error: false,
+                },
+            );
+            hits.push(close, StudioHit::FindClose);
+        }
+        g.fill(row, Role::Value { focused });
+        cursor =
+            dialogs::edit_line(g, view.editor, row.inner(margin), value, "", focused).or(cursor);
+    }
+    cursor
 }
 
 fn selected_shape(shapes: Vec<ShapeNode>, id: u32) -> Option<ShapeNode> {
@@ -1908,7 +2855,7 @@ impl StudioApp {
                     }),
                 }
             }
-            InsertTable => insert_table(slide_id, xfrm),
+            InsertTable => insert_table(slide_id, xfrm, self.next_table.take().unwrap_or((3, 3))),
             InsertTextBox => add_shape(slide_id, xfrm, action, text_body("", false)),
             _ => add_shape(slide_id, xfrm, action, canvas_edit::rounded_text()),
         };
@@ -1928,8 +2875,9 @@ impl StudioApp {
     }
 }
 
-fn insert_table(slide_id: u32, xfrm: Transform2D) -> PptxEdit {
-    let rows = (0..3)
+fn insert_table(slide_id: u32, xfrm: Transform2D, (rows, cols): (usize, usize)) -> PptxEdit {
+    let (n, cols) = (rows.max(1), cols.max(1));
+    let rows = (0..n)
         .map(|row| {
             let fill = solid(match row {
                 0 => [181, 206, 244],
@@ -1947,14 +2895,14 @@ fn insert_table(slide_id: u32, xfrm: Transform2D) -> PptxEdit {
                 ..Default::default()
             };
             TableRow {
-                height_emu: xfrm.ext_cy / 3,
-                cells: vec![cell; 3],
+                height_emu: xfrm.ext_cy / n as i64,
+                cells: vec![cell; cols],
             }
         })
         .collect();
     let table = TableData {
         rows,
-        cols_emu: vec![xfrm.ext_cx / 3; 3],
+        cols_emu: vec![xfrm.ext_cx / cols as i64; cols],
         first_row: true,
         ..Default::default()
     };
@@ -2320,11 +3268,15 @@ mod tests {
         let existing = dir.path().join("existing.pptx");
         std::fs::write(&existing, b"original")?;
         app.draft = existing.display().to_string();
+        // An existing target asks first and stays untouched until confirmed.
         assert!(!app.commit_active_edit());
         assert_eq!(std::fs::read(&existing)?, b"original");
-        assert_eq!(app.draft, existing.display().to_string());
-        assert!(matches!(app.ui.edit_mode, EditMode::SaveAs));
-        app.cancel_inline_edit();
+        assert!(matches!(
+            &app.ui.edit_mode,
+            EditMode::Dialog(d) if d.kind == dialogs::DialogKind::SaveOverwriteConsent
+        ));
+        app.finish_dialog(DialogOutcome::Cancel);
+        assert_eq!(std::fs::read(&existing)?, b"original");
         app.perform_action(Quit);
         assert!(!app.quit);
         app.confirm_action(true);
@@ -2412,12 +3364,13 @@ mod tests {
         let mut app = StudioApp::blank(false, false)?;
         app.perform_action(ToggleLang);
         app.perform_action(ToggleTheme);
-        assert!(app.editor.hangul && app.frame_view().styles.tokens().is_light);
+        // F8 switches the UI language only. Shift+Space owns the IME.
+        assert!(app.ui.ko && !app.editor.hangul && app.frame_view().styles.tokens().is_light);
         app.perform_action(OpenPalette);
         let EditMode::Palette(palette) = &app.ui.edit_mode else {
             panic!("palette expected")
         };
-        assert_eq!(palette.entries.len(), 86);
+        assert_eq!(palette.entries.len(), 131);
         assert_eq!(palette.entries.len(), actions::ACTIONS.len());
         for (index, a) in actions::ACTIONS.iter().enumerate() {
             assert_eq!(a.id as usize, index);

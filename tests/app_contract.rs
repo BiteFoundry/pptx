@@ -1177,7 +1177,7 @@ fn signed_source_and_hard_link_stay_intact_and_macro_loss_is_explicit() {
         ..Default::default()
     };
     assert!(s.deck().is_digitally_signed());
-    assert!(s.save(opts).is_err());
+    assert!(s.save(opts.clone()).is_err());
     s.apply_edits(
         &[PptxEdit::SetSlideHidden {
             slide_id: 256,
@@ -1193,7 +1193,7 @@ fn signed_source_and_hard_link_stay_intact_and_macro_loss_is_explicit() {
     assert!(s.redo().unwrap() && !s.deck().is_digitally_signed());
     for target in [&link, &src] {
         assert!(s
-            .save_as(target, opts)
+            .save_as(target, opts.clone())
             .unwrap_err()
             .to_string()
             .contains("different file"))

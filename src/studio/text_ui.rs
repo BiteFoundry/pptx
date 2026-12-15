@@ -964,6 +964,9 @@ fn modal(
         EditMode::Export(state) => (super::export_dialog::title(state, ko), 12),
         EditMode::Help => (ActionId::OpenHelp.label(ko), 24),
         EditMode::Normal => unreachable!(),
+        EditMode::Dialog(state) => {
+            return super::dialogs::paint_dialog_text(frame, area, s, state, view.editor, hits);
+        }
     };
     apply_backdrop_scrim(frame.buffer_mut(), area, s.tokens());
     let card = centered_modal_rect(area, 70, height);
