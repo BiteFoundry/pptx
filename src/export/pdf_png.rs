@@ -1,7 +1,6 @@
 //! Replay the same point-space display list used by Studio for both file formats.
-use super::{ExportOptions, PdfExportResult, PdfLayout, PngExportResult};
+use super::{ExportOptions, PaperSize, PdfExportResult, PdfLayout, PngExportResult};
 use crate::{
-    audit::plain,
     ops::{bad, OpsError, Result},
     render::{
         self, Color, ImageEffects, MediaCache, PathCmd, SceneFill, SceneOp, SlideScene, StrokeCap,
@@ -10,18 +9,22 @@ use crate::{
 };
 use bitefoundry_pixel_ui::PixelSurface;
 use bitefoundry_pptx::{
-    CropRect, GraphicFrameKind, HyperlinkAction, Inheritance, PptxDeck, ShapeKind, ShapeNode,
-    SlideInfo, TextBody,
+    BulletSpec, CropRect, FillSpec, GraphicFrameKind, HyperlinkAction, Inheritance, PptxDeck,
+    SectionInfo, ShapeKind, ShapeNode, SlideInfo, TextBody,
 };
 use bitefoundry_runtime::desktop;
-use cosmic_text::{fontdb, Attrs, Buffer, FontSystem, LayoutGlyph, Metrics, Shaping, SwashCache};
+use cosmic_text::{
+    fontdb, Attrs, Buffer, FontSystem, LayoutGlyph, Metrics, Shaping, Style, SwashCache, Weight,
+};
 use krilla::{
     action::{Action, LinkAction},
     annotation::{LinkAnnotation, Target},
     color::rgb,
+    configure::{ConfigurationBuilder, PdfVersion},
     destination::{Destination, XyzDestination},
     geom::{self, PathBuilder, Point, Rect, Size, Transform},
     image::Image,
+    metadata::{DateTime, Metadata},
     num::NormalizedF32,
     outline::{Outline, OutlineNode},
     page::PageSettings,
@@ -30,14 +33,18 @@ use krilla::{
         Stroke, StrokeDash,
     },
     surface::Surface,
+    tagging::{self, Artifact, ArtifactType, ContentTag, Node, SpanTag, TagGroup, TagTree},
     text::{Font, GlyphId, KrillaGlyph, Tag},
-    Document,
+    Document, SerializeSettings,
 };
 use krilla_svg::{SurfaceExt, SvgSettings};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs,
+    hash::{DefaultHasher, Hasher},
     io::{self, Write},
+    num::NonZeroU16,
+    ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -71,7 +78,7 @@ fn parent(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-fn check_target(path: &Path, overwrite: bool) -> Result<bool> {
+pub(super) fn check_target(path: &Path, overwrite: bool) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
@@ -262,10 +269,14 @@ fn pattern(surface: &mut Surface<'_>, preset: &str, fg: Color, bg: Color) -> Pat
 
 struct PdfFonts {
     system: FontSystem,
-    /// The embeddable faces, shared with SVG text.
-    svg_db: Option<Arc<fontdb::Database>>,
-    cache: HashMap<(fontdb::ID, u16), Font>,
+    /// The font database shared with SVG text, and its face count when copied.
+    svg_db: Option<(usize, Arc<fontdb::Database>)>,
+    /// Each face, and whether it may be embedded. Deck-embedded faces are not
+    /// filtered like system faces, so restricted ones are drawn as outlines.
+    cache: HashMap<(fontdb::ID, u16), (Font, bool)>,
+    /// Lowercase families of the embeddable faces, and the face count they cover.
     families: HashSet<String>,
+    known: usize,
     substituted: BTreeSet<String>,
 }
 
@@ -290,12 +301,29 @@ impl PdfFonts {
             .flat_map(|f| f.families.iter().map(|(name, _)| name.to_lowercase()))
             .collect();
         Ok(Self {
+            known: db.len(),
             system: FontSystem::new_with_locale_and_db(locale, db),
             svg_db: None,
             cache: HashMap::new(),
             families,
             substituted: BTreeSet::new(),
         })
+    }
+
+    /// Count the embeddable faces a deck brings as installed, once a scene has loaded them.
+    fn learn_deck_faces(&mut self) {
+        let db = self.system.db();
+        if db.len() == self.known {
+            return;
+        }
+        self.known = db.len();
+        let deck: Vec<_> = db
+            .faces()
+            .filter(|f| matches!(f.source, fontdb::Source::Binary(_)))
+            .filter(|f| db.with_face_data(f.id, render::font_is_pdf_embeddable) == Some(true))
+            .flat_map(|f| f.families.iter().map(|(name, _)| name.to_lowercase()))
+            .collect();
+        self.families.extend(deck);
     }
 
     // A restricted system face matters only if the selected slides request it.
@@ -311,32 +339,31 @@ impl PdfFonts {
                     let base = &styles.levels[usize::from(para.level).min(8)];
                     for run in &para.runs {
                         let styles = [&run.style, &para.style, base];
-                        let scripts = run
+                        let lang = styles.iter().find_map(|s| s.lang.as_deref());
+                        // The same script routing as text layout: digits and
+                        // punctuation alone take the Latin font.
+                        let mut scripts = run
                             .text
                             .chars()
-                            .filter(|ch| !ch.is_whitespace())
-                            .map(|ch| match ch as u32 {
-                                0x1100..=0x11ff | 0x3130..=0x318f | 0xac00..=0xd7ff => "Hang",
-                                0x3040..=0x30ff => "Jpan",
-                                0x3000..=0x303f
-                                | 0x3400..=0x9fff
-                                | 0xf900..=0xfaff
-                                | 0x20000..=0x323af => "Hans",
-                                _ => "Latn",
-                            })
+                            .filter_map(|ch| render::text_layout::script(ch, lang))
                             .collect::<HashSet<_>>();
+                        if scripts.is_empty() && run.text.chars().any(|ch| !ch.is_whitespace()) {
+                            scripts.insert("Latn");
+                        }
                         for script in scripts {
-                            let token = if script == "Latn" {
-                                styles
-                                    .iter()
-                                    .find_map(|s| s.latin.as_deref())
-                                    .unwrap_or("+mn-lt")
-                            } else {
-                                styles
-                                    .iter()
-                                    .find_map(|s| s.ea.as_deref())
-                                    .unwrap_or("+mn-ea")
-                            };
+                            let east = matches!(script, "Hang" | "Jpan" | "Hans" | "Hant");
+                            let token = styles
+                                .iter()
+                                .find_map(|s| match script {
+                                    "Latn" => s.latin.as_deref(),
+                                    _ if east => s.ea.as_deref(),
+                                    _ => s.cs.as_deref(),
+                                })
+                                .unwrap_or(match script {
+                                    "Latn" => "+mn-lt",
+                                    _ if east => "+mn-ea",
+                                    _ => "+mn-cs",
+                                });
                             let name = if token.starts_with('+') {
                                 inherit.theme.font(token, script).unwrap_or_default()
                             } else {
@@ -374,19 +401,24 @@ impl PdfFonts {
         let first = &glyphs[0];
         let size = first.font_size;
         let key = (first.font_id, first.font_weight.0);
-        let font = match self.cache.entry(key) {
+        let (font, embed) = match self.cache.entry(key) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let font = self
-                    .system
-                    .db()
+                let db = self.system.db();
+                let (font, embed) = db
                     .with_face_data(key.0, |bytes, index| {
                         let coords = [(Tag::new(b"wght"), key.1 as f32)];
-                        Font::new_variable(bytes.to_vec().into(), index, &coords)
+                        let font = Font::new_variable(bytes.to_vec().into(), index, &coords)?;
+                        Some((font, render::font_is_pdf_embeddable(bytes, index)))
                     })
                     .flatten()
                     .ok_or_else(|| bad(format!("Cannot embed font face {:?}", key.0)))?;
-                entry.insert(font)
+                if !embed {
+                    let family = db.face(key.0).and_then(|f| f.families.first());
+                    self.substituted
+                        .extend(family.map(|(name, _)| name.clone()));
+                }
+                entry.insert((font, embed))
             }
         };
         // Scene text is a run substring, while cosmic-text offsets address its entire line.
@@ -414,9 +446,154 @@ impl PdfFonts {
             font.clone(),
             text,
             size,
-            false,
+            !*embed,
         );
         Ok(())
+    }
+
+    /// Speaker notes as styled lines `width` points wide, from the top of the notes.
+    fn note_lines(&mut self, body: &TextBody, inherit: &Inheritance, width: f32) -> Vec<NoteLine> {
+        const INK: Color = [35, 42, 56, 255];
+        let mut lines = Vec::new();
+        let mut y = 0.;
+        let mut numbers: HashMap<u8, u32> = HashMap::new();
+        for (k, para) in body.paragraphs.iter().enumerate() {
+            let indent = 18. * f32::from(para.level.min(8))
+                + para.style.margin_left.unwrap_or(0).max(0) as f32 / 12700.;
+            let attrs = |style: &bitefoundry_pptx::TextStyle| {
+                let size = style
+                    .size_100pt
+                    .or(para.style.size_100pt)
+                    .map_or(12., |s| (s as f32 / 100.).clamp(1., 200.));
+                let [r, g, b, a] = match style.fill.as_ref().or(para.style.fill.as_ref()) {
+                    Some(FillSpec::Solid(spec)) => inherit
+                        .theme
+                        .resolve(spec, &inherit.color_map, None)
+                        .map_or(INK, |c| [c.r, c.g, c.b, c.a]),
+                    _ => INK,
+                };
+                let bold = style.bold.or(para.style.bold).unwrap_or(false);
+                let italic = style.italic.or(para.style.italic).unwrap_or(false);
+                Attrs::new()
+                    .metrics(Metrics::new(size, size * 1.2))
+                    .color(cosmic_text::Color::rgba(r, g, b, a))
+                    .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
+                    .style(if italic { Style::Italic } else { Style::Normal })
+            };
+            let bullet = match &para.style.bullet {
+                Some(BulletSpec::Char(c)) => Some(format!("{c} ")),
+                Some(BulletSpec::AutoNum { scheme, start_at }) => {
+                    let n = numbers
+                        .entry(para.level)
+                        .or_insert(start_at.saturating_sub(1));
+                    *n += 1;
+                    let lang = para.style.lang.as_deref();
+                    Some(format!(
+                        "{} ",
+                        render::text_layout::autonum(scheme, *n, lang)
+                    ))
+                }
+                _ => None,
+            };
+            if !matches!(para.style.bullet, Some(BulletSpec::AutoNum { .. })) {
+                numbers.remove(&para.level);
+            }
+            let first = para.runs.first().map_or(&para.style, |r| &r.style);
+            let spans: Vec<_> = bullet
+                .map(|b| (b, attrs(first)))
+                .into_iter()
+                .chain(para.runs.iter().map(|run| {
+                    let text = if run.line_break { "\n" } else { &run.text };
+                    (text.to_owned(), attrs(&run.style))
+                }))
+                .collect();
+            let mut buffer = Buffer::new_empty(Metrics::new(12., 14.4));
+            buffer.set_size(Some((width - indent).max(36.)), None);
+            buffer.set_rich_text(
+                spans
+                    .iter()
+                    .map(|(text, attrs)| (text.as_str(), attrs.clone())),
+                &attrs(&para.style),
+                Shaping::Advanced,
+                None,
+            );
+            buffer.shape_until_scroll(&mut self.system, false);
+            let mut height: f32 = 0.;
+            for run in buffer.layout_runs() {
+                lines.push(NoteLine {
+                    para: k,
+                    x: indent,
+                    top: y + run.line_top,
+                    bottom: y + run.line_top + run.line_height,
+                    baseline: y + run.line_y,
+                    text: run.text.to_owned(),
+                    glyphs: run.glyphs.to_vec(),
+                });
+                height = height.max(run.line_top + run.line_height);
+            }
+            y += height.max(14.4) + 4.;
+        }
+        lines
+    }
+
+    /// One page of laid-out notes, a P element per paragraph, `offset` points scrolled.
+    fn draw_notes(
+        &mut self,
+        surface: &mut Surface<'_>,
+        lines: &[NoteLine],
+        [x, y]: [f32; 2],
+        offset: f32,
+        nodes: &mut Vec<Node>,
+    ) -> Result<()> {
+        surface.set_stroke(None);
+        for para in lines.chunk_by(|a, b| a.para == b.para) {
+            let id = surface.start_tagged(ContentTag::Span(SpanTag::empty()));
+            let result = para.iter().try_for_each(|line| {
+                line.glyphs
+                    .chunk_by(|a, b| {
+                        (a.font_id, a.font_weight, a.color_opt)
+                            == (b.font_id, b.font_weight, b.color_opt)
+                            && a.font_size == b.font_size
+                    })
+                    .try_for_each(|group| {
+                        let ink = group[0]
+                            .color_opt
+                            .map_or([35, 42, 56, 255], |c| [c.r(), c.g(), c.b(), c.a()]);
+                        let start = group.iter().map(|g| g.start).min().unwrap();
+                        let end = group.iter().map(|g| g.end).max().unwrap();
+                        surface.set_fill(Some(solid(ink)));
+                        let origin = [x + line.x, y + line.baseline - offset];
+                        self.glyphs(surface, origin, group, &line.text[start..end])
+                    })
+            });
+            surface.end_tagged();
+            nodes.push(TagGroup::with_children(tagging::Tag::P, vec![id.into()]).into());
+            result?;
+        }
+        Ok(())
+    }
+
+    /// The font database for SVG text, refreshed when deck fonts are added. It
+    /// leaves out restricted faces, since SVG text is always embedded.
+    fn svg_db(&mut self) -> Arc<fontdb::Database> {
+        let count = self.system.db().len();
+        if let Some((n, db)) = &self.svg_db {
+            if *n == count {
+                return db.clone();
+            }
+        }
+        let mut db = self.system.db().clone();
+        let restricted: Vec<_> = db
+            .faces()
+            .filter(|f| db.with_face_data(f.id, render::font_is_pdf_embeddable) != Some(true))
+            .map(|f| f.id)
+            .collect();
+        for id in restricted {
+            db.remove_face(id);
+        }
+        let db = Arc::new(db);
+        self.svg_db = Some((count, db.clone()));
+        db
     }
 
     fn label(
@@ -452,6 +629,50 @@ impl PdfFonts {
     }
 }
 
+/// One laid-out line of speaker notes, in points from the top of the notes.
+struct NoteLine {
+    para: usize,
+    x: f32,
+    top: f32,
+    bottom: f32,
+    baseline: f32,
+    /// The whole paragraph line that glyph offsets index.
+    text: String,
+    glyphs: Vec<LayoutGlyph>,
+}
+
+/// Split notes into pages of `first`, then `rest`, points: the line range of each
+/// page and the offset of its top. There is always at least one page.
+fn paginate(lines: &[NoteLine], first: f32, rest: f32) -> Vec<(Range<usize>, f32)> {
+    let mut pages = Vec::new();
+    let (mut start, mut offset, mut room) = (0, 0., first);
+    for (i, line) in lines.iter().enumerate() {
+        if i > start && line.bottom - offset > room {
+            pages.push((start..i, offset));
+            (start, offset, room) = (i, line.top, rest);
+        }
+    }
+    pages.push((start..lines.len(), offset));
+    pages
+}
+
+/// Components of a JPEG's first frame: 4 for CMYK and YCCK.
+pub(super) fn jpeg_components(bytes: &[u8]) -> Option<u8> {
+    let mut i = 2;
+    while i + 4 <= bytes.len() && bytes[i] == 0xff {
+        let marker = bytes[i + 1];
+        if marker == 0xff {
+            i += 1;
+            continue;
+        }
+        if matches!(marker, 0xc0..=0xcf) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+            return bytes.get(i + 9).copied();
+        }
+        i += 2 + usize::from(u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]));
+    }
+    None
+}
+
 fn image(deck: &PptxDeck, part: &str, effects: &ImageEffects) -> Option<Image> {
     if part.is_empty() {
         return None;
@@ -460,14 +681,19 @@ fn image(deck: &PptxDeck, part: &str, effects: &ImageEffects) -> Option<Image> {
     // Krilla defers decoding until document finish. Validate the full stream
     // with the raster decoder's header and allocation limits first.
     let mut pix = render::decode(&bytes)?;
+    let png = |pix: &tiny_skia::Pixmap| Image::from_png(pix.encode_png().ok()?.into(), true).ok();
     if effects.recolors() {
         effects.recolor(&mut pix);
-        Image::from_png(pix.encode_png().ok()?.into(), true).ok()
-    } else if bytes.starts_with(&[0xff, 0xd8]) {
-        Image::from_jpeg(bytes.into(), true).ok()
-    } else {
-        Image::from_png(pix.encode_png().ok()?.into(), true).ok()
+        return png(&pix);
     }
+    // CMYK and YCCK JPEGs pass through as the decoded RGB pixels: viewers
+    // disagree on whether their channels are inverted.
+    if bytes.starts_with(&[0xff, 0xd8]) && jpeg_components(&bytes) != Some(4) {
+        if let Ok(image) = Image::from_jpeg(bytes.into(), true) {
+            return Some(image);
+        }
+    }
+    png(&pix)
 }
 
 fn draw_image(
@@ -508,231 +734,360 @@ fn draw_image(
     surface.pop();
 }
 
+/// The bitmaps a filtered group paints at 144 DPI, the reflection first, with
+/// their rectangles in points.
+pub(super) fn filtered_layers(
+    op: &SceneOp,
+    deck: &PptxDeck,
+    fonts: &mut FontSystem,
+) -> Vec<(tiny_skia::Pixmap, [f32; 4])> {
+    let SceneOp::FilteredGroup {
+        rect_pt,
+        outline,
+        soft_edge_pt,
+        reflection,
+        ops,
+    } = op
+    else {
+        return Vec::new();
+    };
+    let mut hasher = DefaultHasher::new();
+    hasher.write(deck.package().source_bytes());
+    let Some((layer, s, reflected)) = render::raster::rasterize_filtered_group(
+        *rect_pt,
+        outline,
+        *soft_edge_pt,
+        reflection.as_ref(),
+        ops,
+        2.,
+        deck,
+        hasher.finish(),
+        &mut MediaCache::default(),
+        fonts,
+        &mut SwashCache::new(),
+    ) else {
+        return Vec::new();
+    };
+    let at = |pix: tiny_skia::Pixmap, [x, y]: [f32; 2]| {
+        let r = [x, y, pix.width() as f32 / s, pix.height() as f32 / s];
+        (pix, r)
+    };
+    let mut out: Vec<_> = reflected
+        .map(|(p, r)| at(p, [r[0], r[1]]))
+        .into_iter()
+        .collect();
+    out.push(at(layer, [rect_pt[0], rect_pt[1]]));
+    out
+}
+
+fn draw(
+    surface: &mut Surface<'_>,
+    op: &SceneOp,
+    deck: &PptxDeck,
+    fonts: &mut PdfFonts,
+    images: &mut HashMap<String, Option<Image>>,
+    pushed: &mut Vec<bool>,
+) -> Result<()> {
+    match op {
+        SceneOp::PushTransform(m) => {
+            surface.push_transform(&transform(*m));
+            pushed.push(true);
+        }
+        SceneOp::PushClip(_) | SceneOp::PushClipPath(_) => {
+            let clip = match op {
+                SceneOp::PushClip(r) => rect(*r),
+                SceneOp::PushClipPath(cmds) => path(cmds),
+                _ => unreachable!(),
+            };
+            pushed.push(clip.is_some());
+            if let Some(p) = clip {
+                surface.push_clip_path(&p, &FillRule::NonZero);
+            }
+        }
+        SceneOp::PopClip | SceneOp::PopTransform => {
+            if pushed.pop() == Some(true) {
+                surface.pop();
+            }
+        }
+        SceneOp::FillPath {
+            path: cmds,
+            fill: ink,
+            even_odd,
+        } => {
+            if let (Some(p), Some(mut f)) = (path(cmds), fill(ink)) {
+                if *even_odd {
+                    f.rule = FillRule::EvenOdd;
+                }
+                surface.set_stroke(None);
+                surface.set_fill(Some(f));
+                surface.draw_path(&p);
+            }
+        }
+        SceneOp::StrokePath {
+            path: cmds,
+            color,
+            width_pt,
+            dash,
+            cap,
+            join,
+        } => {
+            if let Some(p) = path(cmds) {
+                let paint = solid(*color).paint;
+                surface.set_fill(None);
+                surface.set_stroke(Some(stroke(
+                    paint,
+                    alpha(color[3]),
+                    *width_pt,
+                    dash,
+                    *cap,
+                    *join,
+                )));
+                surface.draw_path(&p);
+            }
+        }
+        SceneOp::GradientStroke {
+            path: cmds,
+            fill: ink,
+            width_pt,
+            dash,
+            cap,
+            join,
+        } => {
+            if let (Some(p), Some(f)) = (path(cmds), fill(ink)) {
+                surface.set_fill(None);
+                surface.set_stroke(Some(stroke(
+                    f.paint, f.opacity, *width_pt, dash, *cap, *join,
+                )));
+                surface.draw_path(&p);
+            }
+        }
+        SceneOp::PatternFill {
+            path: cmds,
+            preset,
+            fg,
+            bg,
+        } => {
+            if let Some(p) = path(cmds) {
+                let paint = pattern(surface, preset, *fg, *bg).into();
+                surface.set_stroke(None);
+                surface.set_fill(Some(Fill {
+                    paint,
+                    ..Default::default()
+                }));
+                surface.draw_path(&p);
+            }
+        }
+        SceneOp::EffectLayer { path: cmds, effect } => {
+            // 144 DPI, as the effect is a soft bitmap in PowerPoint's own PDFs too.
+            if let Some((pix, r)) = render::effect_pixmap(cmds, effect, 2.) {
+                let image = pix
+                    .encode_png()
+                    .ok()
+                    .and_then(|png| Image::from_png(png.into(), true).ok());
+                if image.is_some() {
+                    draw_image(surface, image, r, None, 1.);
+                }
+            }
+        }
+        SceneOp::FilteredGroup { .. } => {
+            for (pix, r) in filtered_layers(op, deck, &mut fonts.system) {
+                if let Some(img) = pix
+                    .encode_png()
+                    .ok()
+                    .and_then(|png| Image::from_png(png.into(), true).ok())
+                {
+                    draw_image(surface, Some(img), r, None, 1.);
+                }
+            }
+        }
+        SceneOp::DrawImage {
+            media_part,
+            rect_pt,
+            src_crop,
+            opacity,
+            effects,
+        } => {
+            let image = images
+                .entry(effects.key(media_part))
+                .or_insert_with(|| image(deck, media_part, effects))
+                .clone();
+            match (&effects.tile, image) {
+                (Some(tile), Some(img)) => {
+                    if let Some(frame) = rect(*rect_pt) {
+                        let (w, h) = img.size();
+                        surface.push_clip_path(&frame, &FillRule::NonZero);
+                        for r in render::tile_rects(*rect_pt, tile, [w, h]) {
+                            draw_image(surface, Some(img.clone()), r, None, *opacity);
+                        }
+                        surface.pop();
+                    }
+                }
+                (_, image) => draw_image(surface, image, *rect_pt, *src_crop, *opacity),
+            }
+        }
+        SceneOp::DrawSvg {
+            svg,
+            rect_pt,
+            src_crop,
+            opacity,
+        } => {
+            let db = fonts.svg_db();
+            let full = render::crop_box(*rect_pt, *src_crop)
+                .and_then(|[x, y, w, h]| Some((x, y, Size::from_wh(w, h)?)));
+            match (render::svg_tree(svg, db), full, rect(*rect_pt)) {
+                (Some(tree), Some((x, y, size)), Some(frame)) => {
+                    surface.push_clip_path(&frame, &FillRule::NonZero);
+                    surface.push_transform(&Transform::from_translate(x, y));
+                    surface.push_opacity(normalized(*opacity));
+                    surface.draw_svg(&tree, size, SvgSettings::default());
+                    surface.pop();
+                    surface.pop();
+                    surface.pop();
+                }
+                _ => draw_image(surface, None, *rect_pt, None, *opacity),
+            }
+        }
+        SceneOp::DrawText { runs, .. } => {
+            surface.set_stroke(None);
+            for run in runs.iter().filter(|r| !r.glyphs.is_empty()) {
+                surface.set_fill(Some(solid(run.color)));
+                fonts.glyphs(surface, run.baseline, &run.glyphs, &run.text)?;
+                let [x, y] = run.baseline;
+                // The leftmost glyph, which is the last one in right-to-left runs.
+                let left = run.glyphs.iter().map(|g| g.x).fold(f32::INFINITY, f32::min);
+                let right = run.glyphs.iter().map(|g| g.x + g.w).fold(left, f32::max);
+                for (enabled, dy) in [(run.underline, 0.1), (run.strike, -0.3)] {
+                    if enabled && right > left {
+                        if let Some(p) = rect([
+                            x + left,
+                            y + dy * run.size_pt,
+                            right - left,
+                            run.size_pt / 18.,
+                        ]) {
+                            surface.draw_path(&p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What a display list op is in the tag tree.
+enum Role {
+    Heading(String),
+    Text,
+    Figure(Option<String>),
+}
+
+fn alt(shape: &ShapeNode) -> Option<String> {
+    [&shape.alt_desc, &shape.alt_title]
+        .into_iter()
+        .flatten()
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn picture_alts(shape: &ShapeNode, out: &mut Vec<Option<String>>) {
+    match &shape.kind {
+        ShapeKind::Group { children, .. } => {
+            children.iter().for_each(|c| picture_alts(c, out));
+        }
+        ShapeKind::Picture { .. } => out.push(alt(shape)),
+        _ => {}
+    }
+}
+
+/// The alt text of each image, SVG and filtered layer a slide shape paints, by
+/// op index. Pictures in a group take their own text in paint order, else the group's.
+pub(super) fn figure_alts(
+    scene: &SlideScene,
+    shapes: &[ShapeNode],
+) -> HashMap<usize, Option<String>> {
+    let mut out = HashMap::new();
+    for shape in shapes {
+        let Some(range) = scene.shape_op_ranges.get(&shape.id) else {
+            continue;
+        };
+        let mut pictures = Vec::new();
+        picture_alts(shape, &mut pictures);
+        let own = alt(shape);
+        let figures = range.clone().filter(|&i| {
+            matches!(
+                scene.ops.get(i),
+                Some(
+                    SceneOp::DrawImage { .. }
+                        | SceneOp::DrawSvg { .. }
+                        | SceneOp::FilteredGroup { .. }
+                )
+            )
+        });
+        for (k, i) in figures.enumerate() {
+            let text = pictures.get(k).cloned().flatten().or_else(|| own.clone());
+            out.insert(i, text);
+        }
+    }
+    out
+}
+
+fn roles(scene: &SlideScene, shapes: &[ShapeNode], title: &str) -> HashMap<usize, Role> {
+    let titles: HashSet<u32> = shapes
+        .iter()
+        .filter(|s| {
+            s.placeholder
+                .as_ref()
+                .is_some_and(|p| matches!(p.kind.as_str(), "title" | "ctrTitle"))
+        })
+        .map(|s| s.id)
+        .collect();
+    let mut roles: HashMap<_, _> = figure_alts(scene, shapes)
+        .into_iter()
+        .map(|(i, alt)| (i, Role::Figure(alt)))
+        .collect();
+    for (i, op) in scene.ops.iter().enumerate() {
+        if let SceneOp::DrawText { shape_id, .. } = op {
+            let role = if titles.contains(shape_id) {
+                Role::Heading(title.to_owned())
+            } else {
+                Role::Text
+            };
+            roles.insert(i, role);
+        }
+    }
+    roles
+}
+
+/// Paint the scene, wrapping text and figures in marked content for `nodes`.
 fn replay(
     surface: &mut Surface<'_>,
     scene: &SlideScene,
     deck: &PptxDeck,
     fonts: &mut PdfFonts,
     images: &mut HashMap<String, Option<Image>>,
+    roles: &HashMap<usize, Role>,
+    nodes: &mut Vec<Node>,
 ) -> Result<()> {
     // Surface requires balanced pushes, even when a resource fails to load.
     let mut pushed = Vec::new();
-    let result = scene.ops.iter().try_for_each(|op| {
-        match op {
-            SceneOp::PushTransform(m) => {
-                surface.push_transform(&transform(*m));
-                pushed.push(true);
-            }
-            SceneOp::PushClip(_) | SceneOp::PushClipPath(_) => {
-                let clip = match op {
-                    SceneOp::PushClip(r) => rect(*r),
-                    SceneOp::PushClipPath(cmds) => path(cmds),
-                    _ => unreachable!(),
-                };
-                pushed.push(clip.is_some());
-                if let Some(p) = clip {
-                    surface.push_clip_path(&p, &FillRule::NonZero);
-                }
-            }
-            SceneOp::PopClip | SceneOp::PopTransform => {
-                if pushed.pop() == Some(true) {
-                    surface.pop();
-                }
-            }
-            SceneOp::FillPath {
-                path: cmds,
-                fill: ink,
-                even_odd,
-            } => {
-                if let (Some(p), Some(mut f)) = (path(cmds), fill(ink)) {
-                    if *even_odd {
-                        f.rule = FillRule::EvenOdd;
-                    }
-                    surface.set_stroke(None);
-                    surface.set_fill(Some(f));
-                    surface.draw_path(&p);
-                }
-            }
-            SceneOp::StrokePath {
-                path: cmds,
-                color,
-                width_pt,
-                dash,
-                cap,
-                join,
-            } => {
-                if let Some(p) = path(cmds) {
-                    let paint = solid(*color).paint;
-                    surface.set_fill(None);
-                    surface.set_stroke(Some(stroke(
-                        paint,
-                        alpha(color[3]),
-                        *width_pt,
-                        dash,
-                        *cap,
-                        *join,
-                    )));
-                    surface.draw_path(&p);
-                }
-            }
-            SceneOp::GradientStroke {
-                path: cmds,
-                fill: ink,
-                width_pt,
-                dash,
-                cap,
-                join,
-            } => {
-                if let (Some(p), Some(f)) = (path(cmds), fill(ink)) {
-                    surface.set_fill(None);
-                    surface.set_stroke(Some(stroke(
-                        f.paint, f.opacity, *width_pt, dash, *cap, *join,
-                    )));
-                    surface.draw_path(&p);
-                }
-            }
-            SceneOp::PatternFill {
-                path: cmds,
-                preset,
-                fg,
-                bg,
-            } => {
-                if let Some(p) = path(cmds) {
-                    let paint = pattern(surface, preset, *fg, *bg).into();
-                    surface.set_stroke(None);
-                    surface.set_fill(Some(Fill {
-                        paint,
-                        ..Default::default()
-                    }));
-                    surface.draw_path(&p);
-                }
-            }
-            SceneOp::EffectLayer { path: cmds, effect } => {
-                // 144 DPI, as the effect is a soft bitmap in PowerPoint's own PDFs too.
-                if let Some((pix, r)) = render::effect_pixmap(cmds, effect, 2.) {
-                    let image = pix
-                        .encode_png()
-                        .ok()
-                        .and_then(|png| Image::from_png(png.into(), true).ok());
-                    if image.is_some() {
-                        draw_image(surface, image, r, None, 1.);
-                    }
-                }
-            }
-            SceneOp::FilteredGroup {
-                rect_pt,
-                outline,
-                soft_edge_pt,
-                reflection,
-                ops,
-            } => {
-                let mut media = MediaCache::default();
-                let mut swash = SwashCache::new();
-                let mut hasher = std::hash::DefaultHasher::new();
-                std::hash::Hasher::write(&mut hasher, deck.package().source_bytes());
-                if let Some((layer, s, reflected)) = render::raster::rasterize_filtered_group(
-                    *rect_pt,
-                    outline,
-                    *soft_edge_pt,
-                    reflection.as_ref(),
-                    ops,
-                    2.,
-                    deck,
-                    std::hash::Hasher::finish(&hasher),
-                    &mut media,
-                    &mut fonts.system,
-                    &mut swash,
-                ) {
-                    let mut emit = |pix: tiny_skia::Pixmap, [x, y]: [f32; 2]| {
-                        let r = [x, y, pix.width() as f32 / s, pix.height() as f32 / s];
-                        if let Some(img) = pix
-                            .encode_png()
-                            .ok()
-                            .and_then(|png| Image::from_png(png.into(), true).ok())
-                        {
-                            draw_image(surface, Some(img), r, None, 1.);
-                        }
-                    };
-                    if let Some((rpix, rr)) = reflected {
-                        emit(rpix, [rr[0], rr[1]]);
-                    }
-                    emit(layer, [rect_pt[0], rect_pt[1]]);
-                }
-            }
-            SceneOp::DrawImage {
-                media_part,
-                rect_pt,
-                src_crop,
-                opacity,
-                effects,
-            } => {
-                let image = images
-                    .entry(effects.key(media_part))
-                    .or_insert_with(|| image(deck, media_part, effects))
-                    .clone();
-                match (&effects.tile, image) {
-                    (Some(tile), Some(img)) => {
-                        if let Some(frame) = rect(*rect_pt) {
-                            let (w, h) = img.size();
-                            surface.push_clip_path(&frame, &FillRule::NonZero);
-                            for r in render::tile_rects(*rect_pt, tile, [w, h]) {
-                                draw_image(surface, Some(img.clone()), r, None, *opacity);
-                            }
-                            surface.pop();
-                        }
-                    }
-                    (_, image) => draw_image(surface, image, *rect_pt, *src_crop, *opacity),
-                }
-            }
-            SceneOp::DrawSvg {
-                svg,
-                rect_pt,
-                src_crop,
-                opacity,
-            } => {
-                let db = fonts
-                    .svg_db
-                    .get_or_insert_with(|| Arc::new(fonts.system.db().clone()))
-                    .clone();
-                let full = render::crop_box(*rect_pt, *src_crop)
-                    .and_then(|[x, y, w, h]| Some((x, y, Size::from_wh(w, h)?)));
-                match (render::svg_tree(svg, db), full, rect(*rect_pt)) {
-                    (Some(tree), Some((x, y, size)), Some(frame)) => {
-                        surface.push_clip_path(&frame, &FillRule::NonZero);
-                        surface.push_transform(&Transform::from_translate(x, y));
-                        surface.push_opacity(normalized(*opacity));
-                        surface.draw_svg(&tree, size, SvgSettings::default());
-                        surface.pop();
-                        surface.pop();
-                        surface.pop();
-                    }
-                    _ => draw_image(surface, None, *rect_pt, None, *opacity),
-                }
-            }
-            SceneOp::DrawText { runs, .. } => {
-                surface.set_stroke(None);
-                for run in runs.iter().filter(|r| !r.glyphs.is_empty()) {
-                    surface.set_fill(Some(solid(run.color)));
-                    fonts.glyphs(surface, run.baseline, &run.glyphs, &run.text)?;
-                    let [x, y] = run.baseline;
-                    let left = run.glyphs[0].x;
-                    let right = run.glyphs.iter().map(|g| g.x + g.w).fold(left, f32::max);
-                    for (enabled, dy) in [(run.underline, 0.1), (run.strike, -0.3)] {
-                        if enabled && right > left {
-                            if let Some(p) = rect([
-                                x + left,
-                                y + dy * run.size_pt,
-                                right - left,
-                                run.size_pt / 18.,
-                            ]) {
-                                surface.draw_path(&p);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
+    let result = scene.ops.iter().enumerate().try_for_each(|(i, op)| {
+        let Some(role) = roles.get(&i) else {
+            return draw(surface, op, deck, fonts, images, &mut pushed);
+        };
+        let id = surface.start_tagged(match role {
+            Role::Figure(_) => ContentTag::Other,
+            _ => ContentTag::Span(SpanTag::empty()),
+        });
+        let result = draw(surface, op, deck, fonts, images, &mut pushed);
+        surface.end_tagged();
+        let tag: tagging::TagKind = match role {
+            Role::Heading(title) => tagging::Tag::Hn(NonZeroU16::MIN, Some(title.clone())).into(),
+            Role::Text => tagging::Tag::P.into(),
+            Role::Figure(alt) => tagging::Tag::Figure(alt.clone()).into(),
+        };
+        nodes.push(TagGroup::with_children(tag, vec![id.into()]).into());
+        result
     });
     for _ in pushed.into_iter().filter(|v| *v) {
         surface.pop();
@@ -740,29 +1095,195 @@ fn replay(
     result
 }
 
-fn tile(layout: PdfLayout, slot: usize, w: f32, h: f32) -> Transform {
+/// Paint page furniture as a layout artifact, outside the tag tree.
+fn artifact<R>(surface: &mut Surface<'_>, paint: impl FnOnce(&mut Surface<'_>) -> R) -> R {
+    surface.start_tagged(ContentTag::Artifact(Artifact::with_kind(
+        ArtifactType::Layout,
+    )));
+    let result = paint(surface);
+    surface.end_tagged();
+    result
+}
+
+pub(super) fn slide_title(slide: &SlideInfo) -> String {
+    slide
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| format!("Slide {}", slide.index + 1), str::to_owned)
+}
+
+/// The exported slide a `ppaction://hlinkshowjump` link on slide `pos` of `len` goes to.
+pub(super) fn show_jump(action: &str, pos: usize, len: usize) -> Option<usize> {
+    let action = action.to_ascii_lowercase();
+    let query = action.strip_prefix("ppaction://hlinkshowjump?")?;
+    match query.split('&').find_map(|kv| kv.strip_prefix("jump="))? {
+        "nextslide" => Some(pos + 1).filter(|&n| n < len),
+        "previousslide" => pos.checked_sub(1),
+        "firstslide" => Some(0),
+        "lastslide" | "endshow" => len.checked_sub(1),
+        _ => None,
+    }
+}
+
+/// Paper in points for every layout but `Deck`.
+fn paper(options: &ExportOptions) -> [f32; 2] {
+    let [w, h] = match options.paper_size {
+        PaperSize::Letter => [612., 792.],
+        PaperSize::A4 => [595.28, 841.89],
+    };
+    if options.landscape {
+        [h, w]
+    } else {
+        [w, h]
+    }
+}
+
+/// Columns and rows of slides on a page.
+fn grid(layout: PdfLayout) -> (usize, usize) {
+    match layout {
+        PdfLayout::Handout4 => (2, 2),
+        PdfLayout::Handout6 => (2, 3),
+        PdfLayout::Handout3 => (1, 3),
+        _ => (1, 2),
+    }
+}
+
+/// Where a `slide` sized slide goes in `slot` of a `page` sized page, inside 24 pt margins.
+fn tile(layout: PdfLayout, slot: usize, [w, h]: [f32; 2], [pw, ph]: [f32; 2]) -> Transform {
     if layout == PdfLayout::Deck {
         return Transform::identity();
     }
-    let cols = if matches!(layout, PdfLayout::Handout4 | PdfLayout::Handout6) {
-        2
+    let (cols, rows) = grid(layout);
+    let (cw, ch) = ((pw - 48.) / cols as f32, (ph - 48.) / rows as f32);
+    // Handout3 keeps the right of each row for note lines.
+    let fit = if layout == PdfLayout::Handout3 {
+        cw * 0.46
     } else {
-        1
+        cw
     };
-    let rows = if layout == PdfLayout::Handout6 { 3 } else { 2 };
-    let (cw, ch) = (564. / cols as f32, 744. / rows as f32);
-    let scale = ((cw - 16.) / w).min((ch - 28.) / h);
-    let x = 24. + (slot % cols) as f32 * cw + (cw - w * scale) / 2.;
+    let scale = ((fit - 16.) / w).min((ch - 28.) / h);
+    let x = 24. + (slot % cols) as f32 * cw + (fit - w * scale) / 2.;
     let y = 24. + (slot / cols) as f32 * ch + (ch - 16. - h * scale) / 2.;
     Transform::from_row(scale, 0., 0., scale, x, y)
 }
 
-pub fn export_pdf(
+/// Six ruled lines for notes beside the slide in row `slot` of a `Handout3` page.
+fn note_rules(surface: &mut Surface<'_>, slot: usize, [pw, ph]: [f32; 2]) {
+    let ch = (ph - 48.) / 3.;
+    let (left, right) = (24. + (pw - 48.) * 0.52, pw - 24.);
+    let mut rules = PathBuilder::new();
+    for k in 1..=6 {
+        let y = 24. + slot as f32 * ch + ch * k as f32 / 7.;
+        rules.move_to(left, y);
+        rules.line_to(right, y);
+    }
+    if let Some(p) = rules.finish() {
+        surface.set_fill(None);
+        surface.set_stroke(Some(Stroke {
+            paint: rgb::Color::new(180, 186, 196).into(),
+            width: 0.5,
+            ..Default::default()
+        }));
+        surface.draw_path(&p);
+    }
+}
+
+/// A W3CDTF timestamp, `YYYY[-MM[-DD[Thh:mm[:ss[.s]][Z|+hh:mm|-hh:mm]]]]`.
+fn w3c_date(s: &str) -> Option<DateTime> {
+    let s = s.trim();
+    let num = |r: Range<usize>| s.get(r)?.parse::<u8>().ok();
+    let mut date = DateTime::new(s.get(..4)?.parse().ok()?);
+    if s.len() >= 7 {
+        date = date.month(num(5..7)?);
+    }
+    if s.len() >= 10 {
+        date = date.day(num(8..10)?);
+    }
+    if s.len() >= 16 {
+        date = date.hour(num(11..13)?).minute(num(14..16)?);
+        let mut zone = s.get(16..)?;
+        if let Some(rest) = zone.strip_prefix(':') {
+            date = date.second(rest.get(..2)?.parse().ok()?);
+            zone = rest
+                .get(2..)?
+                .trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+        }
+        date = match zone.strip_prefix(['+', '-']) {
+            Some(offset) => {
+                let hours: i8 = offset.get(..2)?.parse().ok()?;
+                let sign = if zone.starts_with('-') { -1 } else { 1 };
+                date.utc_offset_hour(sign * hours)
+                    .utc_offset_minute(offset.get(3..5)?.parse().ok()?)
+            }
+            None => date.utc_offset_hour(0),
+        };
+    }
+    Some(date)
+}
+
+/// Document properties from `docProps/core.xml`, with this program as creator and producer.
+fn metadata(deck: &PptxDeck) -> Metadata {
+    let tool = format!("pptx v{}", env!("CARGO_PKG_VERSION"));
+    let meta = Metadata::new().creator(tool.clone()).producer(tool);
+    let Some(core) = deck.core_properties().ok().flatten() else {
+        return meta;
+    };
+    let text = |v: Option<String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let mut meta = meta;
+    if let Some(title) = text(core.title) {
+        meta = meta.title(title);
+    }
+    if let Some(author) = text(core.creator) {
+        meta = meta.authors(vec![author]);
+    }
+    if let Some(about) = text(core.subject).or(text(core.description)) {
+        meta = meta.description(about);
+    }
+    if let Some(words) = text(core.keywords) {
+        let words = words
+            .split([',', ';'])
+            .map(str::trim)
+            .filter(|w| !w.is_empty());
+        meta = meta.keywords(words.map(str::to_owned).collect());
+    }
+    if let Some(date) = text(core.created)
+        .or(text(core.modified))
+        .and_then(|d| w3c_date(&d))
+    {
+        meta = meta.creation_date(date);
+    }
+    meta
+}
+
+/// Runs of consecutive exported slides, with the deck section they share.
+fn section_runs<'a>(
+    deck: &'a PptxDeck,
+    slides: &[&SlideInfo],
+) -> Vec<(Option<&'a SectionInfo>, Range<usize>)> {
+    let mut runs: Vec<(Option<&SectionInfo>, Range<usize>)> = Vec::new();
+    for (i, slide) in slides.iter().enumerate() {
+        let section = deck
+            .sections()
+            .iter()
+            .find(|s| s.slide_ids.contains(&slide.slide_id));
+        match runs.last_mut() {
+            Some((Some(last), range)) if section.is_some_and(|s| s.id == last.id) => {
+                range.end = i + 1;
+            }
+            _ => runs.push((section, i..i + 1)),
+        }
+    }
+    runs
+}
+
+/// The PDF, its page count and the fonts it substitutes. Tests inspect uncompressed streams.
+fn render_pdf(
     deck: &PptxDeck,
-    output: &Path,
     options: &ExportOptions,
-) -> Result<PdfExportResult> {
-    check_target(output, options.overwrite)?;
+    compress: bool,
+) -> Result<(Vec<u8>, usize, Vec<String>)> {
     let slides = selected(deck, options)?;
     if slides.is_empty() {
         return Err(bad("Select at least one slide"));
@@ -776,97 +1297,169 @@ pub fn export_pdf(
         PdfLayout::Handout6 => 6,
     };
     let size = &deck.summary().slide_size;
-    let (w, h) = (size.cx_emu as f32 / 12700., size.cy_emu as f32 / 12700.);
+    let slide_size = [size.cx_emu as f32 / 12700., size.cy_emu as f32 / 12700.];
+    let [w, h] = slide_size;
     if Size::from_wh(w, h).is_none() {
         return Err(bad("Invalid slide dimensions"));
     }
-    let (pw, ph) = if layout == PdfLayout::Deck {
-        (w, h)
+    let page_size = if layout == PdfLayout::Deck {
+        slide_size
     } else {
-        (612., 792.)
+        paper(options)
     };
+    let [pw, ph] = page_size;
+    let settings = || PageSettings::from_wh(pw, ph).ok_or_else(|| bad("Invalid page size"));
     let mut fonts = PdfFonts::new(FontSystem::new())?;
     let mut images = HashMap::new();
-    let mut doc = Document::new();
-    let mut outline = Outline::new();
-    let targets: HashMap<_, _> = slides
-        .iter()
-        .enumerate()
-        .map(|(i, s)| {
-            let t = tile(layout, i % per_page, w, h);
-            (
-                s.slide_id,
-                XyzDestination::new(i / per_page, Point::from_xy(t.tx(), t.ty())),
-            )
+    // Notes are laid out first, so that links know the pages that long notes add.
+    let notes_box = [32., ph / 2. + 8., pw - 64., ph / 2. - 40.];
+    let mut notes = Vec::new();
+    if layout == PdfLayout::Notes {
+        for slide in &slides {
+            let lines = match deck.notes(slide.slide_id)? {
+                Some(n) => {
+                    let inherit = deck.slide_resolved(slide.slide_id)?.slide;
+                    fonts.note_lines(&n.body, &inherit, notes_box[2])
+                }
+                None => Vec::new(),
+            };
+            let pages = paginate(&lines, notes_box[3], ph - 76.);
+            notes.push((lines, pages));
+        }
+    }
+    // The page each slide starts on, and the page count, from the pages actually emitted.
+    let (first_page, pages): (Vec<usize>, usize) = if layout == PdfLayout::Notes {
+        let mut pages = 0;
+        let starts = notes
+            .iter()
+            .map(|(_, slide_pages)| {
+                let start = pages;
+                pages += slide_pages.len();
+                start
+            })
+            .collect();
+        (starts, pages)
+    } else {
+        let starts = (0..slides.len()).map(|i| i / per_page).collect();
+        (starts, slides.len().div_ceil(per_page))
+    };
+    let dests: Vec<_> = (0..slides.len())
+        .map(|i| {
+            let t = tile(layout, i % per_page, slide_size, page_size);
+            XyzDestination::new(first_page[i], Point::from_xy(t.tx(), t.ty()))
         })
         .collect();
-    for chunk in slides.chunks(per_page) {
-        let mut page = doc.start_page_with(
-            PageSettings::from_wh(pw, ph).ok_or_else(|| bad("Invalid page size"))?,
-        );
+    let index: HashMap<_, _> = slides
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.slide_id, i))
+        .collect();
+    let runs = section_runs(deck, &slides);
+    let mut outline = Outline::new();
+    for (section, range) in &runs {
+        let nodes = range
+            .clone()
+            .map(|i| OutlineNode::new(slide_title(slides[i]), dests[i].clone()));
+        match section {
+            Some(s) => {
+                let name = Some(s.name.trim()).filter(|n| !n.is_empty());
+                let name = name.unwrap_or("Untitled Section").to_owned();
+                let mut node = OutlineNode::new(name, dests[range.start].clone());
+                nodes.for_each(|n| node.push_child(n));
+                outline.push_child(node);
+            }
+            None => nodes.for_each(|n| outline.push_child(n)),
+        }
+    }
+    // PDF 2.0 keeps document properties in XMP alone, since its info dictionary is deprecated;
+    // PDF 1.7 would also repeat them there and role-map `/Title` in the structure tree.
+    let configuration = ConfigurationBuilder::new()
+        .with_version(PdfVersion::Pdf20)
+        .finish()
+        .map_err(|e| bad(format!("{e:?}")))?;
+    let mut doc = Document::new_with(SerializeSettings {
+        configuration,
+        compress_content_streams: compress,
+        ..Default::default()
+    });
+    doc.set_metadata(metadata(deck));
+    doc.set_outline(outline);
+    let mut groups: Vec<Vec<Node>> = Vec::with_capacity(slides.len());
+    for (c, chunk) in slides.chunks(per_page).enumerate() {
+        let mut page = doc.start_page_with(settings()?);
         let mut surface = page.surface();
         let mut links = Vec::new();
         for (slot, slide) in chunk.iter().enumerate() {
+            let i = c * per_page + slot;
             let id = slide.slide_id;
-            let number = slide.index + 1;
-            let title = slide
-                .title
-                .clone()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| format!("Slide {number}"));
-            outline.push_child(OutlineNode::new(title, targets[&id].clone()));
             let inherit = deck.slide_resolved(id)?.slide;
             let shapes = deck.shapes(id)?;
-            fonts.record_families(&inherit, &shapes);
             let scene = SlideScene::from_parts(deck, id, &mut fonts.system, &inherit, &shapes)?;
-            let tx = tile(layout, slot, w, h);
+            fonts.learn_deck_faces();
+            fonts.record_families(&inherit, &shapes);
+            let roles = roles(&scene, &shapes, &slide_title(slide));
+            let mut nodes = Vec::new();
+            let tx = tile(layout, slot, slide_size, page_size);
             let frame = rect([0., 0., w, h]).ok_or_else(|| bad("Invalid slide dimensions"))?;
             surface.push_transform(&tx);
             surface.push_clip_path(&frame, &FillRule::NonZero);
-            let result = replay(&mut surface, &scene, deck, &mut fonts, &mut images);
+            let result = replay(
+                &mut surface,
+                &scene,
+                deck,
+                &mut fonts,
+                &mut images,
+                &roles,
+                &mut nodes,
+            );
             surface.pop();
             if layout != PdfLayout::Deck {
-                surface.set_fill(None);
-                surface.set_stroke(Some(Stroke {
-                    paint: rgb::Color::new(146, 155, 169).into(),
-                    width: 0.7 / tx.sx(),
-                    ..Default::default()
-                }));
-                surface.draw_path(&frame);
+                artifact(&mut surface, |s| {
+                    s.set_fill(None);
+                    s.set_stroke(Some(Stroke {
+                        paint: rgb::Color::new(146, 155, 169).into(),
+                        width: 0.7 / tx.sx(),
+                        ..Default::default()
+                    }));
+                    s.draw_path(&frame);
+                });
             }
             surface.pop();
             result?;
-            if layout == PdfLayout::Notes {
-                if let Some(notes) = deck.notes(id)? {
-                    fonts.label(
-                        &mut surface,
-                        &plain(&notes.body),
-                        [32., 404., 548., 356.],
-                        12.,
-                    )?;
+            match layout {
+                PdfLayout::Deck => {}
+                PdfLayout::Notes => {
+                    let (lines, pages) = &notes[i];
+                    let (range, offset) = &pages[0];
+                    let origin = [notes_box[0], notes_box[1]];
+                    let lines = &lines[range.clone()];
+                    fonts.draw_notes(&mut surface, lines, origin, *offset, &mut nodes)?;
                 }
-            } else if per_page > 1 {
-                fonts.label(
-                    &mut surface,
-                    &number.to_string(),
-                    [tx.tx(), tx.ty() + h * tx.sy() + 3., 100., 16.],
-                    10.,
-                )?;
+                _ => {
+                    if layout == PdfLayout::Handout3 {
+                        artifact(&mut surface, |s| note_rules(s, slot, page_size));
+                    }
+                    let number = (slide.index + 1).to_string();
+                    let at = [tx.tx(), tx.ty() + h * tx.sy() + 3., 100., 16.];
+                    artifact(&mut surface, |s| fonts.label(s, &number, at, 10.))?;
+                }
             }
             for link in scene.links {
+                let dest = |k: usize| Target::Destination(Destination::Xyz(dests[k].clone()));
                 let target = match link.target {
                     HyperlinkAction::External(url) => {
                         Target::Action(Action::Link(LinkAction::new(url)))
                     }
                     HyperlinkAction::SlideJump {
                         target_slide_id, ..
-                    } => {
-                        let Some(dest) = targets.get(&target_slide_id) else {
-                            continue;
-                        };
-                        Target::Destination(Destination::Xyz(dest.clone()))
-                    }
-                    HyperlinkAction::Builtin(_) => continue,
+                    } => match index.get(&target_slide_id) {
+                        Some(&k) => dest(k),
+                        None => continue,
+                    },
+                    HyperlinkAction::Builtin(action) => match show_jump(&action, i, slides.len()) {
+                        Some(k) => dest(k),
+                        None => continue,
+                    },
                 };
                 let [x, y, w, h] = link.rect_pt;
                 if let Some(bounds) = Rect::from_xywh(x, y, w, h)
@@ -876,21 +1469,56 @@ pub fn export_pdf(
                     links.push(LinkAnnotation::new(bounds, target));
                 }
             }
+            groups.push(nodes);
         }
         drop(surface);
         for link in links {
             page.add_annotation(link.into());
         }
+        page.finish();
+        // Notes too long for the notes page continue on pages of their own.
+        if layout == PdfLayout::Notes {
+            let (lines, pages) = &notes[c];
+            for (range, offset) in &pages[1..] {
+                let mut page = doc.start_page_with(settings()?);
+                let mut surface = page.surface();
+                let nodes = groups.last_mut().expect("slide group");
+                let lines = &lines[range.clone()];
+                fonts.draw_notes(&mut surface, lines, [32., 40.], *offset, nodes)?;
+            }
+        }
     }
-    doc.set_outline(outline);
+    let mut groups = groups
+        .into_iter()
+        .map(|nodes| Node::from(TagGroup::with_children(tagging::Tag::Section, nodes)));
+    let mut tree = TagTree::new();
+    for (section, range) in &runs {
+        let slides: Vec<_> = groups.by_ref().take(range.len()).collect();
+        if section.is_some() {
+            tree.push(TagGroup::with_children(tagging::Tag::Part, slides));
+        } else {
+            slides.into_iter().for_each(|s| tree.push(s));
+        }
+    }
+    doc.set_tag_tree(tree);
     let bytes = doc.finish().map_err(bad)?;
+    Ok((bytes, pages, fonts.substituted.into_iter().collect()))
+}
+
+pub fn export_pdf(
+    deck: &PptxDeck,
+    output: &Path,
+    options: &ExportOptions,
+) -> Result<PdfExportResult> {
+    check_target(output, options.overwrite)?;
+    let (bytes, pages, substituted_fonts) = render_pdf(deck, options, true)?;
     write_atomic(output, &bytes, options.overwrite)?;
     Ok(PdfExportResult {
         output_path: output.into(),
-        pages: slides.len().div_ceil(per_page),
+        pages,
         bytes: bytes.len(),
-        layout,
-        substituted_fonts: fonts.substituted.into_iter().collect(),
+        layout: options.layout,
+        substituted_fonts,
     })
 }
 
@@ -1003,6 +1631,51 @@ fn publish_batch(
     Ok(())
 }
 
+/// Stage a file for each path with `write`, then publish them together, restoring the
+/// originals if any fails. The paths share a directory, made when `create_dir` allows.
+pub(super) fn write_batch(
+    files: &[PathBuf],
+    overwrite: bool,
+    create_dir: bool,
+    mut write: impl FnMut(usize, &mut NamedTempFile) -> Result<()>,
+) -> Result<()> {
+    // Numbered paths are unique by construction. Existing hard links may alias.
+    let mut identities = HashSet::new();
+    let mut existing = Vec::new();
+    for path in files {
+        let exists = check_target(path, overwrite)?;
+        if exists && !identities.insert(same_file::Handle::from_path(path)?) {
+            return Err(bad("Duplicate output destination"));
+        }
+        existing.push(exists);
+    }
+    drop(identities);
+    let dir = parent(&files[0]);
+    let create_dir = create_dir && !dir.try_exists()?;
+    if create_dir {
+        fs::create_dir_all(dir)?;
+    }
+    let stage = || {
+        let mut staged = Vec::new();
+        for i in 0..files.len() {
+            let mut tmp = NamedTempFile::new_in(dir)?;
+            write(i, &mut tmp)?;
+            staged.push(tmp);
+        }
+        let backups = files
+            .iter()
+            .zip(existing)
+            .map(|(path, exists)| exists.then(|| backup(path)).transpose())
+            .collect::<Result<_>>()?;
+        publish_batch(files, staged, backups)
+    };
+    let result = stage();
+    if result.is_err() && create_dir {
+        let _ = fs::remove_dir(dir);
+    }
+    result
+}
+
 pub fn export_pngs(
     deck: &PptxDeck,
     output_dir: &Path,
@@ -1032,50 +1705,21 @@ pub fn export_pngs(
         && output_dir
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("png"));
-    let files: Vec<_> = (1..=slides.len())
-        .map(|n| {
+    // Directory exports keep each slide's deck number, also when hidden slides are skipped.
+    let files: Vec<_> = slides
+        .iter()
+        .map(|slide| {
             if single {
                 output_dir.to_owned()
             } else {
-                output_dir.join(format!("slide-{n:03}.png"))
+                output_dir.join(format!("slide-{:03}.png", slide.index + 1))
             }
         })
         .collect();
-    // Numbered paths are unique by construction. Existing hard links may alias.
-    let mut identities = HashSet::new();
-    let mut existing = Vec::new();
-    for path in &files {
-        let exists = check_target(path, options.overwrite)?;
-        if exists && !identities.insert(same_file::Handle::from_path(path)?) {
-            return Err(bad("Duplicate PNG destination"));
-        }
-        existing.push(exists);
-    }
-    drop(identities);
-    let dir = parent(&files[0]);
-    let create_dir = !single && !dir.try_exists()?;
-    if create_dir {
-        fs::create_dir_all(dir)?;
-    }
-    let result = (|| {
-        let mut raster = Raster::new(deck);
-        let mut staged = Vec::new();
-        for slide in slides {
-            let mut tmp = NamedTempFile::new_in(dir)?;
-            raster.encode(&mut tmp, slide.slide_id, width_px, height_px, rows)?;
-            staged.push(tmp);
-        }
-        let backups = files
-            .iter()
-            .zip(existing)
-            .map(|(path, exists)| exists.then(|| backup(path)).transpose())
-            .collect::<Result<_>>()?;
-        publish_batch(&files, staged, backups)
-    })();
-    if result.is_err() && create_dir {
-        let _ = fs::remove_dir(dir);
-    }
-    result?;
+    let mut raster = Raster::new(deck);
+    write_batch(&files, options.overwrite, !single, |i, tmp| {
+        raster.encode(tmp, slides[i].slide_id, width_px, height_px, rows)
+    })?;
     Ok(PngExportResult {
         files,
         dpi,
@@ -1216,5 +1860,29 @@ fn streaming_bands_match_single_frame() -> anyhow::Result<()> {
     let banded = encode(13)?;
     assert_eq!(banded.dimensions(), reference.dimensions());
     assert!(reference.pixels().eq(banded.pixels()));
+    Ok(())
+}
+
+#[test]
+fn three_slide_handouts_rule_note_lines_beside_each_slide() -> anyhow::Result<()> {
+    let deck = PptxDeck::open("tests/fixtures/deck_kr.pptx")?;
+    let options = ExportOptions {
+        layout: PdfLayout::Handout3,
+        ..Default::default()
+    };
+    let (bytes, pages, _) = render_pdf(&deck, &options, false)?;
+    assert_eq!(pages, deck.slides().len().div_ceil(3));
+    // Six light 0.5 pt rules beside each slide, in the right half of the page.
+    let pdf = String::from_utf8_lossy(&bytes);
+    let rules: Vec<_> = pdf
+        .match_indices("0.7058824 0.7294118 0.76862746 RG 0.5 w ")
+        .map(|(at, head)| {
+            let ops = &pdf[at + head.len()..];
+            let ops = &ops[..ops.find("\nS").unwrap()];
+            let left: f32 = ops.split(' ').next().unwrap().parse().unwrap();
+            (ops.matches(" m ").count(), left > 612. / 2.)
+        })
+        .collect();
+    assert_eq!(rules, vec![(6, true); deck.slides().len()]);
     Ok(())
 }
