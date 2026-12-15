@@ -481,17 +481,23 @@ fn export_options_and_html_svg_dispatch() {
         json!({"format":"pdf","output_path":"x.pdf","paper_size":"a3"})
     )
     .is_err());
-    // Both formats pass validation and reach their exporters.
-    for (format, output) in [("html", "deck.html"), ("svg", "svg")] {
-        match exec(
-            root,
-            "export",
-            json!({"format":format,"output_path":output}),
-        ) {
-            Ok(v) => assert!(v.is_object()),
-            Err(e) => assert!(e.to_string().contains("not available yet"), "{format}: {e}"),
-        }
-    }
+    // Both formats pass validation and produce real self-contained output.
+    let html_res = exec(
+        root,
+        "export",
+        json!({"format":"html","output_path":"deck.html"}),
+    )
+    .expect("html export");
+    assert!(html_res["slides"].as_u64().unwrap_or(0) >= 1);
+    let html = fs::read_to_string(root.join("deck.html")).unwrap();
+    assert!(html.to_ascii_lowercase().contains("<!doctype html>") && html.contains("<svg"));
+
+    let svg_res =
+        exec(root, "export", json!({"format":"svg","output_path":"svg"})).expect("svg export");
+    let svg_files = svg_res["files"].as_array().unwrap();
+    assert!(!svg_files.is_empty());
+    let first_svg = fs::read_to_string(svg_files[0].as_str().unwrap()).unwrap();
+    assert!(first_svg.contains("<svg"));
 }
 
 /// A deck whose slide holds SmartArt (10), an OLE object (11) and ink (12).
