@@ -157,7 +157,7 @@ pub struct ExportDialogState {
     pub layout: PdfLayout,
     pub dpi: u32,
     /// Index into the export dialog's format list:
-    /// 0 = PDF, 1 = PNG, 2 = Markdown, 3 = HTML, 4 = SVG, 5 = Print.
+    /// 0 = PDF, 1 = PNG, 2 = Markdown, 3 = Print, 4 = HTML, 5 = SVG.
     pub format_idx: usize,
     pub output_path: String,
     pub overwrite: bool,

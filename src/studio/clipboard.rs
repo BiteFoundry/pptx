@@ -174,9 +174,6 @@ thread_local! {
     static REPEAT: RefCell<Option<Repeat>> = const { RefCell::new(None) };
 }
 
-/// Opening another deck keeps the clipboard: its snapshots paste into the new deck.
-pub(super) fn clear_clipboard() {}
-
 fn slide_key(deck: &PptxDeck, slide_id: u32) -> Option<Vec<u8>> {
     let part = &deck
         .slides()

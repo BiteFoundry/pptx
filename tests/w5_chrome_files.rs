@@ -158,7 +158,7 @@ fn text_box(app: &mut StudioApp, text: &str) -> u32 {
 fn contextual_tabs_and_keytips_fit_compact_and_wide_frames() -> Result<()> {
     for area in [Rect::new(0, 0, 100, 30), Rect::new(0, 0, 180, 48)] {
         let mut app = StudioApp::blank(false, false)?;
-        app.perform_action(ActionId::InsertTable);
+        pptx_cli::studio::popovers::table_grid_insert(&mut app, 3, 3)?;
         app.sync_focus_context();
         assert_eq!(app.ui.focus_context, FocusContext::Table);
         let plain = render(&mut app, area);
