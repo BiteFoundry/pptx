@@ -12,7 +12,11 @@ use bitefoundry_pptx::{
     *,
 };
 use cosmic_text::{fontdb, FontSystem, LayoutGlyph};
-use std::{collections::HashMap, ops::Range, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    ops::Range,
+    sync::Arc,
+};
 
 /// [a, b, c, d, tx, ty] maps (x,y) to (ax+cy+tx, bx+dy+ty).
 pub type SceneAffine = [f32; 6];
@@ -197,6 +201,8 @@ pub struct SlideScene {
     pub overflows: Vec<TextOverflowInfo>,
     /// The ops of each top-level slide shape, for build steps in the slideshow.
     pub shape_op_ranges: HashMap<u32, Range<usize>>,
+    /// Shapes with `p:cNvPr/@hidden`: no ops, an empty op range and no hit bounds.
+    pub hidden_shapes: BTreeSet<u32>,
 }
 
 pub(super) fn pt(v: i64) -> f32 {
@@ -310,6 +316,9 @@ impl SlideScene {
                     continue;
                 };
                 let Some(id) = nv.num("id") else { continue };
+                if nv.flag("hidden") == Some(true) {
+                    b.scene.hidden_shapes.insert(id);
+                }
                 if let Some(list) = el
                     .p("txBody")
                     .and_then(|t| t.a("lstStyle"))
@@ -370,6 +379,9 @@ impl SlideScene {
         shape: &ShapeNode,
     ) -> Result<bool> {
         let id = shape.id;
+        if self.hidden_shapes.contains(&id) {
+            return Ok(false);
+        }
         let plain = matches!(&shape.kind, ShapeKind::Shape { text, .. }
             if !text.as_ref().is_some_and(|t| t.props.autofit == Some(AutofitMode::Shape)));
         let mut hits = self
@@ -435,6 +447,166 @@ impl SlideScene {
         self.overflows.splice(at..at, new.overflows);
         Ok(true)
     }
+
+    /// A slide master or layout drawn alone for the master view: a layout over
+    /// its master's decorations, with its own placeholders visible and selectable.
+    pub fn build_part_no_fonts(
+        deck: &PptxDeck,
+        part_path: &str,
+        fonts: &mut FontSystem,
+    ) -> Result<Self> {
+        let (shapes, inherit) = read_part_shapes(deck, part_path)?;
+        let size = &deck.summary().slide_size;
+        let mut b = Builder {
+            scene: Self {
+                width_pt: pt(size.cx_emu),
+                height_pt: pt(size.cy_emu),
+                hidden_shapes: hidden_shape_ids(deck, part_path),
+                ..Self::default()
+            },
+            fonts,
+            inherit: &inherit,
+            deck,
+            styles: None,
+            lists: HashMap::new(),
+            clicks: HashMap::new(),
+            is_master_decor: true,
+        };
+        b.background();
+        let master = inherit.master_part.as_deref().filter(|m| *m != part_path);
+        if let Some(master) = master.filter(|_| inherit.visibility.show_master_sp) {
+            for shape in read_part_shapes(deck, master)?.0 {
+                if shape.placeholder.is_none() {
+                    b.shape(&shape, Affine2D::identity(), master);
+                }
+            }
+        }
+        b.is_master_decor = false;
+        for shape in &shapes {
+            if let (Some(ph), Some(t)) =
+                (&shape.placeholder, shape.raw_xfrm.or(shape.effective_xfrm))
+            {
+                b.scene.placeholder_guides.push(PlaceholderGuide {
+                    kind: ph.kind.clone(),
+                    idx: ph.idx,
+                    rect_pt: [t.off_x, t.off_y, t.ext_cx, t.ext_cy].map(pt),
+                });
+            }
+            let start = b.scene.ops.len();
+            b.shape(shape, Affine2D::identity(), part_path);
+            b.scene
+                .shape_op_ranges
+                .insert(shape.id, start..b.scene.ops.len());
+        }
+        Ok(b.scene)
+    }
+}
+
+/// The ids of shapes in `part_path` with `p:cNvPr/@hidden`; empty, without
+/// parsing, for a part that never says "hidden".
+pub fn hidden_shape_ids(deck: &PptxDeck, part_path: &str) -> BTreeSet<u32> {
+    let mut ids = BTreeSet::new();
+    let Ok(bytes) = deck.read_part_cached(part_path) else {
+        return ids;
+    };
+    let Some(root) = slide_xml(&bytes)
+        .ok()
+        .filter(|x| x.contains("hidden"))
+        .and_then(|x| xml_util::parse(x).ok())
+    else {
+        return ids;
+    };
+    let mut nodes = vec![&root];
+    while let Some(el) = nodes.pop() {
+        nodes.extend(&el.children);
+        if let Some(nv) = el.children.iter().find_map(|c| c.p("cNvPr")) {
+            if let (Some(id), Some(true)) = (nv.num("id"), nv.flag("hidden")) {
+                ids.insert(id);
+            }
+        }
+    }
+    ids
+}
+
+/// The shapes of a slide master or layout, placeholders included, with an
+/// inheritance resolved against its own chain: the layout over its master.
+pub(crate) fn read_part_shapes(
+    deck: &PptxDeck,
+    part_path: &str,
+) -> Result<(Vec<ShapeNode>, Inheritance)> {
+    let layout = deck.layouts().iter().find(|l| l.part_path == part_path);
+    let master_part = layout.map_or(part_path, |l| l.master_part.as_str());
+    let load = |part: &str| -> Result<xml_util::Element> {
+        xml_util::parse(slide_xml(&deck.read_part_cached(part)?)?)
+    };
+    let root = load(part_path)?;
+    let master_root = layout.map(|_| load(master_part)).transpose()?;
+    let master = master_root.as_ref().unwrap_or(&root);
+    let w = WorkingParts::new(deck.package());
+    let theme_part = deck
+        .masters()
+        .iter()
+        .find(|m| m.part_path == master_part)
+        .and_then(|m| m.theme_part.clone());
+    let theme = match &theme_part {
+        Some(t) => theme::Theme::parse(&w.read_utf8(t)?)?,
+        None => theme::Theme::default(),
+    };
+    let master_map = theme::color_map(master, &ColorMap::new(), &ColorMap::new());
+    let color_map = theme::color_map(&root, &master_map, &master_map);
+    // A slide on this master carries the deck's text defaults over its other style.
+    let on_master = deck.slides().iter().find(|s| {
+        let layout = s.layout_part.as_deref();
+        deck.layouts()
+            .iter()
+            .any(|l| Some(l.part_path.as_str()) == layout && l.master_part == master_part)
+    });
+    let default_style = match on_master {
+        Some(s) => deck.slide_resolved(s.slide_id)?.slide.default_style,
+        None => {
+            let mut base = TextStyleCascade::default();
+            if let Some(other) = master.p("txStyles").and_then(|s| s.p("otherStyle")) {
+                base.apply_list(other);
+            }
+            base
+        }
+    };
+    let background = [(&root, part_path), (master, master_part)]
+        .into_iter()
+        .find_map(|(node, part)| {
+            let bg = node.p("cSld")?.p("bg")?;
+            Some(Background {
+                part_path: part.into(),
+                xml_span: bg.span,
+                style_index: bg.p("bgRef").and_then(|r| r.num("idx")),
+                color: None,
+                effective_color: None,
+                xml: String::new(),
+            })
+        });
+    let inherit = Inheritance {
+        part_path: part_path.into(),
+        layout_part: None,
+        master_part: Some(master_part.into()),
+        theme_part,
+        theme,
+        color_map,
+        visibility: SlideVisibility {
+            show_master_sp: root.flag("showMasterSp").unwrap_or(true),
+            show_layout_sp: true,
+        },
+        background,
+        placeholders: layout.map(|l| l.placeholders.clone()).unwrap_or_default(),
+        default_style,
+        ..Inheritance::default()
+    };
+    let slide_ids: BTreeMap<String, u32> = deck
+        .slides()
+        .iter()
+        .map(|s| (s.part_path.clone(), s.slide_id))
+        .collect();
+    let shapes = shapes::read_shapes(&w, part_path, &inherit, &slide_ids)?;
+    Ok((shapes, inherit))
 }
 
 fn slide_xml(bytes: &[u8]) -> Result<&str> {
@@ -443,7 +615,7 @@ fn slide_xml(bytes: &[u8]) -> Result<&str> {
 
 /// Shape actions and text-box list overrides, which only the slide XML holds.
 fn has_overrides(xml: &str) -> bool {
-    xml.contains("hlinkClick") || xml.contains("lstStyle")
+    xml.contains("hlinkClick") || xml.contains("lstStyle") || xml.contains("hidden")
 }
 
 pub(super) struct Builder<'a> {
@@ -957,6 +1129,9 @@ impl Builder<'_> {
         let local = Affine2D::from_shape_xfrm(&x);
         let transform = matrix(local.then(&parent));
         let id = node.id;
+        if owner == self.inherit.part_path && self.scene.hidden_shapes.contains(&id) {
+            return;
+        }
         let own = !self.is_master_decor;
         if own {
             if let Some(target) = self.clicks.remove(&id) {
@@ -1455,5 +1630,42 @@ pub(super) mod tests {
         let (shapes, inherit) = d.shapes_with_inheritance(256).unwrap();
         let s = shapes.iter().find(|s| s.id == 4).unwrap();
         assert!(!scene.rebuild_shape(&d, &mut fonts, &inherit, s).unwrap());
+    }
+
+    #[test]
+    fn hidden_shapes_draw_nothing_and_take_no_hits() {
+        let mut fonts = FontSystem::new();
+        let hidden = sp(2, 0, "", "<a:bodyPr/>", "Hidden")
+            .replace(r#"name="Shape 2""#, r#"name="Shape 2" hidden="1""#);
+        let d = deck(
+            &(hidden + &sp(3, 4572000, "", "<a:bodyPr/>", "Shown")),
+            |_| {},
+        );
+        let scene = SlideScene::build(&d, 256, &mut fonts).unwrap();
+        assert_eq!(scene.hidden_shapes, BTreeSet::from([2]));
+        assert_eq!(
+            hidden_shape_ids(&d, "ppt/slides/slide1.xml"),
+            scene.hidden_shapes
+        );
+        assert!(scene.shape_op_ranges[&2].is_empty());
+        assert!(!scene.shape_op_ranges[&3].is_empty());
+        assert!(scene.hit_bounds.iter().all(|h| h.shape_id != 2));
+        assert!(scene.hit_bounds.iter().any(|h| h.shape_id == 3));
+    }
+
+    #[test]
+    fn master_and_layout_parts_build_with_their_placeholders() {
+        let mut fonts = FontSystem::new();
+        let d = PptxDeck::blank().unwrap();
+        let layout = &d.layouts()[0];
+        for part in [&layout.master_part, &layout.part_path] {
+            let scene = SlideScene::build_part_no_fonts(&d, part, &mut fonts).unwrap();
+            let (shapes, _) = read_part_shapes(&d, part).unwrap();
+            assert!(!scene.placeholder_guides.is_empty(), "{part}");
+            assert!(scene.width_pt > 0. && !scene.ops.is_empty(), "{part}");
+            for s in &shapes {
+                assert!(scene.shape_op_ranges.contains_key(&s.id), "{part} {}", s.id);
+            }
+        }
     }
 }

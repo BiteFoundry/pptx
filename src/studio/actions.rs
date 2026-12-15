@@ -6,7 +6,10 @@ pub enum RibbonTabId {
     #[default]
     Home,
     Insert,
+    Draw,
     Design,
+    Transitions,
+    Animations,
     SlideShow,
     Review,
     View,
@@ -17,27 +20,32 @@ pub enum RibbonTabId {
     TableLayout,
     ChartDesign,
     ChartFormat,
+    SlideMaster,
 }
 
 impl RibbonTabId {
     /// The standard tabs, always shown in this order.
-    pub const ALL: [Self; 7] = Self::STANDARD;
-    pub const STANDARD: [Self; 7] = [
+    pub const ALL: [Self; 10] = Self::STANDARD;
+    pub const STANDARD: [Self; 10] = [
         Self::File,
         Self::Home,
         Self::Insert,
+        Self::Draw,
         Self::Design,
+        Self::Transitions,
+        Self::Animations,
         Self::SlideShow,
         Self::Review,
         Self::View,
     ];
-    pub const CONTEXTUAL: [Self; 6] = [
+    pub const CONTEXTUAL: [Self; 7] = [
         Self::ShapeFormat,
         Self::PictureFormat,
         Self::TableDesign,
         Self::TableLayout,
         Self::ChartDesign,
         Self::ChartFormat,
+        Self::SlideMaster,
     ];
     pub const COUNT: usize = Self::STANDARD.len() + Self::CONTEXTUAL.len();
 
@@ -50,7 +58,10 @@ impl RibbonTabId {
             Self::File => ("File", "파일"),
             Self::Home => ("Home", "홈"),
             Self::Insert => ("Insert", "삽입"),
+            Self::Draw => ("Draw", "그리기"),
             Self::Design => ("Design", "디자인"),
+            Self::Transitions => ("Transitions", "전환"),
+            Self::Animations => ("Animations", "애니메이션"),
             Self::SlideShow => ("Slide Show", "슬라이드 쇼"),
             Self::Review => ("Review", "검토"),
             Self::View => ("View", "보기"),
@@ -60,6 +71,7 @@ impl RibbonTabId {
             Self::TableLayout => ("Layout", "레이아웃"),
             Self::ChartDesign => ("Chart Design", "차트 디자인"),
             Self::ChartFormat => ("Format", "서식"),
+            Self::SlideMaster => ("Slide Master", "슬라이드 마스터"),
         };
         if ko {
             kr
@@ -74,7 +86,10 @@ impl RibbonTabId {
             Self::File => "F",
             Self::Home => "H",
             Self::Insert => "N",
+            Self::Draw => "JI",
             Self::Design => "G",
+            Self::Transitions => "K",
+            Self::Animations => "A",
             Self::SlideShow => "S",
             Self::Review => "R",
             Self::View => "W",
@@ -84,6 +99,7 @@ impl RibbonTabId {
             Self::TableLayout => "JL",
             Self::ChartDesign => "JC",
             Self::ChartFormat => "JA",
+            Self::SlideMaster => "M",
         }
     }
 
@@ -104,6 +120,8 @@ pub enum FocusContext {
     Picture,
     Table,
     Chart,
+    /// The master view, whatever is selected in it.
+    SlideMaster,
 }
 
 impl FocusContext {
@@ -115,6 +133,7 @@ impl FocusContext {
             Self::Picture => &[PictureFormat],
             Self::Table => &[TableDesign, TableLayout],
             Self::Chart => &[ChartDesign, ChartFormat],
+            Self::SlideMaster => &[SlideMaster],
         }
     }
 }
@@ -333,6 +352,74 @@ actions! {
         ToggleKeyTips, "Key tips", "키 팁", "F9";
         ToggleIme, "Toggle Hangul IME", "한글 입력 전환", "Shift+Space";
     }
+    View {
+        ViewNormal, "Normal", "기본", "";
+        ViewSlideSorter, "Slide sorter", "여러 슬라이드", "";
+        ViewSlideMaster, "Slide master", "슬라이드 마스터", "";
+        ViewFocus, "Focus", "집중 모드", "";
+        ToggleRulers, "Rulers", "눈금자", "";
+        ToggleGridlines, "Gridlines", "눈금선", "";
+        ToggleGuides, "Guides", "안내선", "";
+        ToggleSelectionPane, "Selection pane", "선택 창", "Alt+F10";
+        OpenThemePicker, "App theme", "앱 테마", "";
+        OpenPreferences, "Preferences", "환경설정", "";
+        ToggleMouseCapture, "Mouse capture", "마우스 캡처", "";
+    }
+    SlideMaster {
+        CloseMasterView, "Close master", "마스터 닫기", "";
+        MasterEditBackground, "Background", "배경", "";
+        MasterRenameLayout, "Rename", "이름 바꾸기", "";
+        MasterInsertPlaceholder, "Placeholder", "개체 틀", "";
+        MasterInsertShape, "Shape", "도형", "";
+    }
+    Home {
+        AddSection, "Add section", "구역 추가", "";
+        RenameSection, "Rename section", "구역 이름 바꾸기", "";
+        DeleteSection, "Remove section", "구역 제거", "";
+        ToggleSectionCollapse, "Collapse section", "구역 접기/펼치기", "";
+    }
+    Draw {
+        DrawSelect, "Select", "선택", "";
+        DrawPen, "Pen", "펜", "";
+        DrawHighlighter, "Highlighter", "형광펜", "";
+        DrawEraser, "Eraser", "지우개", "";
+        DrawColor, "Ink color", "잉크 색", "";
+    }
+    Transitions {
+        ToggleTransitionsDrawer, "Transitions", "전환", "";
+        TransitionNone, "None", "없음", "";
+        TransitionFade, "Fade", "밝기 변화", "";
+        TransitionPush, "Push", "밀어내기", "";
+        TransitionWipe, "Wipe", "닦아내기", "";
+        TransitionMorph, "Morph", "모핑", "";
+        TransitionApplyAll, "Apply to all", "모두 적용", "";
+    }
+    Animations {
+        ToggleAnimationsDrawer, "Animations", "애니메이션", "";
+        AddAnimation, "Add animation", "애니메이션 추가", "";
+        AnimMoveUp, "Move earlier", "앞으로 이동", "";
+        AnimMoveDown, "Move later", "뒤로 이동", "";
+        AnimDelete, "Remove", "제거", "";
+    }
+    File {
+        MergeDeck, "Merge deck", "덱 병합", "";
+    }
+    Review {
+        DiffDeck, "Compare deck", "덱 비교", "";
+    }
+    File {
+        SplitDeck, "Split deck", "덱 분할", "";
+    }
+    Design {
+        EditThemeVariant, "Theme colors & fonts", "테마 색/글꼴", "";
+    }
+    Insert {
+        InsertMedia, "Audio / Video", "오디오/비디오", "";
+    }
+    SlideShow {
+        ManageCustomShows, "Custom shows", "사용자 지정 쇼", "";
+        PlayCustomShow, "Play custom show", "사용자 지정 쇼 재생", "";
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -375,6 +462,8 @@ pub const RIBBON_GROUPS: [&[RibbonGroup]; RibbonTabId::COUNT] = [
             ImportMarkdown,
             FillTemplate
         ),
+        group!("Decks", "덱", MergeDeck, SplitDeck),
+        group!("Options", "옵션", OpenThemePicker, OpenPreferences),
     ],
     &[
         group!("Slides", "슬라이드", NewSlide, LayoutGallery),
@@ -454,6 +543,19 @@ pub const RIBBON_GROUPS: [&[RibbonGroup]; RibbonTabId::COUNT] = [
             OpenHyperlink,
             HeaderFooter
         ),
+        group!("Media", "미디어", InsertMedia),
+    ],
+    // Draw
+    &[
+        group!(
+            "Tools",
+            "도구",
+            DrawSelect,
+            DrawPen,
+            DrawHighlighter,
+            DrawEraser
+        ),
+        group!("Ink", "잉크", DrawColor),
     ],
     &[
         group!("Design", "디자인", ThemeGallery, LayoutGallery),
@@ -465,22 +567,59 @@ pub const RIBBON_GROUPS: [&[RibbonGroup]; RibbonTabId::COUNT] = [
             FormatBackground,
             CycleLayout
         ),
+        group!("Variants", "적용", EditThemeVariant),
     ],
-    &[group!(
-        "Slide show",
-        "슬라이드 쇼",
-        PlayFromStart,
-        PlayFromCurrent,
-        TogglePresenterHud
-    )],
-    &[group!(
-        "Review",
-        "검토",
-        ToggleReviewDrawer,
-        ToggleAuditDrawer,
-        QuickAuditToast,
-        EditNotes
-    )],
+    // Transitions
+    &[
+        group!(
+            "Transition to this slide",
+            "이 슬라이드로 전환",
+            TransitionNone,
+            TransitionFade,
+            TransitionPush,
+            TransitionWipe,
+            TransitionMorph
+        ),
+        group!(
+            "Timing",
+            "타이밍",
+            TransitionApplyAll,
+            ToggleTransitionsDrawer
+        ),
+    ],
+    // Animations
+    &[
+        group!(
+            "Animation",
+            "애니메이션",
+            AddAnimation,
+            AnimMoveUp,
+            AnimMoveDown,
+            AnimDelete
+        ),
+        group!("Advanced", "고급", ToggleAnimationsDrawer),
+    ],
+    &[
+        group!(
+            "Slide show",
+            "슬라이드 쇼",
+            PlayFromStart,
+            PlayFromCurrent,
+            TogglePresenterHud
+        ),
+        group!("Custom", "사용자 지정", ManageCustomShows, PlayCustomShow),
+    ],
+    &[
+        group!(
+            "Review",
+            "검토",
+            ToggleReviewDrawer,
+            ToggleAuditDrawer,
+            QuickAuditToast,
+            EditNotes
+        ),
+        group!("Compare", "비교", DiffDeck),
+    ],
     &[
         group!(
             "Panes",
@@ -508,6 +647,30 @@ pub const RIBBON_GROUPS: [&[RibbonGroup]; RibbonTabId::COUNT] = [
             ToggleKeyTips,
             ToggleIme
         ),
+        group!(
+            "Presentation views",
+            "프레젠테이션 보기",
+            ViewNormal,
+            ViewSlideSorter,
+            ViewSlideMaster,
+            ViewFocus
+        ),
+        group!(
+            "Sections",
+            "구역",
+            AddSection,
+            RenameSection,
+            DeleteSection,
+            ToggleSectionCollapse
+        ),
+        group!(
+            "Rulers and guides",
+            "눈금자 및 안내선",
+            ToggleRulers,
+            ToggleGridlines,
+            ToggleGuides
+        ),
+        group!("Window", "창 표시", ToggleSelectionPane, ToggleMouseCapture),
     ],
     // ShapeFormat
     &[
@@ -588,6 +751,18 @@ pub const RIBBON_GROUPS: [&[RibbonGroup]; RibbonTabId::COUNT] = [
         ),
         group!("Size", "크기", EditSizePos),
     ],
+    // SlideMaster
+    &[
+        group!(
+            "Edit master",
+            "마스터 편집",
+            MasterInsertPlaceholder,
+            MasterInsertShape,
+            MasterRenameLayout,
+            MasterEditBackground
+        ),
+        group!("Close", "닫기", CloseMasterView),
+    ],
 ];
 
 pub fn ribbon_groups(tab: RibbonTabId) -> &'static [RibbonGroup] {
@@ -634,19 +809,23 @@ fn ribbon_reuses_palette_entries_across_tabs() {
     assert_eq!(meta(ToggleIme).shortcut, "Shift+Space");
     assert_eq!(meta(ToggleLang).shortcut, "F8");
     for (tab, sizes) in [
-        (File, &[4, 4, 1, 3, 4][..]),
+        (File, &[4, 4, 1, 3, 4, 2, 2][..]),
         (Home, &[2, 6, 2, 4, 5, 4, 3, 4]),
-        (Insert, &[2, 4, 2, 4]),
-        (Design, &[2, 3, 3]),
-        (SlideShow, &[3]),
-        (Review, &[4]),
-        (View, &[5, 3, 4, 4]),
+        (Insert, &[2, 4, 2, 4, 1]),
+        (Draw, &[4, 1]),
+        (Design, &[2, 3, 3, 1]),
+        (Transitions, &[5, 2]),
+        (Animations, &[4, 1]),
+        (SlideShow, &[3, 2]),
+        (Review, &[4, 1]),
+        (View, &[5, 3, 4, 4, 4, 4, 3, 2]),
         (ShapeFormat, &[2, 6, 8, 4, 2]),
         (PictureFormat, &[2, 1, 5, 2]),
         (TableDesign, &[1, 2]),
         (TableLayout, &[4, 2, 1]),
         (ChartDesign, &[1, 1]),
         (ChartFormat, &[2, 4, 1]),
+        (SlideMaster, &[4, 1]),
     ] {
         assert!(ribbon_groups(tab)
             .iter()
@@ -725,7 +904,8 @@ fn contextual_tabs_follow_focus() {
     assert_eq!(FocusContext::Picture.tabs(), &[PictureFormat]);
     assert_eq!(FocusContext::Table.tabs(), &[TableDesign, TableLayout]);
     assert_eq!(FocusContext::Chart.tabs(), &[ChartDesign, ChartFormat]);
-    assert_eq!(RibbonTabId::visible(FocusContext::Table).count(), 9);
+    assert_eq!(FocusContext::SlideMaster.tabs(), &[SlideMaster]);
+    assert_eq!(RibbonTabId::visible(FocusContext::Table).count(), 12);
     let tips: Vec<_> = RibbonTabId::STANDARD
         .into_iter()
         .chain(RibbonTabId::CONTEXTUAL)
@@ -733,6 +913,26 @@ fn contextual_tabs_follow_focus() {
         .collect();
     assert_eq!(
         tips,
-        ["F", "H", "N", "G", "S", "R", "W", "JD", "JP", "JT", "JL", "JC", "JA"]
+        [
+            "F", "H", "N", "JI", "G", "K", "A", "S", "R", "W", "JD", "JP", "JT", "JL", "JC", "JA",
+            "M"
+        ]
     );
+    // Within what one selection shows, no tip repeats or starts another.
+    use FocusContext as C;
+    for context in [
+        C::None,
+        C::Shape,
+        C::Picture,
+        C::Table,
+        C::Chart,
+        C::SlideMaster,
+    ] {
+        let tips: Vec<_> = RibbonTabId::visible(context).map(|t| t.keytip()).collect();
+        for (i, a) in tips.iter().enumerate() {
+            for b in &tips[i + 1..] {
+                assert!(!a.starts_with(b) && !b.starts_with(a), "{a} {b}");
+            }
+        }
+    }
 }

@@ -8,6 +8,7 @@ use bitefoundry_pixel_ui::{
 };
 use bitefoundry_pptx::{CropRect, PptxDeck};
 use cosmic_text::{CacheKey, FontSystem, SwashCache, SwashContent, SwashImage};
+use std::collections::BTreeSet;
 use tiny_skia::{
     FillRule, FilterQuality, GradientStop, LineCap, LineJoin, Mask, Paint, PathBuilder, Pattern,
     Pixmap, Rect, SpreadMode, Stroke, StrokeDash, Transform,
@@ -354,6 +355,38 @@ pub fn render_scene_to_surface(
     surf: &mut PixelSurface<'_>,
     dst_rect_px: [f32; 4],
 ) {
+    let none = BTreeSet::new();
+    render_scene_to_surface_filtered(
+        scene,
+        deck,
+        deck_epoch,
+        media,
+        fonts,
+        swash,
+        surf,
+        dst_rect_px,
+        &none,
+    );
+}
+
+/// [`render_scene_to_surface`] without the top-level shapes in `extra_hidden`,
+/// such as slideshow builds still to come. Each top-level shape balances its own
+/// transform and clip pushes, so the visible runs of ops replay on their own.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Public sink takes caller-owned font, media and surface resources"
+)]
+pub fn render_scene_to_surface_filtered(
+    scene: &SlideScene,
+    deck: &PptxDeck,
+    deck_epoch: u64,
+    media: &mut MediaCache,
+    fonts: &mut FontSystem,
+    swash: &mut SwashCache,
+    surf: &mut PixelSurface<'_>,
+    dst_rect_px: [f32; 4],
+    extra_hidden: &BTreeSet<u32>,
+) {
     if !(scene.width_pt > 0. && scene.height_pt > 0.) {
         return;
     }
@@ -364,10 +397,50 @@ pub fn render_scene_to_surface(
     let tx = Transform::from_row(w / scene.width_pt, 0., 0., h / scene.height_pt, x, y);
     // The pixels a mask filled without anti-aliasing covers.
     let bounds = [x, y, x + w, y + h].map(|v| (v + 0.5).floor() as i32);
-    let clip = Clip::Full.and(bounds, [surf.width(), surf.height()]);
-    render_ops(
-        &scene.ops, deck, deck_epoch, media, fonts, swash, surf, tx, clip, true,
-    );
+    let size = [surf.width(), surf.height()];
+    let clip = || Clip::Full.and(bounds, size);
+    if scene.hidden_shapes.is_empty() && extra_hidden.is_empty() {
+        let ops = &scene.ops;
+        render_ops(
+            ops,
+            deck,
+            deck_epoch,
+            media,
+            fonts,
+            swash,
+            surf,
+            tx,
+            clip(),
+            true,
+        );
+        return;
+    }
+    let mut skip: Vec<_> = (scene.hidden_shapes.iter().chain(extra_hidden))
+        .filter_map(|id| scene.shape_op_ranges.get(id))
+        .filter(|r| !r.is_empty())
+        .cloned()
+        .collect();
+    skip.sort_by_key(|r| r.start);
+    let end = scene.ops.len();
+    let mut at = 0;
+    for r in skip.into_iter().chain(std::iter::once(end..end)) {
+        if r.start > at {
+            let ops = &scene.ops[at..r.start];
+            render_ops(
+                ops,
+                deck,
+                deck_epoch,
+                media,
+                fonts,
+                swash,
+                surf,
+                tx,
+                clip(),
+                true,
+            );
+        }
+        at = at.max(r.end);
+    }
 }
 
 #[expect(
@@ -845,5 +918,35 @@ mod tests {
         }
         let inked = |p: &Pixmap| p.data().chunks(4).any(|p| p[0] < 128);
         assert!(fonts.db().is_empty() || (inked(&full) && inked(&masked)));
+    }
+
+    #[test]
+    fn filtered_render_leaves_out_extra_hidden_shapes() {
+        let mut fonts = FontSystem::new();
+        let boxes = sp(2, 0, "", "<a:bodyPr/>", "") + &sp(3, 4572000, "", "<a:bodyPr/>", "");
+        let d = deck(&boxes, |_| {});
+        let scene = SlideScene::build(&d, 256, &mut fonts).unwrap();
+        let (w, h) = (scene.width_pt as u32, scene.height_pt as u32);
+        let mut render = |hidden: &[u32]| {
+            let mut pix = Pixmap::new(w, h).unwrap();
+            let mut surf = PixelSurface::new(pix.data_mut(), w, h);
+            let (media, swash) = (&mut MediaCache::new(), &mut SwashCache::new());
+            let dst = [0., 0., w as f32, h as f32];
+            let hidden = hidden.iter().copied().collect();
+            render_scene_to_surface_filtered(
+                &scene, &d, 0, media, &mut fonts, swash, &mut surf, dst, &hidden,
+            );
+            pix
+        };
+        // Inside each 144 x 36 pt box at y 36 pt: the first at x 0, the second at x 360.
+        let fill = |p: &Pixmap, x: u32| p.data()[((70 * w + x) * 4) as usize..][..4].to_vec();
+        let all = render(&[]);
+        assert_eq!(
+            (fill(&all, 140), fill(&all, 500)),
+            (vec![0xDD, 0xEE, 0xFF, 255], vec![0xDD, 0xEE, 0xFF, 255])
+        );
+        let some = render(&[2]);
+        assert_ne!(fill(&some, 140), fill(&all, 140));
+        assert_eq!(fill(&some, 500), fill(&all, 500));
     }
 }

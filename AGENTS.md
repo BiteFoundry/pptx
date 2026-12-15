@@ -1,6 +1,6 @@
 # Contributor guide
 
-Describe pptx v0.5.0 as an ISO/IEC 29500 terminal presentation studio for `.pptx` and `.pptm`.
+Describe pptx v0.6.0 as an ISO/IEC 29500 terminal presentation studio for `.pptx` and `.pptm`.
 Keep third-party brands out of titles and descriptions.
 
 - Keep the 37 operations (13 reads and 24 writes) in `src/api/schemas.rs`. Require strict root and nested schemas. Exercise CLI, HTTP, stdio MCP and Streamable HTTP MCP in `tests/app_contract.rs`.

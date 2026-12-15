@@ -538,8 +538,276 @@ pub fn paint_action_icon(surf: &mut PixelSurface<'_>, rect: PxRect, id: ActionId
             path(&[[8, 1], [8, 11]]);
             path(&[[8, 6], [11, 6]]);
         }
+        ViewNormal => {
+            path(&[[1, 2], [11, 2], [11, 10], [1, 10], [1, 2]]);
+            path(&[[4, 2], [4, 10]]);
+        }
+        ViewSlideSorter => {
+            for [a, b] in [[1, 1], [7, 1], [1, 7], [7, 7]] {
+                path(&[[a, b], [a + 4, b], [a + 4, b + 4], [a, b + 4], [a, b]]);
+            }
+        }
+        ViewSlideMaster => {
+            path(&[[3, 1], [11, 1], [11, 7], [9, 7]]);
+            path(&[[1, 3], [9, 3], [9, 9], [1, 9], [1, 3]]);
+            path(&[[1, 11], [9, 11]]);
+        }
+        ViewFocus => {
+            path(&[[1, 4], [1, 1], [4, 1]]);
+            path(&[[8, 1], [11, 1], [11, 4]]);
+            path(&[[11, 8], [11, 11], [8, 11]]);
+            path(&[[4, 11], [1, 11], [1, 8]]);
+        }
+        ToggleRulers => {
+            path(&[[1, 4], [11, 4], [11, 8], [1, 8], [1, 4]]);
+            for x in [3, 5, 7, 9] {
+                path(&[[x, 4], [x, if x == 5 || x == 9 { 7 } else { 6 }]]);
+            }
+        }
+        ToggleGridlines => {
+            path(&[[1, 4], [11, 4]]);
+            path(&[[1, 8], [11, 8]]);
+            path(&[[4, 1], [4, 11]]);
+            path(&[[8, 1], [8, 11]]);
+        }
+        ToggleGuides => {
+            path(&[[6, 0], [6, 12]]);
+            path(&[[0, 6], [12, 6]]);
+            path(&[[2, 2], [4, 2], [4, 4], [2, 4], [2, 2]]);
+        }
+        ToggleSelectionPane => {
+            path(&[[1, 2], [7, 2]]);
+            path(&[[1, 6], [7, 6]]);
+            path(&[[1, 10], [7, 10]]);
+            path(&[[9, 1], [11, 1], [11, 11], [9, 11], [9, 1]]);
+        }
+        OpenThemePicker => {
+            path(&[
+                [4, 1],
+                [8, 1],
+                [11, 4],
+                [11, 8],
+                [8, 11],
+                [4, 11],
+                [1, 8],
+                [1, 4],
+                [4, 1],
+            ]);
+            path(&[[4, 4], [5, 4]]);
+            path(&[[7, 4], [8, 4]]);
+            path(&[[4, 7], [5, 7]]);
+        }
+        OpenPreferences => {
+            path(&[[3, 3], [9, 3], [9, 9], [3, 9], [3, 3]]);
+            path(&[[6, 0], [6, 3]]);
+            path(&[[6, 9], [6, 12]]);
+            path(&[[0, 6], [3, 6]]);
+            path(&[[9, 6], [12, 6]]);
+        }
+        ToggleMouseCapture => {
+            path(&[[3, 3], [6, 1], [9, 3], [9, 9], [6, 11], [3, 9], [3, 3]]);
+            path(&[[6, 1], [6, 5]]);
+            path(&[[3, 5], [9, 5]]);
+        }
+        CloseMasterView => {
+            path(&[[1, 1], [11, 1], [11, 11], [1, 11], [1, 1]]);
+            path(&[[4, 4], [8, 8]]);
+            path(&[[8, 4], [4, 8]]);
+        }
+        MasterEditBackground => {
+            path(&[[1, 1], [11, 1], [11, 11], [1, 11], [1, 1]]);
+            path(&[[1, 7], [7, 1]]);
+            path(&[[5, 11], [11, 5]]);
+        }
+        MasterRenameLayout => {
+            path(&[[1, 4], [8, 4], [8, 8], [1, 8], [1, 4]]);
+            path(&[[10, 2], [10, 10]]);
+            path(&[[9, 2], [11, 2]]);
+            path(&[[9, 10], [11, 10]]);
+        }
+        MasterInsertPlaceholder => {
+            path(&[[1, 3], [1, 1], [3, 1]]);
+            path(&[[9, 1], [11, 1], [11, 3]]);
+            path(&[[11, 9], [11, 11], [9, 11]]);
+            path(&[[3, 11], [1, 11], [1, 9]]);
+            path(&[[5, 1], [7, 1]]);
+            path(&[[5, 11], [7, 11]]);
+        }
+        MasterInsertShape => path(&[[6, 1], [11, 11], [1, 11], [6, 1]]),
+        AddSection | RenameSection | DeleteSection | ToggleSectionCollapse => {
+            path(&[[1, 2], [11, 2]]);
+            match id {
+                AddSection => {
+                    path(&[[1, 6], [6, 6]]);
+                    path(&[[9, 6], [9, 11]]);
+                    path(&[[7, 9], [11, 9]]);
+                }
+                RenameSection => {
+                    path(&[[1, 6], [6, 6]]);
+                    path(&[[6, 11], [6, 9], [10, 5], [12, 7], [8, 11], [6, 11]]);
+                }
+                DeleteSection => {
+                    path(&[[1, 6], [6, 6]]);
+                    path(&[[8, 8], [11, 11]]);
+                    path(&[[11, 8], [8, 11]]);
+                }
+                _ => {
+                    path(&[[3, 5], [6, 8], [9, 5]]);
+                    path(&[[1, 11], [11, 11]]);
+                }
+            }
+        }
+        DrawSelect => path(&[
+            [2, 1],
+            [2, 10],
+            [5, 7],
+            [8, 11],
+            [9, 10],
+            [6, 6],
+            [10, 6],
+            [2, 1],
+        ]),
+        DrawPen => {
+            path(&[[1, 11], [2, 8], [9, 1], [11, 3], [4, 10], [1, 11]]);
+            path(&[[7, 3], [9, 5]]);
+        }
+        DrawHighlighter => {
+            path(&[[1, 11], [5, 11]]);
+            path(&[[3, 9], [3, 6], [8, 1], [11, 4], [6, 9], [3, 9]]);
+        }
+        DrawEraser => {
+            path(&[[1, 7], [5, 3], [10, 8], [6, 12], [1, 7]]);
+            path(&[[3, 5], [8, 10]]);
+            path(&[[8, 12], [12, 12]]);
+        }
+        DrawColor => path(&[[6, 1], [10, 7], [9, 10], [6, 11], [3, 10], [2, 7], [6, 1]]),
+        TransitionNone | TransitionFade | TransitionPush | TransitionWipe => {
+            path(&[[1, 2], [11, 2], [11, 10], [1, 10], [1, 2]]);
+            match id {
+                TransitionNone => path(&[[1, 10], [11, 2]]),
+                TransitionFade => {
+                    path(&[[5, 2], [5, 10]]);
+                    path(&[[8, 2], [8, 10]]);
+                    path(&[[10, 2], [10, 10]]);
+                }
+                TransitionPush => {
+                    path(&[[3, 6], [9, 6]]);
+                    path(&[[7, 4], [9, 6], [7, 8]]);
+                }
+                _ => path(&[[4, 10], [8, 2]]),
+            }
+        }
+        TransitionMorph => {
+            path(&[[1, 6], [3, 3], [6, 6], [9, 9], [11, 6]]);
+            path(&[[1, 6], [3, 9], [6, 6], [9, 3], [11, 6]]);
+        }
+        TransitionApplyAll | ToggleTransitionsDrawer => {
+            path(&[[1, 4], [8, 4], [8, 11], [1, 11], [1, 4]]);
+            path(&[[3, 4], [3, 2], [10, 2], [10, 9], [8, 9]]);
+            if id == TransitionApplyAll {
+                path(&[[3, 8], [4, 9], [6, 6]]);
+            } else {
+                path(&[[3, 7], [6, 7]]);
+            }
+        }
+        ToggleAnimationsDrawer => path(&[
+            [6, 1],
+            [7, 5],
+            [11, 5],
+            [8, 7],
+            [9, 11],
+            [6, 9],
+            [3, 11],
+            [4, 7],
+            [1, 5],
+            [5, 5],
+            [6, 1],
+        ]),
+        AddAnimation => {
+            path(&[
+                [4, 1],
+                [5, 4],
+                [8, 4],
+                [5, 6],
+                [6, 9],
+                [4, 7],
+                [2, 9],
+                [3, 6],
+                [0, 4],
+                [3, 4],
+                [4, 1],
+            ]);
+            path(&[[10, 7], [10, 11]]);
+            path(&[[8, 9], [12, 9]]);
+        }
+        AnimMoveUp | AnimMoveDown => {
+            let flip = |[x, y]: [u8; 2]| [x, if id == AnimMoveDown { 12 - y } else { y }];
+            path(&[[6, 11], [6, 2]].map(flip));
+            path(&[[3, 5], [6, 2], [9, 5]].map(flip));
+            path(&[[1, 11], [3, 11]].map(flip));
+        }
+        AnimDelete => {
+            path(&[[2, 3], [10, 3]]);
+            path(&[[3, 3], [4, 11], [8, 11], [9, 3]]);
+            path(&[[5, 1], [7, 1]]);
+        }
+        MergeDeck => {
+            path(&[[1, 1], [6, 6], [11, 1]]);
+            path(&[[6, 6], [6, 11]]);
+        }
+        SplitDeck => {
+            path(&[[6, 1], [6, 6]]);
+            path(&[[1, 11], [6, 6], [11, 11]]);
+        }
+        DiffDeck => {
+            path(&[[1, 2], [5, 2], [5, 10], [1, 10], [1, 2]]);
+            path(&[[7, 2], [11, 2], [11, 10], [7, 10], [7, 2]]);
+            path(&[[2, 6], [4, 6]]);
+            path(&[[8, 6], [10, 6]]);
+            path(&[[9, 5], [9, 7]]);
+        }
+        EditThemeVariant => {
+            path(&[[1, 1], [5, 1], [5, 5], [1, 5], [1, 1]]);
+            path(&[[7, 1], [11, 1], [11, 5], [7, 5], [7, 1]]);
+            path(&[[1, 8], [11, 8]]);
+            path(&[[1, 11], [8, 11]]);
+        }
+        InsertMedia => {
+            path(&[[1, 2], [11, 2], [11, 10], [1, 10], [1, 2]]);
+            path(&[[5, 4], [8, 6], [5, 8], [5, 4]]);
+        }
+        ManageCustomShows => {
+            path(&[[1, 2], [6, 2]]);
+            path(&[[1, 6], [6, 6]]);
+            path(&[[1, 10], [6, 10]]);
+            path(&[[8, 3], [11, 6], [8, 9], [8, 3]]);
+        }
+        PlayCustomShow => {
+            path(&[[3, 1], [10, 6], [3, 11], [3, 1]]);
+            path(&[[1, 1], [1, 11]]);
+        }
         _ => {}
     }
+}
+
+#[test]
+fn milestone2_actions_draw_distinct_icons() {
+    use ActionId::*;
+    let first = ViewNormal as usize;
+    let mut seen: Vec<Vec<u8>> = vec![];
+    for meta in &super::actions::ACTIONS[first..] {
+        let mut rgba = vec![0; 24 * 24 * 4];
+        let mut surf = PixelSurface::new(&mut rgba, 24, 24);
+        paint_action_icon(&mut surf, [0., 0., 24., 24.], meta.id, [255, 255, 255, 255]);
+        assert!(
+            rgba.chunks(4).any(|p| p[3] > 0),
+            "{:?} draws nothing",
+            meta.id
+        );
+        assert!(!seen.contains(&rgba), "{:?} repeats another icon", meta.id);
+        seen.push(rgba);
+    }
+    assert_eq!(seen.len(), 44);
 }
 
 #[test]

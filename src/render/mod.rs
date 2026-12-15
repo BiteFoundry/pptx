@@ -8,7 +8,7 @@ pub mod scene;
 pub mod text_layout;
 
 pub use geom_paths::{GeomResult, PathCmd, PathFillMode, StyledPath};
-pub use raster::{render_scene_to_surface, render_slide_rgba};
+pub use raster::{render_scene_to_surface, render_scene_to_surface_filtered, render_slide_rgba};
 pub use scene::*;
 pub use text_layout::{
     font_is_pdf_embeddable, load_embedded_fonts, EmbeddedFontReport, EmbeddedFontStatus,

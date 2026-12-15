@@ -1129,6 +1129,11 @@ pub(super) fn paint_canvas_stage_cached(
         dst_bits: dst.map(|v| if v == 0. { 0 } else { v.to_bits() }),
         canvas_px: [surf.width(), surf.height()],
         clip_px: [cx0, cy0, cx1, cy1],
+        view_mode: view.ui.view_mode,
+        master_part_hash: view.master_part_hash(),
+        master_epoch: view.master_epoch,
+        hidden_hash: view.hidden_hash(),
+        build_step: view.build_step(),
     };
     if cache.key != Some(key) {
         cache.clear();
