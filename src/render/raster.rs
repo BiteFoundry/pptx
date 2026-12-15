@@ -1,13 +1,12 @@
 //! Replay point-space operations onto a pixel surface.
 use super::{
-    crop_box, effect_pixmap, geom_paths::to_tiny_skia_path, pattern_tile, scene::*, tile_rects,
-    MediaCache,
+    crop_box, geom_paths::to_tiny_skia_path, pattern_tile, scene::*, tile_rects, MediaCache,
 };
 use bitefoundry_pixel_ui::{
     linear_gradient, radial_gradient, rgba_to_premultiplied_pixmap, snapped_glyph, PixelSurface,
 };
 use bitefoundry_pptx::{CropRect, PptxDeck};
-use cosmic_text::{FontSystem, SwashCache, SwashContent, SwashImage};
+use cosmic_text::{CacheKey, FontSystem, SwashCache, SwashContent, SwashImage};
 use std::hash::{DefaultHasher, Hasher};
 use tiny_skia::{
     FillRule, FilterQuality, GradientStop, LineCap, LineJoin, Mask, Paint, PathBuilder, Pattern,
@@ -72,14 +71,12 @@ fn px_per_pt(tx: Transform) -> f32 {
     tx.sx.hypot(tx.ky).max(tx.sy.hypot(tx.kx))
 }
 
-fn intersect(mask: &Mask, [x, y, w, h]: [f32; 4], tx: Transform) -> Mask {
+/// None for an empty or invalid rectangle, which the PDF sink skips as a clip too.
+fn intersect(mask: &Mask, [x, y, w, h]: [f32; 4], tx: Transform) -> Option<Mask> {
+    let r = Rect::from_xywh(x, y, w, h).filter(|_| w > 0. && h > 0.)?;
     let mut m = mask.clone();
-    if let Some(r) = Rect::from_xywh(x, y, w, h) {
-        m.intersect_path(&PathBuilder::from_rect(r), FillRule::Winding, true, tx);
-    } else {
-        m.clear();
-    }
-    m
+    m.intersect_path(&PathBuilder::from_rect(r), FillRule::Winding, true, tx);
+    Some(m)
 }
 
 fn image(
@@ -130,7 +127,9 @@ fn image(
         x - l * dw,
         y - t * dh,
     );
-    let clip = (cw != 1. || ch != 1. || l != 0. || t != 0.).then(|| intersect(mask, r, tx));
+    let clip = (cw != 1. || ch != 1. || l != 0. || t != 0.)
+        .then(|| intersect(mask, r, tx))
+        .flatten();
     surf.draw_pixmap(
         pix.as_ref(),
         tx.pre_concat(map),
@@ -140,26 +139,54 @@ fn image(
     );
 }
 
+/// Pixels to widen a bold glyph by when its face has no bold weight of its own,
+/// as PixelSurface widens direct glyphs.
+fn faux_bold_px(fonts: &mut FontSystem, key: CacheKey, size_px: f32) -> usize {
+    let regular = fonts
+        .db()
+        .face(key.font_id)
+        .is_some_and(|f| f.weight.0 < 600)
+        && fonts
+            .get_font(key.font_id, key.font_weight)
+            .is_some_and(|f| {
+                f.as_swash()
+                    .variations()
+                    .find_by_tag(u32::from_be_bytes(*b"wght"))
+                    .is_none()
+            });
+    if regular {
+        (size_px / 24.).round().max(1.) as usize
+    } else {
+        0
+    }
+}
+
 /// PixelSurface's direct glyph blend uses an axis-aligned clip. For rotated
 /// glyphs or nested masks composite the coverage through the current matrix.
-fn glyph_pixmap(img: &SwashImage, ink: Color) -> Option<Pixmap> {
+/// `widen` dilates mask coverage rightward for faux bold.
+fn glyph_pixmap(img: &SwashImage, ink: Color, widen: usize) -> Option<Pixmap> {
     let p = img.placement;
-    let mut rgba = Vec::new();
-    let bytes = if img.content == SwashContent::Color {
-        &img.data
+    if img.content == SwashContent::Color {
+        return rgba_to_premultiplied_pixmap(p.width, p.height, &img.data);
+    }
+    let stride = if img.content == SwashContent::Mask {
+        1
     } else {
-        let stride = if img.content == SwashContent::Mask {
-            1
-        } else {
-            4
-        };
-        for pixel in img.data.chunks_exact(stride) {
-            rgba.extend_from_slice(&ink[..3]);
-            rgba.push((u16::from(pixel[stride / 4]) * u16::from(ink[3]) / 255) as u8);
-        }
-        &rgba
+        4
     };
-    rgba_to_premultiplied_pixmap(p.width, p.height, bytes)
+    let w = p.width as usize;
+    let mut rgba = Vec::with_capacity((w + widen) * p.height as usize * 4);
+    for row in img.data.chunks_exact(w.max(1) * stride) {
+        for x in 0..w + widen {
+            let cover = (x.saturating_sub(widen)..=x.min(w.saturating_sub(1)))
+                .map(|i| row[i * stride + stride / 4])
+                .max()
+                .unwrap_or(0);
+            rgba.extend_from_slice(&ink[..3]);
+            rgba.push((u16::from(cover) * u16::from(ink[3]) / 255) as u8);
+        }
+    }
+    rgba_to_premultiplied_pixmap(p.width + widen as u32, p.height, &rgba)
 }
 
 fn text(
@@ -188,7 +215,15 @@ fn text(
         };
         if let Some(clip) = direct {
             surf.blend_glyph_image(fonts, &glyph, img, run.color, run.bold, clip);
-        } else if let Some(pix) = glyph_pixmap(img, run.color) {
+        } else if let Some(pix) = glyph_pixmap(
+            img,
+            run.color,
+            if run.bold && img.content == SwashContent::Mask {
+                faux_bold_px(fonts, glyph.cache_key, run.size_pt * scale)
+            } else {
+                0
+            },
+        ) {
             let x = bx + (glyph.x + img.placement.left) as f32 / scale;
             let y = by + (glyph.y - img.placement.top) as f32 / scale;
             let map = Transform::from_row(1. / scale, 0., 0., 1. / scale, x, y);
@@ -269,17 +304,18 @@ pub fn render_scene_to_surface(
                     tx = prev
                 }
             }
+            // Invalid and empty clips stay unpushed, as in the PDF sink.
             SceneOp::PushClip(r) => {
                 let next = intersect(&mask, *r, tx);
-                clips.push(mask);
-                mask = next;
+                clips.push(mask.clone());
+                if let Some(next) = next {
+                    mask = next;
+                }
             }
             SceneOp::PushClipPath(path) => {
                 clips.push(mask.clone());
                 if let Some(p) = to_tiny_skia_path(path) {
                     mask.intersect_path(&p, FillRule::Winding, true, tx);
-                } else {
-                    mask.clear();
                 }
             }
             SceneOp::PopClip => {
@@ -351,9 +387,9 @@ pub fn render_scene_to_surface(
             }
             SceneOp::EffectLayer { path, effect } => {
                 let s = px_per_pt(tx);
-                if let Some((pix, [ex, ey, ..])) = effect_pixmap(path, effect, s).filter(|_| s > 0.)
-                {
-                    let map = Transform::from_row(1. / s, 0., 0., 1. / s, ex, ey);
+                let layer = (s > 0.).then(|| media.effect(path, effect, s)).flatten();
+                if let Some((pix, [ex, ey, ..])) = layer.as_deref() {
+                    let map = Transform::from_row(1. / s, 0., 0., 1. / s, *ex, *ey);
                     surf.draw_pixmap(
                         pix.as_ref(),
                         tx.pre_concat(map),
@@ -373,9 +409,10 @@ pub fn render_scene_to_surface(
                 let entry = media.get_with(deck, deck_epoch, media_part, effects);
                 match (&effects.tile, entry.pixmap.as_deref()) {
                     (Some(tile), Some(pix)) => {
-                        let clip = intersect(&mask, *rect_pt, tx);
-                        for r in tile_rects(*rect_pt, tile, [pix.width(), pix.height()]) {
-                            image(surf, Some(pix), r, None, *opacity, tx, &clip);
+                        if let Some(clip) = intersect(&mask, *rect_pt, tx) {
+                            for r in tile_rects(*rect_pt, tile, [pix.width(), pix.height()]) {
+                                image(surf, Some(pix), r, None, *opacity, tx, &clip);
+                            }
                         }
                     }
                     (_, pix) => image(surf, pix, *rect_pt, *src_crop, *opacity, tx, &mask),
