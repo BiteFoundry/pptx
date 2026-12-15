@@ -1303,6 +1303,7 @@ impl StudioApp {
 
 impl StudioApp {
     fn prepare_layout(&mut self, area: Rect, cell: (u16, u16)) {
+        self.sync_focus_context();
         let layout = StudioLayout::with_drawer(area, &self.ui, self.right_drawer.as_ref());
         let changed = self.layout.left != layout.left || self.ui.last_cell_px != cell;
         self.ui.last_cell_px = cell;

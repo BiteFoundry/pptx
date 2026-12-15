@@ -26,7 +26,7 @@ use ratatui::{
 use std::fs;
 use tempfile::tempdir;
 
-const AREA: Rect = Rect::new(0, 0, 160, 48);
+const AREA: Rect = Rect::new(0, 0, 200, 48);
 const CELL: (u16, u16) = (9, 18);
 const LEFT: MouseButton = MouseButton::Left;
 

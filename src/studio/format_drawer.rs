@@ -1207,7 +1207,7 @@ fn text_rows(view: &StudioFrameView<'_>, rows: &mut Vec<Vec<Item>>, body: Option
     let after_at = |d| Text(SpaceAfterPt(cycle(&PARAGRAPH_SPACES, &after, d)));
     rows.push(vec![
         stepper(
-            format!("↕ {:.2}", spacing as f32 / 100_000.),
+            format!("≡ {:.2}×", spacing as f32 / 100_000.),
             [line_at(-1), line_at(1)],
         ),
         stepper(format!("↑ {before} pt"), [before_at(-1), before_at(1)]),
