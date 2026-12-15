@@ -198,7 +198,6 @@ pub fn load_embedded_fonts(deck: &PptxDeck, db: &mut fontdb::Database) -> Vec<Em
 
 /// [`load_embedded_fonts`], also decoding the faces of families `db` has, with
 /// each face's decode error.
-#[allow(dead_code)] // Stage 3C
 pub(crate) fn load_and_inspect_embedded_fonts(
     deck: &PptxDeck,
     db: &mut fontdb::Database,

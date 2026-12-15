@@ -1,5 +1,7 @@
 use crate::render::{
-    decode, load_embedded_fonts, text_layout::script, vector_media, EmbeddedFontStatus, SlideScene,
+    decode,
+    text_layout::{load_and_inspect_embedded_fonts, script},
+    vector_media, EmbeddedFontStatus, SlideScene,
 };
 use bitefoundry_pptx::{
     inherit::PlaceholderProps,
@@ -12,7 +14,7 @@ use bitefoundry_pptx::{
     OleNode, PptxDeck, Result, RgbaColor, ShapeGeom, ShapeKind, ShapeNode, ShapeStyleRef,
     SlideInfo, SlideSize, TableData, TextBody, TextStyle, TextStyleCascade, WorkingParts,
 };
-use cosmic_text::{fontdb, FontSystem};
+use cosmic_text::FontSystem;
 use serde::Serialize;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -205,8 +207,11 @@ impl SlideAudit<'_> {
     ) -> Result<Option<AuditReport>> {
         let cancelled = || cancel.is_some_and(|c| c());
         let mut findings = vec![];
-        // Stage 3C: switch to render::text_layout::load_and_inspect_embedded_fonts
-        let loaded = load_embedded_fonts(deck, fonts.db_mut());
+        let loaded = if deck.embedded_fonts().unwrap_or_default().is_empty() {
+            vec![]
+        } else {
+            load_and_inspect_embedded_fonts(deck, fonts.db_mut())
+        };
         let installed: HashSet<String> = fonts
             .db()
             .faces()
@@ -240,7 +245,8 @@ impl SlideAudit<'_> {
             for (id, message) in links {
                 audit.add(id, "broken_link", &message, None)
             }
-            let scene = SlideScene::from_parts(deck, slide.slide_id, fonts, &inherit, &shapes)?;
+            let scene =
+                SlideScene::from_parts_no_fonts(deck, slide.slide_id, fonts, &inherit, &shapes)?;
             for overflow in scene.overflows {
                 audit.add(
                     Some(overflow.shape_id),
@@ -289,27 +295,19 @@ impl SlideAudit<'_> {
         if cancelled() {
             return Ok(None);
         }
-        // A fresh database decodes every embedded face, installed or not. The
-        // load above already did when it found none of them installed.
-        let embedded = if loaded
-            .iter()
-            .any(|f| matches!(f.status, EmbeddedFontStatus::AlreadyAvailable))
-        {
-            load_embedded_fonts(deck, &mut fontdb::Database::new())
-        } else {
-            loaded
-        };
         let (slide_id, slide_index) = deck
             .slides()
             .first()
             .map_or((0, 0), |s| (s.slide_id, s.index));
         let mut seen = BTreeSet::new();
-        for font in embedded {
-            let why = match font.status {
-                EmbeddedFontStatus::UnsupportedMtx => {
+        for (font, decode_err) in loaded {
+            let why = match decode_err {
+                Some(EmbeddedFontStatus::UnsupportedMtx) => {
                     "is compressed with MicroType Express, which is not decoded"
                 }
-                EmbeddedFontStatus::Unrecognized => "is not a font container the renderer reads",
+                Some(EmbeddedFontStatus::Unrecognized) => {
+                    "is not a font container the renderer reads"
+                }
                 _ => continue,
             };
             if seen.insert((font.typeface.clone(), font.part_path.clone())) {

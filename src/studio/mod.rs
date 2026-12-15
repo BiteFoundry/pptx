@@ -32,7 +32,7 @@ use crate::{
     audit::{plain, SlideAudit},
     cli::{ProtocolArg, UiFlags},
     ops::{OpsError, PathScope},
-    render::{MediaCache, SlideScene},
+    render::{load_embedded_fonts, EmbeddedFontStatus, MediaCache, PlaceholderGuide, SlideScene},
     session::{DeckSession, SaveOptions},
 };
 use anyhow::{Context, Result};
@@ -40,7 +40,7 @@ use bitefoundry_media::{
     detect_graphics_caps_auto, probe_terminal_graphics_caps_with_passthrough,
     refresh_cell_pixel_size_with_passthrough, PixelLayerTracker, TerminalImageProtocol,
 };
-use bitefoundry_pixel_ui::{DrawCtx, PixelCompositor, RegionSpec, StudioPalette, TextShapeCache};
+use bitefoundry_pixel_ui::{DrawCtx, PixelCompositor, RegionSpec, StudioPalette};
 use bitefoundry_pptx::{
     builtin_themes, BulletSpec, ColorSpec, CommentEntry, CoreProperties, EditOptions, EditReplay,
     FillSpec, GraphicFrameKind, HeaderFooterSpec, HyperlinkAction, LayoutInfo, LineSpec,
@@ -99,9 +99,7 @@ pub struct StudioFonts {
     /// Changes whenever the font set changes, so font-dependent caches can key on it.
     pub(crate) font_gen: u64,
     pub(crate) shared_db: Option<Arc<cosmic_text::fontdb::Database>>,
-    pub(crate) shape_cache: TextShapeCache,
     pub(crate) embedded_loaded: bool,
-    #[allow(dead_code)] // Stage 3B
     pub(crate) embedded_for: Option<(u64, u64)>,
 }
 
@@ -136,7 +134,6 @@ impl StudioFonts {
             system_loaded,
             font_gen: u64::from(system_loaded),
             shared_db: None,
-            shape_cache: TextShapeCache::new(),
             embedded_loaded: false,
             embedded_for: None,
         }
@@ -171,7 +168,6 @@ impl StudioFonts {
     pub(crate) fn bump_font_gen(&mut self) {
         self.font_gen = self.font_gen.wrapping_add(1);
         self.shared_db = None;
-        self.shape_cache.clear();
         self.swash = cosmic_text::SwashCache::new();
     }
 
@@ -191,7 +187,6 @@ impl StudioFonts {
         true
     }
 
-    #[allow(dead_code)] // Stage 3B
     pub(crate) fn shared_db(&mut self) -> Arc<cosmic_text::fontdb::Database> {
         let fonts = &self.fonts;
         Arc::clone(
@@ -290,7 +285,6 @@ pub struct StudioApp {
     /// Bumped whenever `scene` is replaced or cleared.
     pub(crate) scene_gen: u64,
     pub(crate) media_epoch: u64,
-    #[allow(dead_code)] // Stage 3B
     pub(crate) font_part_epoch: u64,
     next_slide_epoch: u64,
     /// Epoch of every slide without its own entry in `slide_epochs`.
@@ -314,7 +308,6 @@ pub struct StudioApp {
     had_overlay: bool,
     /// A painter skipped thumbnails over its budget; another frame follows.
     pub(super) pending_thumbs: bool,
-    #[allow(dead_code)] // Stage 3B
     pub(super) thumb_budget: Option<usize>,
     canvas_cache: CanvasRasterCache,
     active_slide: Option<ActiveSlideCache>,
@@ -336,12 +329,19 @@ macro_rules! frame_view {
             .as_ref()
             .filter(|c| slide.is_some_and(|s| c.key == $app.active_slide_key(s.slide_id)));
         let ids: Vec<u32> = canvas_edit::selection(&$app).into_iter().collect();
-        let [bold_state, italic_state, underline_state] = match cache {
-            Some(c) if c.key.3 == $app.ui.selected_slide_id && c.sel_key == ids => c.text_states,
-            _ => text_states_for(
-                &deck.shapes($app.ui.selected_slide_id).unwrap_or_default(),
-                &ids,
-            ),
+        let [bold_state, italic_state, underline_state] = if ids.is_empty() {
+            [TriState::Off; 3]
+        } else {
+            match cache {
+                Some(c) if c.key.3 == $app.ui.selected_slide_id && c.sel_key == ids => {
+                    c.text_states
+                }
+                Some(c) if c.key.3 == $app.ui.selected_slide_id => text_states_for(&c.shapes, &ids),
+                _ => text_states_for(
+                    &deck.shapes($app.ui.selected_slide_id).unwrap_or_default(),
+                    &ids,
+                ),
+            }
         };
         StudioFrameView {
             deck,
@@ -652,7 +652,16 @@ impl StudioApp {
         {
             // cosmic-text cannot shape without any face, so the OS fonts load here first.
             self.ensure_system_fonts();
-            let scene = SlideScene::build(self.session.deck(), slide_id, &mut self.fonts.fonts)?;
+            self.ensure_embedded_fonts();
+            let deck = self.session.deck();
+            let (shapes, inherit) = deck.shapes_with_inheritance(slide_id)?;
+            let scene = SlideScene::from_parts_no_fonts(
+                deck,
+                slide_id,
+                &mut self.fonts.fonts,
+                &inherit,
+                &shapes,
+            )?;
             self.set_scene(slide_id, scene);
         }
         Ok(&self.scene.as_ref().unwrap().2)
@@ -832,6 +841,7 @@ impl StudioApp {
     /// Forget everything derived from the previous document.
     fn reset_session_caches(&mut self) {
         self.session_id = next_session_id();
+        canvas_edit::clear_working();
         self.clear_scene();
         self.active_slide = None;
         self.find_corpus = None;
@@ -1453,8 +1463,10 @@ impl StudioApp {
     fn begin_inline(&mut self, slide_id: u32, action: ActionId) -> Result<()> {
         use ActionId::*;
         anyhow::ensure!(!self.read_only, "writes disabled by --read-only");
-        // Live previews of the draft shape text.
-        self.ensure_system_fonts();
+        // Live previews of the draft shape text only run in pixel mode.
+        if !self.text_ui {
+            self.ensure_system_fonts();
+        }
         let deck = self.session.deck();
         let is_notes = action == EditNotes;
         let (shape_id, original) = if is_notes {
@@ -1633,18 +1645,23 @@ impl StudioApp {
                     }
                 } else {
                     let title = action == ActionId::EditTitle;
-                    let guide = self
-                        .ensure_scene(slide_id)?
-                        .placeholder_guides
-                        .iter()
-                        .find(|g| {
-                            if title {
-                                matches!(g.kind.as_str(), "title" | "ctrTitle")
-                            } else {
-                                matches!(g.kind.as_str(), "body" | "subTitle" | "obj" | "objTx")
-                            }
-                        });
-                    if let Some(g) = guide {
+                    let matches_kind = |kind: &str| {
+                        if title {
+                            matches!(kind, "title" | "ctrTitle")
+                        } else {
+                            matches!(kind, "body" | "subTitle" | "obj" | "objTx")
+                        }
+                    };
+                    let guide = if self.text_ui {
+                        self.unused_placeholder(slide_id, matches_kind)
+                    } else {
+                        self.ensure_scene(slide_id)?
+                            .placeholder_guides
+                            .iter()
+                            .find(|g| matches_kind(&g.kind))
+                            .cloned()
+                    };
+                    if let Some(ref g) = guide {
                         PptxEdit::AddShape {
                             slide_id,
                             shape: Box::new(canvas_edit::placeholder(g, text)),
@@ -1737,6 +1754,10 @@ impl StudioApp {
             return None;
         }
         self.ensure_system_fonts();
+        self.ensure_embedded_fonts();
+        let fg = self.fonts.font_gen();
+        let fonts_ref = &mut self.fonts;
+        self.media.sync_fonts(fg, || fonts_ref.shared_db());
         self.protocol = proto;
         self.thumb_budget = thumb_budget;
         self.pending_thumbs = false;
@@ -1851,7 +1872,7 @@ impl StudioApp {
             }
             let cursor = match slot {
                 SLOT_LEFT => {
-                    filmstrip::paint_left(
+                    self.pending_thumbs |= filmstrip::paint_left_budgeted(
                         &view,
                         &mut self.thumbs,
                         &mut self.media,
@@ -1859,17 +1880,19 @@ impl StudioApp {
                         swash,
                         &mut surf,
                         hits,
+                        self.thumb_budget,
                     );
                     None
                 }
                 SLOT_CANVAS => {
                     if let Some(scene) = view.scene {
-                        let cursor = canvas_edit::paint_canvas_stage(
+                        let cursor = canvas_edit::paint_canvas_stage_cached(
                             &view,
                             scene,
                             &mut self.media,
                             fonts,
                             swash,
+                            &mut self.canvas_cache,
                             &mut surf,
                             hits,
                         );
@@ -1929,7 +1952,7 @@ impl StudioApp {
                 let hits = hit_target(keep_hits, &mut scratch, &mut self.compact_left_hits);
                 compositor
                     .composite_overlay(strip, |mut surf| {
-                        filmstrip::paint_filmstrip_overlay(
+                        self.pending_thumbs |= filmstrip::paint_filmstrip_overlay_budgeted(
                             &view,
                             &mut self.thumbs,
                             &mut self.media,
@@ -1937,6 +1960,7 @@ impl StudioApp {
                             swash,
                             &mut surf,
                             hits,
+                            self.thumb_budget,
                         );
                     })
                     .then_some(())?;
@@ -1958,41 +1982,69 @@ impl StudioApp {
                     })
                     .then_some(())?;
             }
+            if !keep_hits {
+                self.hits.clear();
+                for map in self.slot_hits.iter().chain([
+                    &self.divider_hits,
+                    &self.compact_left_hits,
+                    &self.compact_right_hits,
+                ]) {
+                    for &(rect, hit) in map.entries() {
+                        self.hits.push(rect, hit);
+                    }
+                }
+            }
             if top_overlay {
-                let hits = hit_target(keep_hits, &mut scratch, &mut self.overlay_hits);
-                compositor
-                    .composite_overlay(area, |mut surf| {
-                        let mut slot = chrome::Slot {
-                            area,
-                            surf: &mut surf,
-                            fonts,
-                            swash,
-                            hits,
-                        };
-                        slot.tile(&view, area, |bar| {
-                            top_cursor = match &view.ui.edit_mode {
-                                EditMode::Export(state) => {
-                                    export_dialog::paint(&view, state, bar.ctx, bar.hits)
-                                }
-                                EditMode::Dialog(state) => dialogs::paint_dialog_pixel(
-                                    bar.ctx,
-                                    area,
-                                    view.cell_px,
-                                    &view.palette,
-                                    state,
-                                    view.editor,
-                                    bar.hits,
-                                ),
-                                _ => chrome::paint_modal_overlay(&view, bar.ctx, bar.hits),
+                let base_hits = &self.hits;
+                let ov_rect =
+                    chrome::overlay_bounds(&view, area, base_hits, Some(fonts)).unwrap_or(area);
+                if !ov_rect.is_empty() {
+                    let hits = hit_target(keep_hits, &mut scratch, &mut self.overlay_hits);
+                    let media = &mut self.media;
+                    compositor
+                        .composite_overlay(ov_rect, |mut surf| {
+                            let mut slot = chrome::Slot {
+                                area: ov_rect,
+                                surf: &mut surf,
+                                fonts,
+                                swash,
+                                hits,
                             };
-                        });
-                    })
-                    .then_some(())?;
+                            slot.tile(&view, ov_rect, |bar| {
+                                top_cursor = match &view.ui.edit_mode {
+                                    EditMode::Export(state) => export_dialog::paint_with_media(
+                                        &view, state, media, bar.ctx, bar.hits,
+                                    ),
+                                    EditMode::Dialog(state) => dialogs::paint_dialog_pixel(
+                                        bar.ctx,
+                                        area,
+                                        view.cell_px,
+                                        &view.palette,
+                                        state,
+                                        view.editor,
+                                        bar.hits,
+                                    ),
+                                    _ => chrome::paint_modal_overlay_in(
+                                        &view,
+                                        area,
+                                        ov_rect,
+                                        Some(base_hits),
+                                        bar.ctx,
+                                        bar.hits,
+                                    ),
+                                };
+                            });
+                        })
+                        .then_some(())?;
+                }
             }
             self.overlay_cursor = top_cursor;
-        }
-        self.had_overlay = any_overlay;
-        if !keep_hits {
+            if !keep_hits {
+                for &(rect, hit) in self.overlay_hits.entries() {
+                    self.hits.push(rect, hit);
+                }
+            }
+        } else if !keep_hits {
             self.hits.clear();
             for map in self.slot_hits.iter().chain([
                 &self.divider_hits,
@@ -2005,6 +2057,7 @@ impl StudioApp {
                 }
             }
         }
+        self.had_overlay = any_overlay;
         let cursor = if top_overlay {
             self.overlay_cursor
         } else {
@@ -2030,8 +2083,57 @@ impl StudioApp {
         };
     }
 
+    /// Load `p:embeddedFontLst` once per session/font-part epoch after OS fonts load.
+    pub(super) fn ensure_embedded_fonts(&mut self) {
+        let key = (self.session_id, self.font_part_epoch);
+        if !self.fonts.is_system_loaded() || self.fonts.embedded_for == Some(key) {
+            return;
+        }
+        self.fonts.embedded_for = Some(key);
+        let deck = self.session.deck();
+        if deck.embedded_fonts().unwrap_or_default().is_empty() {
+            return;
+        }
+        let loaded = load_embedded_fonts(deck, self.fonts.fonts.db_mut())
+            .into_iter()
+            .any(|r| matches!(r.status, EmbeddedFontStatus::Loaded(_)));
+        if loaded {
+            self.fonts.embedded_loaded = true;
+            self.fonts.bump_font_gen();
+            self.canvas_cache.clear();
+            self.thumbs.clear();
+            self.clear_scene();
+        }
+    }
+
+    fn unused_placeholder(
+        &self,
+        slide_id: u32,
+        matches_kind: impl Fn(&str) -> bool,
+    ) -> Option<PlaceholderGuide> {
+        let deck = self.session.deck();
+        let (_, inherit) = deck.shapes_with_inheritance(slide_id).ok()?;
+        let layout = deck
+            .layouts()
+            .iter()
+            .find(|l| Some(&l.part_path) == inherit.layout_part.as_ref())?;
+        let slot = layout.placeholders.iter().find(|s| {
+            matches_kind(&s.placeholder.kind)
+                && !inherit
+                    .placeholders
+                    .iter()
+                    .any(|p| p.layout.as_ref() == Some(&s.placeholder))
+        })?;
+        let t = slot.effective_xfrm.or(slot.raw_xfrm)?;
+        Some(PlaceholderGuide {
+            kind: slot.placeholder.kind.clone(),
+            idx: slot.placeholder.idx,
+            rect_pt: [t.off_x, t.off_y, t.ext_cx, t.ext_cy].map(|v| v as f32 / 12700.),
+        })
+    }
+
     /// Pixel painting needs the OS fonts. A scene shaped without them is rebuilt.
-    fn ensure_system_fonts(&mut self) {
+    pub(super) fn ensure_system_fonts(&mut self) {
         if self.fonts.ensure_system_loaded() {
             self.ko_font_checked = false;
             self.clear_scene();
@@ -2087,8 +2189,10 @@ impl StudioApp {
         let show = self.ui.slideshow.is_some();
         self.prepare_layout(frame.area(), (1, 2));
         self.prepare_active_slide();
-        if let Some(id) = self.current_slide_id() {
-            self.ensure_scene(id)?;
+        if show {
+            if let Some(id) = self.current_slide_id() {
+                self.ensure_scene(id)?;
+            }
         }
         let view = frame_view!(self);
         if show && self.text_ui {
@@ -2355,6 +2459,15 @@ pub(crate) fn run_scoped(
     guard.set_mouse_capture(true)?;
     let (events, reader) = EventReader::spawn_channel()?;
     let mut out = io::BufWriter::with_capacity(256 * 1024, io::stdout());
+    struct AuditGuard;
+    impl Drop for AuditGuard {
+        fn drop(&mut self) {
+            audit_drawer::set_async_mode(false);
+            audit_drawer::shutdown();
+        }
+    }
+    audit_drawer::set_async_mode(true);
+    let _audit_guard = AuditGuard;
     let result = (|| -> Result<()> {
         let (w, h) = terminal::size()?;
         let mut area = Rect::new(0, 0, w, h);
@@ -2378,6 +2491,17 @@ pub(crate) fn run_scoped(
                 damage = InputOutcome::Base;
             }
             if review_drawer::poll_index_result(&mut app) && live {
+                app.mark_dirty(DirtySlots::RIGHT_DRAWER | DirtySlots::STATUS);
+                damage = InputOutcome::Base;
+            }
+            if app
+                .right_drawer
+                .as_ref()
+                .is_some_and(|d| d.kind == DrawerKind::Audit)
+            {
+                audit_drawer::request_async(&mut app);
+            }
+            if audit_drawer::poll_result(&app) && live {
                 app.mark_dirty(DirtySlots::RIGHT_DRAWER | DirtySlots::STATUS);
                 damage = InputOutcome::Base;
             }
@@ -2418,6 +2542,8 @@ pub(crate) fn run_scoped(
                     .ui
                     .files_indexing
                     .then(|| now + Duration::from_millis(100));
+                let auditing =
+                    audit_drawer::is_pending(&app).then(|| now + Duration::from_millis(50));
                 let deadline = [
                     frame,
                     hud_due,
@@ -2425,6 +2551,7 @@ pub(crate) fn run_scoped(
                     app.toasts.next_expiry(),
                     app.next_stamp_poll(),
                     indexing,
+                    auditing,
                 ]
                 .into_iter()
                 .flatten()
@@ -4081,6 +4208,11 @@ mod tests {
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24))?;
         terminal.draw(|frame| app.draw_text(frame).unwrap())?;
         let view = app.frame_view();
+        // Normal text view defers building SlideScene (and scanning OS fonts) until needed.
+        assert!(view.scene.is_none());
+        assert!(!app.fonts.is_system_loaded());
+        app.ensure_scene(app.ui.selected_slide_id)?;
+        let view = app.frame_view();
         assert_eq!(view.scene.unwrap().slide_id, app.ui.selected_slide_id);
         assert!(!view.can_undo && !view.can_redo);
         assert_eq!(view.styles.brand_accent(), Some(&geom::PPTX_BRAND));
@@ -4326,6 +4458,219 @@ mod tests {
         assert!(app.find_corpus.is_none());
         app.ui.find.case_sensitive = false;
         assert_eq!(find(&mut app, "alpha"), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn text_ui_draw_and_edit_never_scan_system_fonts() -> Result<()> {
+        use ratatui::backend::TestBackend;
+        let mut app = StudioApp::blank(false, true)?;
+        assert!(!app.fonts.is_system_loaded());
+        let mut term = Terminal::new(TestBackend::new(100, 30))?;
+        term.draw(|f| app.draw_text(f).unwrap())?;
+        assert!(!app.fonts.is_system_loaded());
+        app.perform_action(EditTitle);
+        app.draft = "Zero scan".into();
+        app.commit_inline_edit();
+        term.draw(|f| app.draw_text(f).unwrap())?;
+        assert!(!app.fonts.is_system_loaded());
+        assert_eq!(
+            app.session.deck().slides()[0].title.as_deref(),
+            Some("Zero scan")
+        );
+        app.render_pixel_rgba(Rect::new(0, 0, 100, 30), (8, 16))
+            .unwrap();
+        assert!(app.fonts.is_system_loaded());
+        Ok(())
+    }
+
+    #[test]
+    fn sequential_damage_matches_full_paint_without_ghosting() -> Result<()> {
+        use ratatui::crossterm::event::{
+            KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        let mut app = StudioApp::blank(false, false)?;
+        for _ in 0..4 {
+            app.perform_action(NewSlide);
+        }
+        app.select_slide_by_index(0);
+        let mut display = Display::default();
+        display.caps.protocol = TerminalImageProtocol::Kitty;
+        display.caps.cell_px = (8, 16);
+        let area = Rect::new(0, 0, 120, 36);
+        let mut out = Vec::new();
+        let snapshot = |comp: &StudioCompositor| -> Vec<u8> {
+            let (w, h) = (usize::from(area.width) * 8, usize::from(area.height) * 16);
+            let mut img = vec![0; w * h * 4];
+            for s in 0..SLOT_KITTY_BASES.len() {
+                let r = comp.region(s);
+                if r.rect.is_empty() {
+                    continue;
+                }
+                let (x, y, bw) = (
+                    usize::from(r.rect.x) * 8 * 4,
+                    usize::from(r.rect.y) * 16,
+                    usize::from(r.rect.width) * 8 * 4,
+                );
+                for (i, row) in r.present_rgba().chunks_exact(bw).enumerate() {
+                    img[(i + y) * w * 4 + x..(i + y) * w * 4 + x + bw].copy_from_slice(row);
+                }
+            }
+            img
+        };
+        let assert_matches_full = |app: &mut StudioApp, comp: &StudioCompositor, label: &str| {
+            let actual = snapshot(comp);
+            let mut fresh = StudioCompositor::default();
+            app.paint_pixel_regions(&mut fresh, TerminalImageProtocol::Kitty, (8, 16), area)
+                .unwrap();
+            assert_eq!(actual, snapshot(&fresh), "pixel mismatch at {label}");
+        };
+        let step = |app: &mut StudioApp, d: &mut Display, ev: Event, out: &mut Vec<u8>| {
+            app.dirty_slots_recorded = false;
+            let outcome = input::handle_event(app, ev, area);
+            if outcome != InputOutcome::Ignored && !app.dirty_slots_recorded {
+                app.mark_dirty(DirtySlots::ALL);
+            }
+            d.draw(app, area, outcome, out).unwrap();
+            out.clear();
+        };
+        // First draw renders at most 3 thumbnails and queues LEFT for the remainder.
+        display.draw(&mut app, area, InputOutcome::Base, &mut out)?;
+        out.clear();
+        while !app.dirty_slots.is_empty() {
+            let slots = app.dirty_slots;
+            assert_eq!(slots, DirtySlots::LEFT);
+            display.draw(&mut app, area, InputOutcome::Base, &mut out)?;
+            out.clear();
+        }
+        assert_matches_full(&mut app, &display.compositor, "thumbs_done");
+        // Hover ribbon A -> B -> canvas stage (no ghosting on TOP or STATUS).
+        let a = app
+            .hits
+            .find_rect(|h| *h == StudioHit::Action(NewSlide))
+            .unwrap();
+        let b = app
+            .hits
+            .find_rect(|h| *h == StudioHit::Action(Save))
+            .unwrap();
+        let mv = |x, y| {
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: x,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        step(&mut app, &mut display, mv(a.x, a.y), &mut out);
+        assert_matches_full(&mut app, &display.compositor, "hover_a");
+        step(&mut app, &mut display, mv(b.x, b.y), &mut out);
+        assert_matches_full(&mut app, &display.compositor, "hover_b");
+        let canvas = app.layout.canvas;
+        step(
+            &mut app,
+            &mut display,
+            mv(canvas.x + 2, canvas.y + 2),
+            &mut out,
+        );
+        assert_matches_full(&mut app, &display.compositor, "hover_away");
+        // Plain click release on empty canvas must not bump scene_gen.
+        let gen_before = app.scene_gen;
+        step(
+            &mut app,
+            &mut display,
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: canvas.x + 1,
+                row: canvas.y + 1,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &mut out,
+        );
+        step(
+            &mut app,
+            &mut display,
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: canvas.x + 1,
+                row: canvas.y + 1,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &mut out,
+        );
+        assert_eq!(app.scene_gen, gen_before);
+        // Non-dim ShapeGallery popover open -> Down -> Esc.
+        app.perform_action(ShapeGallery);
+        app.mark_dirty(DirtySlots::ALL);
+        display.draw(&mut app, area, InputOutcome::Base, &mut out)?;
+        assert_matches_full(&mut app, &display.compositor, "popover_open");
+        step(
+            &mut app,
+            &mut display,
+            Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            &mut out,
+        );
+        assert_matches_full(&mut app, &display.compositor, "popover_move");
+        step(
+            &mut app,
+            &mut display,
+            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            &mut out,
+        );
+        assert_matches_full(&mut app, &display.compositor, "popover_close");
+        // Dimmed Export modal open -> type -> Esc.
+        app.perform_action(ExportPdf);
+        app.mark_dirty(DirtySlots::ALL);
+        display.draw(&mut app, area, InputOutcome::Base, &mut out)?;
+        assert_matches_full(&mut app, &display.compositor, "export_open");
+        step(
+            &mut app,
+            &mut display,
+            Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+            &mut out,
+        );
+        assert_matches_full(&mut app, &display.compositor, "export_type");
+        step(
+            &mut app,
+            &mut display,
+            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            &mut out,
+        );
+        assert_matches_full(&mut app, &display.compositor, "export_close");
+        // 400% zoom + pan matches full paint and Esc bumps scene_gen.
+        app.ui.zoom_fit = false;
+        app.ui.zoom = 4.0;
+        app.ui.pan_pt = [120.0, 80.0];
+        app.mark_dirty(DirtySlots::CANVAS | DirtySlots::STATUS);
+        display.draw(&mut app, area, InputOutcome::Base, &mut out)?;
+        assert_matches_full(&mut app, &display.compositor, "zoom_400_pan");
+        let g = app.scene_gen;
+        app.cancel_inline_edit();
+        assert_ne!(app.scene_gen, g);
+        Ok(())
+    }
+
+    #[test]
+    fn overflow_popover_hits_match_menu_items() -> Result<()> {
+        let mut app = StudioApp::blank(false, false)?;
+        let area = Rect::new(0, 0, 80, 28);
+        let mut c = StudioCompositor::default();
+        app.paint_pixel_regions(&mut c, TerminalImageProtocol::Kitty, (8, 16), area)
+            .unwrap();
+        let expected =
+            chrome::popover_items(&app.frame_view(), &app.hits, Some(&app.fonts.fonts)).len();
+        assert_eq!(expected, 0);
+        app.toggle_menu(RibbonPopover::Overflow);
+        app.paint_pixel_regions(&mut c, TerminalImageProtocol::Kitty, (8, 16), area)
+            .unwrap();
+        let dispatched = app.menu_items().len();
+        let rendered = app
+            .hits
+            .entries()
+            .iter()
+            .filter(|(_, h)| matches!(h, StudioHit::PopoverItem(_)))
+            .count();
+        assert!(dispatched > 0, "narrow ribbon should have overflow items");
+        assert_eq!(rendered, dispatched);
         Ok(())
     }
 }

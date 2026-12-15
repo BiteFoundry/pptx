@@ -1102,7 +1102,6 @@ pub fn paint_canvas_stage(
 
 /// [`paint_canvas_stage`] that rasterizes the slide body only when its inputs
 /// or its visible clip change, then blits it.
-#[allow(dead_code)] // Stage 3C
 #[expect(clippy::too_many_arguments, reason = "plus the cache")]
 pub(super) fn paint_canvas_stage_cached(
     view: &StudioFrameView<'_>,
@@ -1230,7 +1229,6 @@ fn paint_inline_strip(
 /// The cells an open popover paints, its shadow included, within `full_area`;
 /// None when no popover is open or a dimmed modal covers `full_area`.
 /// The popovers.rs menus report the whole popover area.
-#[allow(dead_code)] // Stage 3C
 pub(super) fn overlay_bounds(
     view: &StudioFrameView<'_>,
     full_area: Rect,
@@ -1244,8 +1242,7 @@ pub(super) fn overlay_bounds(
     );
     let menu = view.ui.active_popover.filter(|_| normal)?;
     let area = view.layout.top.union(view.layout.status);
-    // The overlay paints into a cleared hit map, where overflow lists every tab action.
-    let n = popover_items(view, &HitMap::new(), fonts).len();
+    let n = popover_items(view, hits, fonts).len();
     if area.is_empty() || (n == 0 && menu != Menu::FontPicker) {
         return None;
     }
@@ -1263,7 +1260,7 @@ pub(super) fn overlay_bounds(
 
 /// Media cache key of one session's media generation, top bit clear.
 pub(super) fn studio_media_key(session_id: u64, media_epoch: u64) -> u64 {
-    (session_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ media_epoch.rotate_left(32)) & !(1u64 << 63)
+    crate::render::raster::studio_media_key(session_id, media_epoch)
 }
 
 pub(super) fn font_sizes(view: &StudioFrameView<'_>) -> (Vec<u32>, usize) {
@@ -1406,6 +1403,7 @@ fn paint_popover_in(
     view: &StudioFrameView<'_>,
     area: Rect,
     origin: Rect,
+    anchor_hits: Option<&HitMap<StudioHit>>,
     ctx: &mut DrawCtx<'_>,
     hits: &mut HitMap<StudioHit>,
 ) {
@@ -1418,11 +1416,12 @@ fn paint_popover_in(
     if super::popovers::paint_popover_extra(view, ctx, hits) {
         return;
     }
-    let items = popover_items(view, hits, Some(ctx.fonts));
+    let lookup = anchor_hits.unwrap_or(hits);
+    let items = popover_items(view, lookup, Some(ctx.fonts));
     if area.is_empty() || (items.is_empty() && menu != Menu::FontPicker) {
         return;
     }
-    let at = popover_anchor(view, hits, menu);
+    let at = popover_anchor(view, lookup, menu);
     let Some(card) = popover_card(view, area, at, menu, items.len()) else {
         return;
     };
@@ -2544,15 +2543,18 @@ pub fn paint_modal_overlay(
     hits: &mut HitMap<StudioHit>,
 ) -> Option<(u16, u16)> {
     let area = view.layout.top.union(view.layout.status);
-    paint_modal_overlay_in(view, area, area, ctx, hits)
+    paint_modal_overlay_in(view, area, area, None, ctx, hits)
 }
 
 /// [`paint_modal_overlay`] laid out over `full_area` onto a surface whose
 /// pixel origin is `local_area`'s. Modals still dim and hit all of `full_area`.
+/// `anchor_hits`, when given, carries the base ribbon/status hits so overflow
+/// lists and anchor positions match [`super::StudioApp::menu_items`].
 pub(super) fn paint_modal_overlay_in(
     view: &StudioFrameView<'_>,
     full_area: Rect,
     local_area: Rect,
+    anchor_hits: Option<&HitMap<StudioHit>>,
     ctx: &mut DrawCtx<'_>,
     hits: &mut HitMap<StudioHit>,
 ) -> Option<(u16, u16)> {
@@ -2560,7 +2562,7 @@ pub(super) fn paint_modal_overlay_in(
     let ko = view.ui.ko;
     let mode = &view.ui.edit_mode;
     if matches!(mode, Normal | InlineText { .. }) {
-        paint_popover_in(view, full_area, local_area, ctx, hits);
+        paint_popover_in(view, full_area, local_area, anchor_hits, ctx, hits);
         return None;
     }
     let (title, height) = match mode {

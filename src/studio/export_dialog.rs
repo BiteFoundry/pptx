@@ -752,8 +752,7 @@ fn paint_preview(
                 render_scene_to_surface(
                     &scene,
                     view.deck,
-                    // Stage 3C: pass chrome::studio_media_key(view.session_id, view.media_epoch)
-                    view.deck_epoch,
+                    super::chrome::studio_media_key(view.session_id, view.media_epoch),
                     media,
                     ctx.fonts,
                     ctx.swash,

@@ -154,13 +154,11 @@ fn report(session_id: u64, deck_epoch: u64, deck: &PptxDeck) -> Option<Outcome> 
 }
 
 /// Audit on a worker thread instead of in the painter.
-#[allow(dead_code)] // Stage 3C
 pub(super) fn set_async_mode(enabled: bool) {
     ASYNC_MODE.set(enabled)
 }
 
 /// Queue an audit of the open revision on the worker.
-#[allow(dead_code)] // Stage 3C
 pub(super) fn request_async(app: &mut StudioApp) {
     let deck = app.session.deck();
     let key = audit_key(app.session_id, app.deck_epoch, deck);
@@ -188,7 +186,6 @@ pub(super) fn request_async(app: &mut StudioApp) {
 
 /// Take a finished audit. True when it belongs to the open revision and the
 /// drawer and status bar need a repaint; others are dropped.
-#[allow(dead_code)] // Stage 3C
 pub(super) fn poll_result(app: &StudioApp) -> bool {
     let done = WORKER.with_borrow(|w| w.as_ref()?.shared.0.lock().unwrap().result.take());
     let current = audit_key(app.session_id, app.deck_epoch, app.session.deck());
@@ -202,7 +199,6 @@ pub(super) fn poll_result(app: &StudioApp) -> bool {
 }
 
 /// Whether the open revision's audit is still on its way.
-#[allow(dead_code)] // Stage 3C
 pub(super) fn is_pending(app: &StudioApp) -> bool {
     let key = audit_key(app.session_id, app.deck_epoch, app.session.deck());
     WORKER.with_borrow(|w| {
@@ -212,7 +208,6 @@ pub(super) fn is_pending(app: &StudioApp) -> bool {
 }
 
 /// Stop the worker and forget every report.
-#[allow(dead_code)] // Stage 3C
 pub(super) fn shutdown() {
     drop(WORKER.take());
     CACHE.set(None);
