@@ -1396,12 +1396,13 @@ impl<'b> Builder<'b> {
             return;
         };
         let m = l.measure;
-        if m.overflow {
+        let overflow_pt = m.height_pt - l.box_pt[3];
+        if m.overflow && !self.is_master_decor && overflow_pt > 0.05 {
             self.scene.overflows.push(TextOverflowInfo {
                 shape_id,
                 box_height_pt: l.box_pt[3],
                 content_height_pt: m.height_pt,
-                overflow_pt: m.height_pt - l.box_pt[3],
+                overflow_pt,
             });
         }
         let Painted {
