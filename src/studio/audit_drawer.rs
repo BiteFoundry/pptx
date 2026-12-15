@@ -231,15 +231,33 @@ pub(super) fn findings(view: &StudioFrameView<'_>, width: usize) -> (String, Vec
     let s = &report.summary;
     let (structural, fidelity) = (report.checks_run.len(), report.fidelity_checks_run.len());
     let summary = if ko {
-        format!(
+        let full = format!(
             "구조 {structural} · 충실도 {fidelity} · 경고 {} · 정보 {}",
             s.warnings, s.info
-        )
+        );
+        if unicode_width::UnicodeWidthStr::width(full.as_str()) <= width {
+            full
+        } else {
+            format!(
+                "검사 {} · 경고 {} · 정보 {}",
+                structural + fidelity,
+                s.warnings,
+                s.info
+            )
+        }
     } else {
-        format!(
+        let full = format!(
             "Structural {structural} · Fidelity {fidelity} · {} warnings · {} info",
             s.warnings, s.info
-        )
+        );
+        if full.len() <= width {
+            full
+        } else {
+            format!(
+                "{structural}+{fidelity} · {} warn · {} info",
+                s.warnings, s.info
+            )
+        }
     };
     let mut lines = vec![];
     for (i, f) in report.findings.iter().enumerate() {

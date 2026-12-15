@@ -444,6 +444,7 @@ impl StudioApp {
         label: Option<&str>,
         select: Option<usize>,
     ) -> Result<bool> {
+        anyhow::ensure!(!self.read_only, "writes disabled by --read-only");
         let result = self
             .session
             .apply_edits_labeled(edits, &Default::default(), label);
@@ -769,7 +770,14 @@ impl StudioApp {
                 };
             }
             // The UI language only. Shift+Space switches the Hangul IME.
-            ToggleLang => self.ui.ko = !ko,
+            ToggleLang => {
+                self.ui.ko = !ko;
+                if let (EditMode::InlineText { label, .. }, Some(target)) =
+                    (&mut self.ui.edit_mode, &self.inline_target)
+                {
+                    *label = target.action.label(self.ui.ko).into();
+                }
+            }
             ToggleIme => self.toggle_ime(),
             OpenPalette => {
                 self.editor.flush();
@@ -836,6 +844,7 @@ impl StudioApp {
                 let dialog = self.build_dialog(action)?;
                 self.open_dialog(dialog);
             }
+            InsertTableGrid if self.text_ui => popovers::open_dialog(self, InsertTable)?,
             InsertTableGrid => self.toggle_menu(RibbonPopover::TableGridPicker { hover: (0, 0) }),
             // Dialogs the format and export modules build.
             ExportHtml | ExportSvg | ImportMarkdown | FillTemplate | FormatBackground => {
@@ -1079,6 +1088,7 @@ impl StudioApp {
 
     fn begin_inline(&mut self, slide_id: u32, action: ActionId) -> Result<()> {
         use ActionId::*;
+        anyhow::ensure!(!self.read_only, "writes disabled by --read-only");
         let deck = self.session.deck();
         let is_notes = action == EditNotes;
         let (shape_id, original) = if is_notes {
@@ -2997,27 +3007,20 @@ fn add_connector(
 
 fn insert_table(slide_id: u32, xfrm: Transform2D, (rows, cols): (usize, usize)) -> PptxEdit {
     let (n, cols) = (rows.max(1), cols.max(1));
+    let cell = TableCell {
+        grid_span: 1,
+        row_span: 1,
+        h_merge: false,
+        v_merge: false,
+        text: text_body("", false),
+        fill: FillSpec::Inherit,
+        borders: Default::default(),
+        ..Default::default()
+    };
     let rows = (0..n)
-        .map(|row| {
-            let fill = solid(match row {
-                0 => [181, 206, 244],
-                1 => [230, 238, 248],
-                _ => [211, 225, 244],
-            });
-            let cell = TableCell {
-                grid_span: 1,
-                row_span: 1,
-                h_merge: false,
-                v_merge: false,
-                text: text_body("", false),
-                fill,
-                borders: Default::default(),
-                ..Default::default()
-            };
-            TableRow {
-                height_emu: xfrm.ext_cy / n as i64,
-                cells: vec![cell; cols],
-            }
+        .map(|_| TableRow {
+            height_emu: xfrm.ext_cy / n as i64,
+            cells: vec![cell.clone(); cols],
         })
         .collect();
     let table = TableData {

@@ -1376,7 +1376,7 @@ pub(super) fn render_text_drawer(
     view: &StudioFrameView<'_>,
     hits: &mut HitMap<StudioHit>,
 ) {
-    use super::text_ui::paint_row;
+    use super::text_ui::{buttons, paint_row};
     let d = view.right_drawer.unwrap();
     let s = &view.styles;
     let mut inactive = HitMap::new();
@@ -1451,34 +1451,55 @@ pub(super) fn render_text_drawer(
     }
     let row = rows(&mut area, 1);
     if d.kind == DrawerKind::Review {
-        for (r, hit, label) in controls(row, view, list.reopen) {
-            paint_row(
-                frame.buffer_mut(),
-                r,
-                label,
-                if hit == StudioHit::ModalItem(ADD) {
+        let items: Vec<_> = controls(row, view, list.reopen)
+            .into_iter()
+            .map(|(_, hit, label)| {
+                let style = if hit == StudioHit::ModalItem(ADD) {
                     s.brand_pill_style(false)
                 } else {
                     s.keycap_style()
-                },
-            );
-            hits.push(r, hit)
-        }
+                };
+                (label, style, hit)
+            })
+            .collect();
+        buttons(frame.buffer_mut(), hits, row, &items);
     } else {
         paint_row(frame.buffer_mut(), row, &list.summary, s.secondary_style())
     }
-    for (row, (i, text)) in area.rows().zip(list.rows.into_iter().skip(d.scroll)) {
-        paint_row(
-            frame.buffer_mut(),
-            row,
-            &inline(&text),
-            if i == d.selected {
-                s.nav_selection()
-            } else {
-                s.primary_style()
-            },
-        );
-        hits.push(row, StudioHit::ModalItem(i));
+    let mut previous = None;
+    let rows_with_heading: Vec<_> = list
+        .rows
+        .into_iter()
+        .map(|(i, text)| {
+            let heading = previous != Some(i);
+            previous = Some(i);
+            (i, text, heading)
+        })
+        .collect();
+    for (row, (i, text, heading)) in area
+        .rows()
+        .zip(rows_with_heading.into_iter().skip(d.scroll))
+    {
+        let style = if i == d.selected {
+            s.nav_selection()
+        } else {
+            s.primary_style()
+        };
+        let mut label_row = row;
+        let mut edit_btn = None;
+        if heading && d.kind == DrawerKind::Review && !view.read_only {
+            let edit = if view.ui.ko { " 수정 " } else { " Edit " };
+            let w = 6;
+            if label_row.width > w + 4 {
+                edit_btn = Some((trailing(&mut label_row, w), edit));
+            }
+        }
+        paint_row(frame.buffer_mut(), label_row, &inline(&text), style);
+        hits.push(label_row, StudioHit::ModalItem(i));
+        if let Some((r, edit)) = edit_btn {
+            paint_row(frame.buffer_mut(), r, edit, s.keycap_style());
+            hits.push(r, StudioHit::CommentEdit(i));
+        }
     }
 }
 

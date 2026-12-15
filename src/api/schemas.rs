@@ -309,6 +309,15 @@ pub fn validate(key: &str, v: &Value, s: &Value) -> Result<()> {
                 || s["maximum"].as_f64().is_some_and(|m| n > m)
         })
     {
+        if let Some(values) = s["enum"].as_array() {
+            let list: Vec<&str> = values.iter().filter_map(Value::as_str).collect();
+            if !list.is_empty() {
+                return Err(bad(format!(
+                    "invalid {key} (expected one of: {})",
+                    list.join(", ")
+                )));
+            }
+        }
         return Err(bad(format!("invalid {key}")));
     }
     Ok(())

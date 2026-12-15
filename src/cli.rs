@@ -60,7 +60,15 @@ fn interactive(cmd: Command) -> Command {
     )
 }
 
-const CORE_FIELDS: [&str; 5] = ["title", "subject", "creator", "keywords", "description"];
+const CORE_FIELDS: [&str; 7] = [
+    "title",
+    "subject",
+    "creator",
+    "keywords",
+    "description",
+    "category",
+    "content-status",
+];
 
 /// Multi-file and package commands, outside the MCP catalog.
 fn package_commands(read_only: bool) -> [Command; 5] {
@@ -193,6 +201,8 @@ fn run_package(scope: &PathScope, name: &str, m: &ArgMatches, ro: bool) -> Resul
                 creator: field("creator"),
                 keywords: field("keywords"),
                 description: field("description"),
+                category: field("category"),
+                content_status: field("content-status"),
                 ..Default::default()
             };
             ops::core_properties(scope, path, patch, s("output-path"))?
@@ -273,7 +283,12 @@ impl CommandFactory for Cli {
                         _ => {}
                     }
                     if k == "action" {
-                        arg = arg.help(s.actions)
+                        arg = arg.help(s.actions);
+                    } else if let Some(values) = prop["enum"].as_array() {
+                        let list: Vec<&str> = values.iter().filter_map(Value::as_str).collect();
+                        if !list.is_empty() {
+                            arg = arg.help(list.join(" | "));
+                        }
                     }
                 }
                 sub = sub.arg(arg)
