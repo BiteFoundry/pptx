@@ -108,6 +108,23 @@ pub fn paint_left(
     if view.ui.filmstrip_open && !area.is_empty() {
         strip(view, thumbs, media, &mut slot, area);
     }
+    // The divider column is the strip's last one; light its right edge while
+    // it is hovered or dragged.
+    let drag = view.ui.filmstrip_drag.is_some();
+    if let Some(x) = view
+        .layout
+        .filmstrip_divider_x
+        .filter(|_| drag || view.ui.hover == Some(StudioHit::FilmstripDivider))
+    {
+        let [left, top, w, h] = cell_pixels(
+            Rect::new(x, slot.area.y, 1, slot.area.height),
+            slot.area,
+            view.cell_px,
+        );
+        let width = if drag { 3. } else { 2. };
+        slot.surf
+            .fill_rect([left + w - width, top, width, h], p.accent);
+    }
 }
 
 fn paint_rail(view: &StudioFrameView<'_>, bar: &mut Chrome<'_, '_>, mut rail: Rect) {
