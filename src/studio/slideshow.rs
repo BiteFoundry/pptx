@@ -315,16 +315,8 @@ pub fn paint_slideshow_base(
     }
     surf.clear(BLACK);
     let dst = fitted(surf, scene.width_pt, scene.height_pt);
-    render_scene_to_surface(
-        scene,
-        view.deck,
-        view.deck_epoch,
-        media,
-        fonts,
-        swash,
-        surf,
-        dst,
-    );
+    let key = super::chrome::studio_media_key(view.session_id, view.media_epoch);
+    render_scene_to_surface(scene, view.deck, key, media, fonts, swash, surf, dst);
 }
 
 fn paint_laser(show: &SlideshowState, surf: &mut PixelSurface<'_>, rect: [f32; 4]) -> bool {

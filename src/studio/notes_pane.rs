@@ -9,12 +9,13 @@ use bitefoundry_pixel_ui::{
     DrawCtx,
     UiFontRole::{Primary, Secondary},
 };
-use bitefoundry_tui_mouse::{visual_row_count, wrapped_click_to_byte_offset, HitMap};
+use bitefoundry_tui_mouse::{visual_col_to_byte_offset, visual_row_count, HitMap};
 use ratatui::{
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
     layout::{Margin, Rect},
 };
 use std::ops::Range;
+use unicode_width::UnicodeWidthChar;
 
 thread_local! {
     /// The draft as it was when Ctrl+A selected all of it. Any change, or
@@ -245,7 +246,8 @@ pub fn paint_notes(
     }
 
     // Use the same wrap boundaries as Editor::click, including wide characters.
-    let edge = |row, col| wrapped_click_to_byte_offset(text, field.width, row, col, 0);
+    let rows = wrapped_rows(text, field.width);
+    let edge = |row, col| row_edge(text, &rows, row, col);
     let at = if editing {
         text.floor_char_boundary(view.editor.caret)
     } else {
@@ -273,6 +275,36 @@ pub fn paint_notes(
         }
     }
     cursor
+}
+
+/// Every soft-wrapped row's byte range in one pass, split exactly like
+/// `bitefoundry_tui_mouse::wrapped_click_to_byte_offset` (`\n`, a trailing
+/// `\r`, wide and zero-width characters).
+fn wrapped_rows(text: &str, width: u16) -> Vec<(usize, usize)> {
+    let (mut rows, mut start) = (vec![], 0);
+    for raw in text.split('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let (mut row, mut row_w) = (start, 0u16);
+        for (i, ch) in line.char_indices() {
+            let w = ch.width().unwrap_or(0) as u16;
+            if w > 0 && row_w > 0 && row_w.saturating_add(w) > width {
+                rows.push((row, start + i));
+                (row, row_w) = (start + i, w);
+            } else {
+                row_w = row_w.saturating_add(w);
+            }
+        }
+        rows.push((row, start + line.len()));
+        start += raw.len() + 1;
+    }
+    rows
+}
+
+/// `wrapped_click_to_byte_offset(text, width, row, col, 0)` over precomputed rows.
+fn row_edge(text: &str, rows: &[(usize, usize)], row: usize, col: u16) -> usize {
+    rows.get(row).map_or(text.len(), |&(s, e)| {
+        s + visual_col_to_byte_offset(&text[s..e], col)
+    })
 }
 
 #[cfg(test)]
@@ -311,5 +343,38 @@ mod tests {
         assert_eq!(cursor(&app), None);
         assert!(app.active_notes_text().ends_with("여섯"));
         Ok(())
+    }
+
+    #[test]
+    fn single_pass_rows_match_wrapped_click_offsets() {
+        use bitefoundry_tui_mouse::wrapped_click_to_byte_offset;
+        let texts = [
+            "",
+            "hello world, speaker notes",
+            "가나다라마바사아자차카",
+            "a한b漢字c\n\n둘째 줄\r\nthird",
+            "trailing\n",
+            "abcd",
+            "ab가\u{0301}cd\n\u{0301}e\u{200B}f",
+        ];
+        for text in texts {
+            for width in 1..=6 {
+                let rows = wrapped_rows(text, width);
+                assert_eq!(
+                    rows.len(),
+                    visual_row_count(text, width),
+                    "{text:?} @ {width}"
+                );
+                for row in 0..rows.len() + 2 {
+                    for col in 0..=width + 1 {
+                        assert_eq!(
+                            row_edge(text, &rows, row, col),
+                            wrapped_click_to_byte_offset(text, width, row, col, 0),
+                            "{text:?} @ {width}: row {row} col {col}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

@@ -6,7 +6,7 @@ use super::{
 };
 use crate::render::{render_slide_rgba, MediaCache};
 use bitefoundry_pixel_ui::{
-    cell_pixels, rgba_to_premultiplied_pixmap, PixelHitCollector, PixelSurface,
+    cell_pixels, PixelHitCollector, PixelSurface,
     UiFontRole::{ScaleBadge, Secondary},
 };
 use bitefoundry_pptx::PptxDeck;
@@ -14,7 +14,7 @@ use bitefoundry_tui_mouse::HitMap;
 use cosmic_text::{FontSystem, SwashCache};
 use ratatui::layout::{Margin, Rect};
 use std::{collections::VecDeque, sync::Arc};
-use tiny_skia::{FilterQuality, Pixmap, Transform};
+use tiny_skia::{FilterQuality, IntSize, Pixmap, Transform};
 
 const CAPACITY: usize = 64;
 type ThumbnailKey = (u64, u32, u32, u32);
@@ -63,17 +63,25 @@ impl ThumbnailCache {
         media: &mut MediaCache,
     ) -> Option<Arc<Pixmap>> {
         let key = (deck_epoch, slide_id, w_px, h_px);
-        let pix = if let Some(i) = self.entries.iter().position(|(k, _)| *k == key) {
-            self.hits += 1;
-            self.entries.remove(i)?.1
-        } else {
-            let rgba = render_slide_rgba(deck, slide_id, w_px, h_px, fonts, swash, media).ok()?;
-            let pix = rgba_to_premultiplied_pixmap(w_px, h_px, &rgba)?;
-            if self.len() == CAPACITY {
-                self.entries.pop_front();
-            }
-            Arc::new(pix)
-        };
+        if let Some(pix) = self.get_cached(key) {
+            return Some(pix);
+        }
+        // Stage 3C: switch to render_slide_pixmap with media_key
+        let rgba = render_slide_rgba(deck, slide_id, w_px, h_px, fonts, swash, media).ok()?;
+        // `render_slide_rgba` returns `Pixmap::take()`, already premultiplied.
+        let pix = Arc::new(Pixmap::from_vec(rgba, IntSize::from_wh(w_px, h_px)?)?);
+        if self.len() == CAPACITY {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, pix.clone()));
+        Some(pix)
+    }
+
+    /// A cached thumbnail, promoted to most recently used; never renders.
+    pub(super) fn get_cached(&mut self, key: ThumbnailKey) -> Option<Arc<Pixmap>> {
+        let i = self.entries.iter().position(|(k, _)| *k == key)?;
+        let pix = self.entries.remove(i)?.1;
+        self.hits += 1;
         self.entries.push_back((key, pix.clone()));
         Some(pix)
     }
@@ -88,9 +96,25 @@ pub fn paint_left(
     surf: &mut PixelSurface<'_>,
     hits: &mut HitMap<StudioHit>,
 ) {
+    paint_left_budgeted(view, thumbs, media, fonts, swash, surf, hits, None);
+}
+
+/// Like [`paint_left`], rendering at most `budget` missing thumbnails.
+/// Returns whether a thumbnail is still pending.
+#[expect(clippy::too_many_arguments, reason = "plus a budget")]
+pub(super) fn paint_left_budgeted(
+    view: &StudioFrameView<'_>,
+    thumbs: &mut ThumbnailCache,
+    media: &mut MediaCache,
+    fonts: &mut FontSystem,
+    swash: &mut SwashCache,
+    surf: &mut PixelSurface<'_>,
+    hits: &mut HitMap<StudioHit>,
+    budget: Option<usize>,
+) -> bool {
     let mut area = view.layout.left;
     if area.is_empty() {
-        return;
+        return false;
     }
     let p = &view.palette;
     surf.clear(p.chrome_rail);
@@ -105,9 +129,9 @@ pub fn paint_left(
     let [_, _, w, h] = cell_pixels(rail, slot.area, view.cell_px);
     slot.tile(view, rail, |bar| paint_rail(view, bar, rail));
     slot.surf.fill_rect([w - 1., 0., 1., h], p.hairline);
-    if view.ui.filmstrip_open && !area.is_empty() {
-        strip(view, thumbs, media, &mut slot, area);
-    }
+    let pending = view.ui.filmstrip_open
+        && !area.is_empty()
+        && strip(view, thumbs, media, &mut slot, area, budget);
     // The divider column is the strip's last one; light its right edge while
     // it is hovered or dragged.
     let drag = view.ui.filmstrip_drag.is_some();
@@ -125,6 +149,7 @@ pub fn paint_left(
         slot.surf
             .fill_rect([left + w - width, top, width, h], p.accent);
     }
+    pending
 }
 
 fn paint_rail(view: &StudioFrameView<'_>, bar: &mut Chrome<'_, '_>, mut rail: Rect) {
@@ -181,17 +206,33 @@ pub fn paint_filmstrip_overlay(
     surf: &mut PixelSurface<'_>,
     hits: &mut HitMap<StudioHit>,
 ) {
-    if let Some(area) = view.layout.filmstrip_overlay {
-        hits.push(area, StudioHit::ModalCard);
-        let mut slot = Slot {
-            area,
-            surf,
-            hits,
-            fonts,
-            swash,
-        };
-        strip(view, thumbs, media, &mut slot, area);
-    }
+    paint_filmstrip_overlay_budgeted(view, thumbs, media, fonts, swash, surf, hits, None);
+}
+
+/// Like [`paint_filmstrip_overlay`] with a thumbnail budget; returns pending.
+#[expect(clippy::too_many_arguments, reason = "plus a budget")]
+pub(super) fn paint_filmstrip_overlay_budgeted(
+    view: &StudioFrameView<'_>,
+    thumbs: &mut ThumbnailCache,
+    media: &mut MediaCache,
+    fonts: &mut FontSystem,
+    swash: &mut SwashCache,
+    surf: &mut PixelSurface<'_>,
+    hits: &mut HitMap<StudioHit>,
+    budget: Option<usize>,
+) -> bool {
+    let Some(area) = view.layout.filmstrip_overlay else {
+        return false;
+    };
+    hits.push(area, StudioHit::ModalCard);
+    let mut slot = Slot {
+        area,
+        surf,
+        hits,
+        fonts,
+        swash,
+    };
+    strip(view, thumbs, media, &mut slot, area, budget)
 }
 
 fn strip(
@@ -200,7 +241,9 @@ fn strip(
     media: &mut MediaCache,
     slot: &mut Slot<'_, '_>,
     mut area: Rect,
-) {
+    mut budget: Option<usize>,
+) -> bool {
+    let mut pending = false;
     let p = view.palette;
     let origin = slot.area;
     let px = |r| cell_pixels(r, origin, view.cell_px);
@@ -210,7 +253,7 @@ fn strip(
     let (cw, ch) = (f32::from(view.cell_px.0), f32::from(view.cell_px.1));
     let size = &view.deck.summary().slide_size;
     if size.cx_emu <= 0 || size.cy_emu <= 0 {
-        return;
+        return false;
     }
     let aspect = size.cx_emu as f32 / size.cy_emu as f32;
     let gutter = (view.deck.slides().len().to_string().len() as u16 + 1).max(3);
@@ -218,7 +261,7 @@ fn strip(
     let tw = available.min((h - ch).max(ch) * aspect).floor();
     let th = (tw / aspect).round();
     if !(tw >= 1. && th >= 1.) {
-        return;
+        return false;
     }
     let card_rows = (th / ch).ceil() as u16 + 1;
     let mut insertion = None;
@@ -293,16 +336,22 @@ fn strip(
         let left = left + ((available - tw) / 2.).floor();
         let top = top + ((f32::from(card_rows) * ch - th) / 2.).floor();
         slot.surf.shadow([left, top, tw, th], 1.);
-        if let Some(pix) = thumbs.get_or_render(
-            view.deck,
-            view.deck_epoch,
-            id,
-            tw as u32,
-            th as u32,
-            slot.fonts,
-            slot.swash,
-            media,
-        ) {
+        let (epoch, size) = (view.slide_epoch(id), (tw as u32, th as u32));
+        // Cache hits are free; each miss spends one unit of the budget.
+        let pix = match thumbs.get_cached((epoch, id, size.0, size.1)) {
+            Some(pix) => Some(pix),
+            None if budget == Some(0) => {
+                pending = true;
+                slot.surf.fill_rect([left, top, tw, th], p.paper_bg);
+                None
+            }
+            None => {
+                budget = budget.map(|b| b - 1);
+                let (fonts, swash) = (&mut *slot.fonts, &mut *slot.swash);
+                thumbs.get_or_render(view.deck, epoch, id, size.0, size.1, fonts, swash, media)
+            }
+        };
+        if let Some(pix) = pix {
             slot.surf.draw_pixmap(
                 pix.as_ref().as_ref(),
                 Transform::from_translate(left, top),
@@ -338,6 +387,7 @@ fn strip(
     if let Some(y) = insertion {
         slot.surf.fill_rect([x + 4., y, w - 8., 3.], p.accent);
     }
+    pending
 }
 
 #[cfg(test)]
@@ -347,6 +397,7 @@ mod tests {
         chrome::tests::{draw, AREA},
         StudioApp, StudioFonts, StudioLayout,
     };
+    use bitefoundry_pptx::PptxEdit;
     use bitefoundry_tui_mouse::{DragDropState, DropFeedback, DropPosition};
 
     #[test]
@@ -473,6 +524,57 @@ mod tests {
         assert!(hits
             .find_rect(|t| *t == StudioHit::FilmstripSlide(first))
             .is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn budgeted_thumbnails_fill_in_over_frames_and_survive_other_edits() -> anyhow::Result<()> {
+        let mut app = StudioApp::blank(false, false)?;
+        for _ in 0..4 {
+            app.perform_action(ActionId::NewSlide);
+        }
+        app.layout = StudioLayout::compute(Rect::new(0, 0, 144, 80), &app.ui);
+        let mut fonts = StudioFonts::default();
+        let (mut thumbs, mut media) = (ThumbnailCache::new(), MediaCache::new());
+        let mut paint = |app: &StudioApp, thumbs: &mut ThumbnailCache, budget| {
+            let view = app.frame_view();
+            let mut pending = false;
+            draw(&view, &mut fonts, view.layout.left, |ctx, hits| {
+                let (fonts, swash, surf) = (&mut *ctx.fonts, &mut *ctx.swash, &mut *ctx.surf);
+                pending = paint_left_budgeted(
+                    &view, thumbs, &mut media, fonts, swash, surf, hits, budget,
+                );
+            });
+            pending
+        };
+        assert!(paint(&app, &mut thumbs, Some(2)));
+        assert_eq!((thumbs.len(), thumbs.cache_hits()), (2, 0));
+        assert!(paint(&app, &mut thumbs, Some(2)));
+        assert_eq!((thumbs.len(), thumbs.cache_hits()), (4, 2));
+        assert!(!paint(&app, &mut thumbs, Some(2)));
+        assert_eq!((thumbs.len(), thumbs.cache_hits()), (5, 6));
+        // Hits spend no budget, so an empty one still paints every card.
+        assert!(!paint(&app, &mut thumbs, Some(0)));
+        assert_eq!((thumbs.len(), thumbs.cache_hits()), (5, 11));
+        let [a, b] = [0, 1].map(|i| app.session.deck().slides()[i].slide_id);
+        let kept = thumbs
+            .entries
+            .iter()
+            .find(|(k, _)| k.1 == b)
+            .cloned()
+            .unwrap();
+        let hide = PptxEdit::SetSlideHidden {
+            slide_id: a,
+            hidden: true,
+        };
+        app.apply_deck_edits(&[hide], None)?;
+        assert!(paint(&app, &mut thumbs, Some(0)));
+        assert_eq!(thumbs.len(), 5);
+        assert!(!paint(&app, &mut thumbs, None));
+        assert_eq!(thumbs.len(), 6);
+        let same =
+            |(k, pix): &(ThumbnailKey, Arc<Pixmap>)| *k == kept.0 && Arc::ptr_eq(pix, &kept.1);
+        assert!(thumbs.entries.iter().any(same));
         Ok(())
     }
 }
