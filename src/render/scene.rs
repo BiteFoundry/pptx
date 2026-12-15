@@ -362,7 +362,6 @@ impl SlideScene {
     /// now. Ok(false) leaves the scene alone: tables, groups, charts, pictures,
     /// connectors, shapes that grow to fit text, and slides with links or list
     /// overrides need a full build.
-    #[allow(dead_code)] // Stage 3C
     pub(crate) fn rebuild_shape(
         &mut self,
         deck: &PptxDeck,

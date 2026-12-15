@@ -404,7 +404,6 @@ pub fn svg_to_png_bytes(svg: &[u8], w: u32, h: u32) -> anyhow::Result<Vec<u8>> {
 
 /// An SVG parsed once and rasterized at its natural size, shrunk to fit `max_side`
 /// pixels, as a PNG with that natural size.
-#[allow(dead_code)] // Stage 3C
 pub(crate) fn svg_to_png_fitted(
     svg: &[u8],
     max_side: u32,

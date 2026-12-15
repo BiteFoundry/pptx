@@ -1060,17 +1060,8 @@ pub fn load_picture(path: &Path) -> Result<LoadedPicture> {
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
     if svg || info.is_some_and(|i| i.mime == "image/svg+xml") {
-        let tree =
-            resvg::usvg::Tree::from_data(&raw, &Default::default()).context("Unreadable SVG")?;
-        let (w, h) = (
-            f64::from(tree.size().width()),
-            f64::from(tree.size().height()),
-        );
-        let scale = (1024. / w.max(h)).min(1.);
-        let px = |v: f64| ((v * scale).round() as u32).max(1);
-        // Stage 3C: switch to render::svg_to_png_fitted
-        let png = crate::render::svg_to_png_bytes(&raw, px(w), px(h))?;
-        return Ok((png, Some(raw), (w, h)));
+        let (png, size) = crate::render::svg_to_png_fitted(&raw, 1024).context("Unreadable SVG")?;
+        return Ok((png, Some(raw), size));
     }
     let info = info.context("Unsupported picture format")?;
     // A metafile without a placeable header has no size.
@@ -1889,7 +1880,7 @@ pub fn table_style_presets() -> &'static [(&'static str, &'static str)] {
     ]
 }
 
-const CURATED_FONTS: [&str; 10] = [
+const CURATED_FONTS: [&str; 12] = [
     "Calibri",
     "Arial",
     "Segoe UI",
@@ -1900,6 +1891,8 @@ const CURATED_FONTS: [&str; 10] = [
     "Times New Roman",
     "Consolas",
     "Courier New",
+    "Aptos",
+    "Noto Sans CJK KR",
 ];
 
 /// Curated fonts, then installed families sorted and unique, whose names

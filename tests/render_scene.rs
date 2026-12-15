@@ -768,6 +768,62 @@ fn backgrounds_and_transformed_clipping() {
 }
 
 #[test]
+fn empty_and_rotated_clips_do_not_leak() {
+    use bitefoundry_pixel_ui::PixelSurface;
+    let deck = PptxDeck::blank().unwrap();
+    let mut fonts = FontSystem::new();
+    let mut scene = SlideScene::build(&deck, 256, &mut fonts).unwrap();
+    let rect = geom_paths::preset_geom_path("rect", &[], 960., 540.).outline();
+    scene.ops.extend([
+        // Disjoint nested clips form an empty clip: red fill must not paint anywhere.
+        SceneOp::PushClip([10., 10., 40., 40.]),
+        SceneOp::PushClip([100., 10., 40., 40.]),
+        SceneOp::FillPath {
+            path: rect.clone(),
+            fill: SceneFill::Solid([255, 0, 0, 255]),
+            even_odd: false,
+        },
+        SceneOp::PopClip,
+        SceneOp::PopClip,
+        // 45-degree rotated 100x100 clip centered near (300, 200): center is inside,
+        // axis-aligned bounding-box corner (300 - 65, 200 - 65) is outside the diamond.
+        SceneOp::PushTransform([
+            std::f32::consts::FRAC_1_SQRT_2,
+            std::f32::consts::FRAC_1_SQRT_2,
+            -std::f32::consts::FRAC_1_SQRT_2,
+            std::f32::consts::FRAC_1_SQRT_2,
+            300.,
+            200.,
+        ]),
+        SceneOp::PushClip([-50., -50., 100., 100.]),
+        SceneOp::FillPath {
+            path: geom_paths::preset_geom_path("rect", &[], 200., 200.).outline(),
+            fill: SceneFill::Solid([0, 200, 0, 255]),
+            even_odd: false,
+        },
+        SceneOp::PopClip,
+        SceneOp::PopTransform,
+    ]);
+    let mut data = vec![0; 960 * 540 * 4];
+    render_scene_to_surface(
+        &scene,
+        &deck,
+        deck.package().revision(),
+        &mut MediaCache::new(),
+        &mut fonts,
+        &mut SwashCache::new(),
+        &mut PixelSurface::new(&mut data, 960, 540),
+        [0., 0., 960., 540.],
+    );
+    assert_ne!(pixel(&data, 20, 20), [255, 0, 0, 255]);
+    assert_ne!(pixel(&data, 120, 20), [255, 0, 0, 255]);
+    // Inside the rotated rect (x,y) = (10,10) in local coords -> ~(300, 214).
+    assert_eq!(pixel(&data, 300, 214), [0, 200, 0, 255]);
+    // Outside the rotated rect inside its AABB corner -> must not be green.
+    assert_ne!(pixel(&data, 240, 140), [0, 200, 0, 255]);
+}
+
+#[test]
 fn custom_paths_and_presets() {
     use geom_paths::*;
     let outline = CustomPath {

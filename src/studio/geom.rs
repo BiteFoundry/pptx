@@ -653,29 +653,20 @@ pub struct StudioFrameView<'a> {
     pub bold_state: TriState,
     pub italic_state: TriState,
     pub underline_state: TriState,
-    #[allow(dead_code)] // Stage 3B
     pub(crate) session_id: u64,
-    #[allow(dead_code)] // Stage 3B
     pub(crate) scene_gen: u64,
-    #[allow(dead_code)] // Stage 3B
     pub(crate) media_epoch: u64,
-    #[allow(dead_code)] // Stage 3B
     pub(crate) font_gen: u64,
     /// Epoch of every slide without its own entry in `slide_epochs`.
     pub(crate) slide_epoch_base: u64,
     pub(crate) slide_epochs: &'a BTreeMap<u32, u64>,
-    #[allow(dead_code)] // Stage 3B
     pub(crate) active_shapes: Option<&'a [ShapeNode]>,
-    #[allow(dead_code)] // Stage 3B
     pub(crate) active_comments: Option<&'a [CommentEntry]>,
-    #[allow(dead_code)] // Stage 3B
     pub(crate) draw_inline_strip: bool,
-    #[allow(dead_code)] // Stage 3B
     pub(crate) f6_locked: bool,
 }
 
 impl StudioFrameView<'_> {
-    #[allow(dead_code)] // Stage 3B
     pub(crate) fn slide_epoch(&self, slide_id: u32) -> u64 {
         self.slide_epochs
             .get(&slide_id)
@@ -696,7 +687,6 @@ impl DirtySlots {
     pub(super) const NOTES: Self = Self(1 << 3);
     pub(super) const STATUS: Self = Self(1 << 4);
     pub(super) const RIGHT_DRAWER: Self = Self(1 << 5);
-    #[allow(dead_code)] // Stage 3B
     pub(super) const FIND: Self = Self(1 << 6);
     pub(super) const OVERLAY: Self = Self(1 << 7);
     pub(super) const BASE: Self = Self(0x7F);
@@ -747,7 +737,6 @@ pub(super) struct PaintKey {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // Stage 3B
 pub(super) struct CanvasCacheKey {
     pub(super) session_id: u64,
     pub(super) deck_epoch: u64,
@@ -762,9 +751,7 @@ pub(super) struct CanvasCacheKey {
 
 #[derive(Default)]
 pub(super) struct CanvasRasterCache {
-    #[allow(dead_code)] // Stage 3B
     pub(super) key: Option<CanvasCacheKey>,
-    #[allow(dead_code)] // Stage 3B
     pub(super) pixmap: Option<tiny_skia::Pixmap>,
 }
 

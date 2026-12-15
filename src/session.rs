@@ -122,7 +122,7 @@ impl DeckSession {
         &self.deck
     }
 
-    #[allow(dead_code)] // Stage 3B/tests
+    #[cfg(test)]
     pub(crate) fn history_bytes(&self) -> usize {
         self.history_bytes
     }

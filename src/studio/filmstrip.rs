@@ -4,7 +4,10 @@ use super::{
     icons::paint_action_icon,
     ActionId, StudioFrameView, StudioHit,
 };
-use crate::render::{render_slide_rgba, MediaCache};
+use crate::render::{
+    raster::{render_slide_pixmap, studio_media_key},
+    MediaCache,
+};
 use bitefoundry_pixel_ui::{
     cell_pixels, PixelHitCollector, PixelSurface,
     UiFontRole::{ScaleBadge, Secondary},
@@ -14,7 +17,7 @@ use bitefoundry_tui_mouse::HitMap;
 use cosmic_text::{FontSystem, SwashCache};
 use ratatui::layout::{Margin, Rect};
 use std::{collections::VecDeque, sync::Arc};
-use tiny_skia::{FilterQuality, IntSize, Pixmap, Transform};
+use tiny_skia::{FilterQuality, Pixmap, Transform};
 
 const CAPACITY: usize = 64;
 type ThumbnailKey = (u64, u32, u32, u32);
@@ -62,14 +65,42 @@ impl ThumbnailCache {
         swash: &mut SwashCache,
         media: &mut MediaCache,
     ) -> Option<Arc<Pixmap>> {
+        self.get_or_render_with_media(
+            deck,
+            deck_epoch,
+            deck.package().revision() | (1u64 << 63),
+            slide_id,
+            w_px,
+            h_px,
+            fonts,
+            swash,
+            media,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Key dimensions, media epoch key and caller-owned raster resources"
+    )]
+    fn get_or_render_with_media(
+        &mut self,
+        deck: &PptxDeck,
+        deck_epoch: u64,
+        media_key: u64,
+        slide_id: u32,
+        w_px: u32,
+        h_px: u32,
+        fonts: &mut FontSystem,
+        swash: &mut SwashCache,
+        media: &mut MediaCache,
+    ) -> Option<Arc<Pixmap>> {
         let key = (deck_epoch, slide_id, w_px, h_px);
         if let Some(pix) = self.get_cached(key) {
             return Some(pix);
         }
-        // Stage 3C: switch to render_slide_pixmap with media_key
-        let rgba = render_slide_rgba(deck, slide_id, w_px, h_px, fonts, swash, media).ok()?;
-        // `render_slide_rgba` returns `Pixmap::take()`, already premultiplied.
-        let pix = Arc::new(Pixmap::from_vec(rgba, IntSize::from_wh(w_px, h_px)?)?);
+        let pix = Arc::new(
+            render_slide_pixmap(deck, slide_id, media_key, w_px, h_px, fonts, swash, media).ok()?,
+        );
         if self.len() == CAPACITY {
             self.entries.pop_front();
         }
@@ -348,7 +379,17 @@ fn strip(
             None => {
                 budget = budget.map(|b| b - 1);
                 let (fonts, swash) = (&mut *slot.fonts, &mut *slot.swash);
-                thumbs.get_or_render(view.deck, epoch, id, size.0, size.1, fonts, swash, media)
+                thumbs.get_or_render_with_media(
+                    view.deck,
+                    epoch,
+                    studio_media_key(view.session_id, view.media_epoch),
+                    id,
+                    size.0,
+                    size.1,
+                    fonts,
+                    swash,
+                    media,
+                )
             }
         };
         if let Some(pix) = pix {

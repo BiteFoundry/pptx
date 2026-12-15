@@ -1,6 +1,6 @@
 # pptx
 
-Version 0.5.0 is a terminal presentation studio for ISO/IEC 29500 files (`.pptx` and `.pptm`).
+Version 0.5.1 is a terminal presentation studio for ISO/IEC 29500 files (`.pptx` and `.pptm`).
 Author, format, present (`F5`), audit, and export slide decks interactively—or drive the same 37 typed operations from the CLI, local HTTP API, and both MCP transports (`stdio` and Streamable HTTP).
 
 ## Install & Start Slide Studio

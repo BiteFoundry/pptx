@@ -690,7 +690,6 @@ pub(crate) fn render_slide_pixmap(
 }
 
 /// The media key of a studio session at `media_epoch`; its top bit is clear.
-#[allow(dead_code)] // Stage 3C
 pub(crate) fn studio_media_key(session_id: u64, media_epoch: u64) -> u64 {
     super::hash(&[&session_id.to_le_bytes(), &media_epoch.to_le_bytes()]) & !(1u64 << 63)
 }

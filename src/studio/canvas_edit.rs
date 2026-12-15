@@ -609,6 +609,31 @@ fn reshape(app: &mut StudioApp, node: ShapeNode, release: bool) -> Result<()> {
     apply(app, &[edit], BTreeSet::from([id]))
 }
 
+fn update_preview_scene(
+    app: &mut StudioApp,
+    slide: u32,
+    inherit: &Inheritance,
+    shapes: &[ShapeNode],
+    edited: Option<&ShapeNode>,
+) -> Result<()> {
+    app.ensure_system_fonts();
+    app.ensure_embedded_fonts();
+    let deck = app.session.deck();
+    if let (Some(shape), Some((epoch, id, scene))) = (edited, app.scene.as_mut()) {
+        if *epoch == app.deck_epoch
+            && *id == slide
+            && scene.rebuild_shape(deck, &mut app.fonts.fonts, inherit, shape)?
+        {
+            app.bump_scene_gen();
+            return Ok(());
+        }
+    }
+    let scene =
+        SlideScene::from_parts_no_fonts(deck, slide, &mut app.fonts.fonts, inherit, shapes)?;
+    app.set_scene(slide, scene);
+    Ok(())
+}
+
 fn preview_node(app: &mut StudioApp, node: &ShapeNode) -> Result<()> {
     fn put(nodes: &mut [ShapeNode], node: &ShapeNode) {
         for n in nodes {
@@ -623,11 +648,7 @@ fn preview_node(app: &mut StudioApp, node: &ShapeNode) -> Result<()> {
     let snap = snapshot(app, slide)?;
     let mut shapes = snap.shapes.clone();
     put(&mut shapes, node);
-    let deck = app.session.deck();
-    // Stage 3C: call SlideScene::rebuild_shape before from_parts fallback
-    let scene = SlideScene::from_parts(deck, slide, &mut app.fonts.fonts, &snap.inherit, &shapes)?;
-    app.set_scene(slide, scene);
-    Ok(())
+    update_preview_scene(app, slide, &snap.inherit, &shapes, Some(node))
 }
 
 /// Drags that show the edited shape itself, through [preview_node].
@@ -1625,7 +1646,6 @@ thread_local! {
 }
 
 /// Forget the open text draft and the parsed slide behind previews.
-#[allow(dead_code)] // Stage 3C
 pub(super) fn clear_working() {
     WORKING.set(None);
     SNAPSHOT.set(None);
@@ -1710,10 +1730,12 @@ fn preview(app: &mut StudioApp, id: u32, working: &Working) -> Result<()> {
     } else {
         replace(&mut shapes, id, &working.body, app.ui.table_cell);
     }
-    // Stage 3C: call SlideScene::rebuild_shape before from_parts fallback
-    let scene = SlideScene::from_parts(deck, slide, &mut app.fonts.fonts, &inherit, &shapes)?;
-    app.set_scene(slide, scene);
-    Ok(())
+    let edited = working
+        .guide
+        .is_none()
+        .then(|| shapes.iter().find(|s| s.id == id))
+        .flatten();
+    update_preview_scene(app, slide, &inherit, &shapes, edited)
 }
 
 fn draft_for(id: u32, w: &Working, selection: Option<(usize, usize)>) -> InPlaceTextDraft {
@@ -3714,15 +3736,40 @@ pub fn paint_canvas_stage(
     surf: &mut PixelSurface<'_>,
     hits: &mut HitMap<StudioHit>,
 ) -> Option<(u16, u16)> {
+    paint_canvas_stage_inner(view, scene, media, fonts, swash, None, surf, hits)
+}
+
+#[expect(clippy::too_many_arguments, reason = "plus the canvas cache")]
+pub(super) fn paint_canvas_stage_cached(
+    view: &StudioFrameView<'_>,
+    scene: &SlideScene,
+    media: &mut MediaCache,
+    fonts: &mut FontSystem,
+    swash: &mut SwashCache,
+    cache: &mut super::geom::CanvasRasterCache,
+    surf: &mut PixelSurface<'_>,
+    hits: &mut HitMap<StudioHit>,
+) -> Option<(u16, u16)> {
+    paint_canvas_stage_inner(view, scene, media, fonts, swash, Some(cache), surf, hits)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared cached/uncached entry point"
+)]
+fn paint_canvas_stage_inner(
+    view: &StudioFrameView<'_>,
+    scene: &SlideScene,
+    media: &mut MediaCache,
+    fonts: &mut FontSystem,
+    swash: &mut SwashCache,
+    cache: Option<&mut super::geom::CanvasRasterCache>,
+    surf: &mut PixelSurface<'_>,
+    hits: &mut HitMap<StudioHit>,
+) -> Option<(u16, u16)> {
     if view.manip.text_draft.is_some() || popovers::active(view) {
         // Both editors paint their own caret in place of the legacy strip.
-        // Stage 3C: remove ui clone once chrome checks draw_inline_strip
-        let ui = super::StudioUiState {
-            edit_mode: EditMode::Normal,
-            ..view.ui.clone()
-        };
         let base = StudioFrameView {
-            ui: &ui,
             draw_inline_strip: false,
             deck_title: view.deck_title.clone(),
             active_notes: view.active_notes.clone(),
@@ -3732,9 +3779,19 @@ pub fn paint_canvas_stage(
             styles: view.styles.clone(),
             ..*view
         };
-        chrome::paint_canvas_stage(&base, scene, media, fonts, swash, surf, hits);
+        match cache {
+            Some(c) => {
+                chrome::paint_canvas_stage_cached(&base, scene, media, fonts, swash, c, surf, hits)
+            }
+            None => chrome::paint_canvas_stage(&base, scene, media, fonts, swash, surf, hits),
+        }
     } else {
-        chrome::paint_canvas_stage(view, scene, media, fonts, swash, surf, hits);
+        match cache {
+            Some(c) => {
+                chrome::paint_canvas_stage_cached(view, scene, media, fonts, swash, c, surf, hits)
+            }
+            None => chrome::paint_canvas_stage(view, scene, media, fonts, swash, surf, hits),
+        }
     }
     let area = view.layout.canvas;
     if area.is_empty() {
