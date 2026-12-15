@@ -9,7 +9,7 @@ use crate::{
 };
 use bitefoundry_media::TerminalImageProtocol;
 use bitefoundry_pixel_ui::StudioPalette;
-use bitefoundry_pptx::{PptxDeck, TextStyle, Transform2D};
+use bitefoundry_pptx::{CommentEntry, PptxDeck, ShapeNode, TextStyle, Transform2D};
 use bitefoundry_theme::{BrandAccent, SemanticStyles};
 use bitefoundry_tui_chrome::{ConfirmSpec, Editor, PaletteState, ToastLevel};
 use bitefoundry_tui_mouse::{DragDropState, PaneDividerDrag};
@@ -653,6 +653,146 @@ pub struct StudioFrameView<'a> {
     pub bold_state: TriState,
     pub italic_state: TriState,
     pub underline_state: TriState,
+    #[allow(dead_code)] // Stage 3B
+    pub(crate) session_id: u64,
+    #[allow(dead_code)] // Stage 3B
+    pub(crate) scene_gen: u64,
+    #[allow(dead_code)] // Stage 3B
+    pub(crate) media_epoch: u64,
+    #[allow(dead_code)] // Stage 3B
+    pub(crate) font_gen: u64,
+    /// Epoch of every slide without its own entry in `slide_epochs`.
+    pub(crate) slide_epoch_base: u64,
+    pub(crate) slide_epochs: &'a BTreeMap<u32, u64>,
+    #[allow(dead_code)] // Stage 3B
+    pub(crate) active_shapes: Option<&'a [ShapeNode]>,
+    #[allow(dead_code)] // Stage 3B
+    pub(crate) active_comments: Option<&'a [CommentEntry]>,
+    #[allow(dead_code)] // Stage 3B
+    pub(crate) draw_inline_strip: bool,
+    #[allow(dead_code)] // Stage 3B
+    pub(crate) f6_locked: bool,
+}
+
+impl StudioFrameView<'_> {
+    #[allow(dead_code)] // Stage 3B
+    pub(crate) fn slide_epoch(&self, slide_id: u32) -> u64 {
+        self.slide_epochs
+            .get(&slide_id)
+            .copied()
+            .unwrap_or(self.slide_epoch_base)
+    }
+}
+
+/// Screen slots a paint must redraw: bits 0..=6 follow the `SLOT_*` regions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct DirtySlots(u8);
+
+impl DirtySlots {
+    pub(super) const NONE: Self = Self(0);
+    pub(super) const TOP: Self = Self(1 << 0);
+    pub(super) const LEFT: Self = Self(1 << 1);
+    pub(super) const CANVAS: Self = Self(1 << 2);
+    pub(super) const NOTES: Self = Self(1 << 3);
+    pub(super) const STATUS: Self = Self(1 << 4);
+    pub(super) const RIGHT_DRAWER: Self = Self(1 << 5);
+    #[allow(dead_code)] // Stage 3B
+    pub(super) const FIND: Self = Self(1 << 6);
+    pub(super) const OVERLAY: Self = Self(1 << 7);
+    pub(super) const BASE: Self = Self(0x7F);
+    pub(super) const ALL: Self = Self(0xFF);
+
+    pub(super) fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub(super) fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub(super) fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+
+    pub(super) fn from_slot(slot: usize) -> Self {
+        Self(if slot <= 6 { 1 << slot } else { 0 })
+    }
+}
+
+impl std::ops::BitOr for DirtySlots {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for DirtySlots {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+/// Inputs that force a full repaint when they change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PaintKey {
+    pub(super) area: Rect,
+    pub(super) cell: (u16, u16),
+    pub(super) protocol: TerminalImageProtocol,
+    pub(super) ko: bool,
+    pub(super) dark: bool,
+    pub(super) no_color: bool,
+    pub(super) slideshow: bool,
+    pub(super) layout: StudioLayout,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Stage 3B
+pub(super) struct CanvasCacheKey {
+    pub(super) session_id: u64,
+    pub(super) deck_epoch: u64,
+    pub(super) scene_gen: u64,
+    pub(super) media_epoch: u64,
+    pub(super) font_gen: u64,
+    pub(super) slide_id: u32,
+    pub(super) dst_bits: [u32; 4],
+    pub(super) canvas_px: [u32; 2],
+    pub(super) clip_px: [i32; 4],
+}
+
+#[derive(Default)]
+pub(super) struct CanvasRasterCache {
+    #[allow(dead_code)] // Stage 3B
+    pub(super) key: Option<CanvasCacheKey>,
+    #[allow(dead_code)] // Stage 3B
+    pub(super) pixmap: Option<tiny_skia::Pixmap>,
+}
+
+impl CanvasRasterCache {
+    pub(super) fn clear(&mut self) {
+        self.key = None;
+        self.pixmap = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DirtySlots as D;
+
+    #[test]
+    fn dirty_slots_combine_and_map_slots() {
+        let mut d = D::NONE;
+        assert!(d.is_empty() && D::default() == D::NONE);
+        d |= D::TOP;
+        assert_eq!(d | D::NOTES, D::from_slot(0) | D::from_slot(3));
+        assert!(d.contains(D::TOP) && !d.contains(D::TOP | D::LEFT));
+        assert!(d.intersects(D::TOP | D::LEFT) && !d.intersects(D::OVERLAY));
+        assert_eq!(D::from_slot(6), D::FIND);
+        assert_eq!(D::from_slot(7), D::NONE);
+        assert!(D::ALL.contains(D::BASE | D::OVERLAY) && !D::BASE.intersects(D::OVERLAY));
+        let all = (0..7).fold(D::NONE, |d, s| d | D::from_slot(s));
+        assert_eq!(all, D::BASE);
+    }
 }
 
 #[test]

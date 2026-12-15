@@ -1,6 +1,6 @@
 [package]
 name = "pptx-cli"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 description = "ISO/IEC 29500 (.pptx/.pptm) terminal presentation workspace with CLI, HTTP API and MCP"
 license = "MIT"
@@ -29,17 +29,17 @@ path = "src/main.rs"
 anyhow = "1"
 arboard = { version = "3.6", default-features = false, features = ["image-data"] }
 axum = "0.8"
-bitefoundry-mcp = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.14.0" }
-bitefoundry-media = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.14.0", default-features = false }
-bitefoundry-pixel-ui = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.14.0" }
-bitefoundry-runtime = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.14.0", default-features = false, features = ["cli", "desktop"] }
-bitefoundry-serve = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.14.0", features = ["mcp"] }
-bitefoundry-sqlite = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.14.0", features = ["bundled"] }
-bitefoundry-theme = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.14.0" }
-bitefoundry-tui-chrome = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.14.0" }
-bitefoundry-tui-mouse = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.14.0" }
-bitefoundry-pptx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.18.0", features = ["serde"] }
-bitefoundry-xlsx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.18.0", default-features = false }
+bitefoundry-mcp = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.14.1" }
+bitefoundry-media = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.14.1", default-features = false }
+bitefoundry-pixel-ui = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.14.1" }
+bitefoundry-runtime = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.14.1", default-features = false, features = ["cli", "desktop"] }
+bitefoundry-serve = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.14.1", features = ["mcp"] }
+bitefoundry-sqlite = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.14.1", features = ["bundled"] }
+bitefoundry-theme = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.14.1" }
+bitefoundry-tui-chrome = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.14.1" }
+bitefoundry-tui-mouse = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.14.1" }
+bitefoundry-pptx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.18.1", features = ["serde"] }
+bitefoundry-xlsx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.18.1", default-features = false }
 clap = { version = "4", features = ["derive"] }
 cosmic-text = "0.19"
 dirs = "6"
@@ -72,8 +72,35 @@ opt-level = 0
 debug = 0
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+[profile.release.package."*"]
+opt-level = "s"
+
+[profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.tiny-skia-path]
+opt-level = 3
+
+[profile.release.package.bitefoundry-pixel-ui]
+opt-level = 3
+
+[profile.release.package.bitefoundry-media]
+opt-level = 3
+
+[profile.release.package.resvg]
+opt-level = 3
+
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3
+
+[profile.release.package.zlib-rs]
+opt-level = 3
