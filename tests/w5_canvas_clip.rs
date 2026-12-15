@@ -304,7 +304,7 @@ fn cell_of(p: [f32; 2]) -> [u16; 2] {
 fn table_soft_break_range_drag_and_border_drags() -> Result<()> {
     let mut app = workspace(&[])?;
     let slide = app.ui.selected_slide_id;
-    app.perform_action(ActionId::InsertTable);
+    pptx_cli::studio::popovers::table_grid_insert(&mut app, 3, 3)?;
     let id = app.ui.selected_shape_id.unwrap();
     let grid = cells(&mut app, id);
     click(&mut app, cell_of(cell_point(&grid, 0, 0, [0.5, 0.5])));
@@ -508,6 +508,7 @@ fn slides_and_shapes_paste_losslessly_into_a_new_deck() -> Result<()> {
         None,
     )?;
     source.perform_action(ActionId::InsertChart);
+    key(&mut source, K::Enter, Mods::NONE);
     assert_eq!(nodes(&source).len(), 2);
     source.select_slide(slide);
     clip.perform_action(&mut source, ActionId::Copy)?;

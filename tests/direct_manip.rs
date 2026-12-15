@@ -386,9 +386,16 @@ fn rotated_text_click_ime_and_f6_keep_rich_runs() -> Result<()> {
     key(&mut app, KeyCode::Enter, Mods::NONE);
     assert_eq!(app.draft, "새\n문장\n");
     assert_eq!(app.deck_epoch, epoch + 1);
-    key(&mut app, KeyCode::Esc, Mods::NONE);
+    key(&mut app, KeyCode::Enter, Mods::CONTROL);
     assert_eq!(app.deck_epoch, epoch + 2);
     assert_eq!(app.ui.selected_shape_id, Some(nodes(&app)[0].id));
+    // Esc drops the draft without touching the deck or the undo stack.
+    let undo = app.session.can_undo();
+    key(&mut app, KeyCode::F(2), Mods::NONE);
+    handle_event(&mut app, Event::Paste("버림".into()), area);
+    key(&mut app, KeyCode::Esc, Mods::NONE);
+    assert!(app.manip.text_draft.is_none());
+    assert_eq!((app.deck_epoch, app.session.can_undo()), (epoch + 2, undo));
     Ok(())
 }
 

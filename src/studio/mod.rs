@@ -42,11 +42,10 @@ use bitefoundry_media::{
 };
 use bitefoundry_pixel_ui::{DrawCtx, PixelCompositor, RegionSpec, StudioPalette};
 use bitefoundry_pptx::{
-    builtin_themes, BulletSpec, ChartEditPayload, ChartGrouping, ChartKind, ChartSeriesData,
-    ColorSpec, CoreProperties, EditOptions, EditReplay, FillSpec, GraphicFrameKind,
-    HeaderFooterSpec, HyperlinkAction, LayoutInfo, LineSpec, PackagePatch, PlaceholderRef,
-    PptxEdit, PptxError, ShapeGeom, ShapeKind, ShapeNode, SlideSize, TableCell, TableData,
-    TableRow, TextAlign, TextBody, TextParagraph, TextRun, TextStyle, Transform2D,
+    builtin_themes, BulletSpec, ColorSpec, CoreProperties, EditOptions, EditReplay, FillSpec,
+    GraphicFrameKind, HeaderFooterSpec, HyperlinkAction, LayoutInfo, LineSpec, PackagePatch,
+    PlaceholderRef, PptxEdit, PptxError, ShapeGeom, ShapeKind, ShapeNode, SlideSize, TableCell,
+    TableData, TableRow, TextAlign, TextBody, TextParagraph, TextRun, TextStyle, Transform2D,
 };
 use bitefoundry_runtime::{sanitize_terminal_inline, FileStampTracker};
 use bitefoundry_theme::{builtin_theme, editorial_dark, SemanticStyles};
@@ -119,6 +118,8 @@ pub struct StudioApp {
     pub media: MediaCache,
     pub thumbs: filmstrip::ThumbnailCache,
     clicks: ClickTracker,
+    /// The status bar zoom slider follows the pointer until release.
+    zoom_drag: bool,
     drawer_focus: bool,
     scope: PathScope,
     pub read_only: bool,
@@ -139,8 +140,6 @@ pub struct StudioApp {
     pending_save: Option<(Option<PathBuf>, SaveOptions)>,
     /// Edits waiting for consent to remove the deck's edit protection.
     pending_edits: Option<(Vec<PptxEdit>, Option<String>)>,
-    /// Rows and columns for the next inserted table.
-    next_table: Option<(usize, usize)>,
 }
 
 // Expand at the borrow site so the view can coexist with mutable painters,
@@ -229,6 +228,7 @@ impl StudioApp {
             media: MediaCache::new(),
             thumbs: filmstrip::ThumbnailCache::new(),
             clicks: ClickTracker::new(),
+            zoom_drag: false,
             drawer_focus: false,
             scope: PathScope::default(),
             read_only: false,
@@ -245,7 +245,6 @@ impl StudioApp {
             recent: RecentFiles::default(),
             pending_save: None,
             pending_edits: None,
-            next_table: None,
         };
         app.watch_source();
         app
@@ -473,15 +472,16 @@ impl StudioApp {
     }
 
     /// Apply a patch built elsewhere, such as a snapshot from another deck,
-    /// as one undo step.
-    // The clipboard module's cross-deck paste calls this in the next stage.
-    #[allow(dead_code)]
+    /// as one undo step. A patch cannot be replayed after the protection
+    /// question, so a protected deck refuses it instead of asking.
     pub(super) fn apply_session_patch(
         &mut self,
         patch: PackagePatch,
         replay: EditReplay,
         label: Option<&str>,
     ) -> Result<bool> {
+        anyhow::ensure!(!self.read_only, "writes disabled by --read-only");
+        anyhow::ensure!(!self.session.is_protected(), "{}", PptxError::Protected);
         let changed = self.session.apply_patch(patch, replay, label)?;
         self.edited(changed, None);
         Ok(changed)
@@ -497,7 +497,6 @@ impl StudioApp {
     }
 
     fn replace_session(&mut self, session: DeckSession) {
-        clipboard::clear_clipboard();
         self.right_drawer = None;
         self.ui.active_popover = None;
         self.ui.table_cell = None;
@@ -636,22 +635,14 @@ impl StudioApp {
                     }
                 }
             }
-            NewSlide | DuplicateSlide => {
+            NewSlide => {
                 let index = (idx + 1).min(slides.len());
-                let edit = if action == NewSlide {
-                    PptxEdit::AddSlide {
-                        index,
-                        layout_part: self.layout_for(false)?,
-                    }
-                } else {
-                    PptxEdit::DuplicateSlide {
-                        slide_id: current()?.slide_id,
-                        index,
-                    }
-                };
-                self.apply_deck_edits(&[edit], None)?;
+                let layout_part = self.layout_for(false)?;
+                self.apply_deck_edits(&[PptxEdit::AddSlide { index, layout_part }], None)?;
                 self.select_slide_by_index(index);
             }
+            // Selected shapes are duplicated in place; otherwise the slide.
+            DuplicateSlide => clipboard::duplicate_slide_or_shapes(self)?,
             DeleteSlide => {
                 let mut edits = vec![];
                 if slides.len() == 1 {
@@ -691,14 +682,9 @@ impl StudioApp {
             }
             EditTitle | EditBody | EditNotes => self.begin_inline(current()?.slide_id, action)?,
             InsertTextBox | InsertRect | InsertRoundRect | InsertEllipse | InsertArrow
-            | InsertTable | InsertChart | InsertConnector => self.insert(action)?,
-            InsertPicture => self.begin_input(EditMode::InsertPicturePath, String::new()),
-            InsertHyperlink => {
-                self.ui
-                    .selected_shape_id
-                    .context("Select a shape with text")?;
-                self.begin_input(EditMode::InsertLinkUrl, String::new());
-            }
+            | InsertConnector => self.insert(action)?,
+            InsertTable | InsertChart | InsertPicture | InsertHyperlink | EditChartData
+            | ReplacePicture | CropPicture => popovers::open_dialog(self, action)?,
             CycleLayout => {
                 let slide = current()?;
                 let layouts = deck.layouts();
@@ -806,6 +792,7 @@ impl StudioApp {
             ArrangeMenu => self.toggle_menu(RibbonPopover::ArrangeMenu),
             FontSize => self.toggle_menu(RibbonPopover::FontSizePicker),
             FontSizeUp | FontSizeDown | ToggleBold | ToggleItalic | ToggleUnderline
+            | ToggleStrikethrough | ToggleSubscript | ToggleSuperscript | ClearFormatting
             | ToggleBullets | CycleAlign => {
                 use format_drawer::TextFormatPatch::*;
                 let style = chrome::selected_style(&self.frame_view()).unwrap_or_default();
@@ -816,6 +803,12 @@ impl StudioApp {
                     ToggleUnderline => {
                         Underline(style.underline.as_deref().is_none_or(|u| u == "none"))
                     }
+                    ToggleStrikethrough => {
+                        Strikethrough(style.strike.as_deref().is_none_or(|s| s == "noStrike"))
+                    }
+                    ToggleSubscript => Subscript(style.baseline_pct.unwrap_or(0) >= 0),
+                    ToggleSuperscript => Superscript(style.baseline_pct.unwrap_or(0) <= 0),
+                    ActionId::ClearFormatting => ClearFormatting,
                     ToggleBullets => Bullets(!matches!(
                         style.bullet,
                         Some(BulletSpec::Char(_) | BulletSpec::AutoNum { .. })
@@ -850,12 +843,11 @@ impl StudioApp {
             }
             PasteSpecial => self.toggle_menu(RibbonPopover::PasteSpecialMenu),
             TableStyleGallery => self.toggle_menu(RibbonPopover::TableStylePicker),
-            FormatPainter => {
-                self.ui.format_painter = match self.ui.format_painter {
-                    FormatPainterMode::Off => FormatPainterMode::Single,
-                    _ => FormatPainterMode::Off,
-                }
+            // A second press puts the brush down; a double click locks it (input).
+            FormatPainter if self.ui.format_painter != FormatPainterMode::Off => {
+                self.ui.format_painter = FormatPainterMode::Off
             }
+            FormatPainter => canvas_edit::capture_format(self, false)?,
             FindText | ReplaceText => {
                 let find = &mut self.ui.find;
                 find.open = true;
@@ -894,15 +886,16 @@ impl StudioApp {
                 self.ui.keytips_open = !self.ui.keytips_open;
                 self.ui.keytip_prefix = None;
             }
-            // Text, table, picture and chart commands the canvas module owns.
-            ToggleStrikethrough | ToggleSubscript | ToggleSuperscript | ClearFormatting
-            | ToggleNumbering | IndentIncrease | IndentDecrease | EditChartData
-            | ReplacePicture | CropPicture | OpenHyperlink | TableInsertRow | TableDeleteRow
-            | TableInsertCol | TableDeleteCol | TableMergeCells | TableUnmergeCells | FlipH
-            | FlipV | Rotate90Cw | Rotate90Ccw | ToggleLock | Copy | Cut | Paste | GroupShapes
-            | UngroupShapes | BringForward | SendBackward | BringToFront | SendToBack
-            | AlignLeft | AlignCenter | AlignRight | AlignTop | AlignMiddle | AlignBottom
-            | DistributeH | DistributeV => canvas_edit::perform_action(self, action)?,
+            OpenHyperlink => popovers::open_selected_hyperlink(self)?,
+            TableInsertRow | TableDeleteRow | TableInsertCol | TableDeleteCol | TableMergeCells
+            | TableUnmergeCells => self.table_command(action)?,
+            // Paragraph, frame, clipboard and arrange commands the canvas module owns.
+            ToggleNumbering | IndentIncrease | IndentDecrease | FlipH | FlipV | Rotate90Cw
+            | Rotate90Ccw | ToggleLock | Copy | Cut | Paste | GroupShapes | UngroupShapes
+            | BringForward | SendBackward | BringToFront | SendToBack | AlignLeft | AlignCenter
+            | AlignRight | AlignTop | AlignMiddle | AlignBottom | DistributeH | DistributeV => {
+                canvas_edit::perform_action(self, action)?
+            }
         }
         Ok(())
     }
@@ -960,6 +953,12 @@ impl StudioApp {
 
     fn toggle_menu(&mut self, menu: RibbonPopover) {
         self.ui.active_popover = (self.ui.active_popover != Some(menu)).then_some(menu);
+        // The text UI lists every popover in one column.
+        self.ui.popover_cols = if self.text_ui {
+            1
+        } else {
+            chrome::popover_columns(menu)
+        };
         self.ui.popover_selected = if menu == RibbonPopover::FontSizePicker {
             chrome::font_sizes(&self.frame_view()).1
         } else {
@@ -985,7 +984,16 @@ impl StudioApp {
         let menu = self.ui.active_popover.take();
         let slide_id = self.ui.selected_slide_id;
         match choice.context("Missing menu item")? {
+            Choice::Action(a)
+                if matches!(menu, Some(RibbonPopover::ContextMenu { .. }))
+                    && !chrome::menu_enabled(self.read_only, a) =>
+            {
+                anyhow::bail!("writes disabled by --read-only")
+            }
             Choice::Action(a) => self.execute(a, false)?,
+            Choice::ShapePreset(preset) => self.insert_preset(preset)?,
+            Choice::TableStyle(i) => popovers::choose_table_style(self, i)?,
+            Choice::Paste(i) => popovers::paste_special(self, i)?,
             Choice::Layout(i) => {
                 let layout_part = self.session.deck().layouts()[i].part_path.clone();
                 self.apply_deck_edits(
@@ -1013,6 +1021,9 @@ impl StudioApp {
             Choice::FontSize(sz) => apply_text_format(self, Text::Size(sz))?,
             Choice::Font(font) => apply_text_format(self, Text::Font(font))?,
             Choice::Color(rgb) => {
+                if let Some(rgb) = rgb {
+                    popovers::record_recent_color(self, rgb);
+                }
                 let fill = rgb.map_or(FillSpec::None, solid);
                 match menu {
                     Some(RibbonPopover::ColorPicker(ColorTarget::Fill)) => {
@@ -1441,6 +1452,13 @@ impl StudioApp {
                             &mut surf,
                             hits,
                         );
+                        let mut ctx = DrawCtx {
+                            surf: &mut surf,
+                            palette: &view.palette,
+                            fonts,
+                            swash,
+                        };
+                        review_drawer::paint_comment_pins(&view, &mut ctx, hits);
                     } else {
                         surf.clear(view.palette.desk_bg);
                     }
@@ -1462,13 +1480,7 @@ impl StudioApp {
                         }
                         SLOT_STATUS => chrome::paint_status(&view, &mut ctx, hits),
                         SLOT_FIND => {
-                            let mut g = dialogs::Px {
-                                ctx: &mut ctx,
-                                area: view.layout.find_bar,
-                                cell: view.cell_px,
-                                p: &view.palette,
-                            };
-                            cursor = paint_find_bar(&mut g, &view, hits).or(cursor)
+                            cursor = chrome::paint_find_bar(&view, &mut ctx, hits).or(cursor)
                         }
                         _ => unreachable!(),
                     }
@@ -1808,6 +1820,9 @@ pub(crate) fn run_scoped(
             if app.poll_external_change(now) && app.ui.slideshow.is_none() {
                 damage = InputOutcome::Base;
             }
+            if review_drawer::poll_index_result(&mut app) && app.ui.slideshow.is_none() {
+                damage = InputOutcome::Base;
+            }
             if hud_due.is_some_and(|due| now >= due) {
                 damage = damage.max(InputOutcome::Overlay);
                 hud_due = None;
@@ -1833,11 +1848,17 @@ pub(crate) fn run_scoped(
                         s.started_at + Duration::from_secs(s.started_at.elapsed().as_secs() + 1)
                     });
             }
+            // A Files drawer index running in the background is polled often.
+            let indexing = app
+                .ui
+                .files_indexing
+                .then(|| Instant::now() + Duration::from_millis(100));
             let deadline = [
                 frame,
                 hud_due,
                 app.toasts.next_expiry(),
                 app.next_stamp_poll(),
+                indexing,
             ]
             .into_iter()
             .flatten()
@@ -2758,34 +2779,6 @@ impl StudioApp {
                     effects: Default::default(),
                 }
             }
-            InsertChart => {
-                let series = vec![ChartSeriesData {
-                    name: if self.ui.ko { "매출" } else { "Sales" }.into(),
-                    categories: ["Q1", "Q2", "Q3", "Q4"].map(String::from).into(),
-                    values: [3., 5., 4., 7.].map(Some).into(),
-                    x_values: vec![],
-                    color: None,
-                    ..Default::default()
-                }];
-                let workbook_bytes = Some(crate::ops::chart_workbook(
-                    deck,
-                    None,
-                    ChartKind::Col,
-                    &series,
-                )?);
-                PptxEdit::UpsertChart {
-                    slide_id,
-                    shape_id: None,
-                    xfrm: Some(xfrm),
-                    payload: Box::new(ChartEditPayload {
-                        kind: Some(ChartKind::Col),
-                        grouping: Some(ChartGrouping::Clustered),
-                        series: Some(series),
-                        workbook_bytes,
-                        ..Default::default()
-                    }),
-                }
-            }
             InsertConnector => {
                 let mut ends = shapes
                     .iter()
@@ -2829,33 +2822,9 @@ impl StudioApp {
                         ..Default::default()
                     };
                 }
-                PptxEdit::AddConnector {
-                    slide_id,
-                    shape: Box::new(ShapeNode {
-                        id: 0,
-                        name: action.label(self.ui.ko).into(),
-                        alt_title: None,
-                        alt_desc: None,
-                        placeholder: None,
-                        raw_xfrm: Some(line),
-                        effective_xfrm: None,
-                        xml_span: Default::default(),
-                        style: None,
-                        locks: Default::default(),
-                        kind: ShapeKind::Connector {
-                            geom: None,
-                            line: Some(Box::new(LineSpec {
-                                fill: accent(),
-                                width_emu: Some(25400),
-                                ..Default::default()
-                            })),
-                            start_cxn,
-                            end_cxn,
-                        },
-                    }),
-                }
+                let name = action.label(self.ui.ko).into();
+                add_connector(slide_id, name, line, None, (start_cxn, end_cxn))
             }
-            InsertTable => insert_table(slide_id, xfrm, self.next_table.take().unwrap_or((3, 3))),
             InsertTextBox => add_shape(slide_id, xfrm, action, text_body("", false)),
             _ => add_shape(slide_id, xfrm, action, canvas_edit::rounded_text()),
         };
@@ -2872,6 +2841,156 @@ impl StudioApp {
             canvas_edit::begin_new_textbox(self, slide_id, id)?;
         }
         Ok(())
+    }
+
+    /// Insert shape gallery preset `preset` at a free spot and select it.
+    /// Line presets become connectors.
+    fn insert_preset(&mut self, preset: &'static str) -> Result<()> {
+        let item = popovers::SHAPE_GALLERY.iter().find(|i| i.preset == preset);
+        let name = item.map_or(preset, |i| if self.ui.ko { i.label_ko } else { i.label_en });
+        let deck = self.session.deck();
+        let slide_id = self.current_slide_id().context("No slide selected")?;
+        let size = &deck.summary().slide_size;
+        let bounds = placement(size, ActionId::InsertRect);
+        let xfrm = canvas_edit::free_placement(
+            &deck.shapes(slide_id)?,
+            size,
+            bounds.ext_cx,
+            bounds.ext_cy,
+        );
+        let geom = Some(ShapeGeom::Preset {
+            name: preset.into(),
+            av_lst: vec![],
+        });
+        let edit = if item.is_some_and(|i| i.is_connector) {
+            add_connector(slide_id, name.into(), xfrm, geom, (None, None))
+        } else {
+            let mut edit = add_shape(
+                slide_id,
+                xfrm,
+                ActionId::InsertRect,
+                canvas_edit::rounded_text(),
+            );
+            if let PptxEdit::AddShape { shape, .. } = &mut edit {
+                shape.name = name.into();
+                if let ShapeKind::Shape { geom: g, .. } = &mut shape.kind {
+                    *g = geom;
+                }
+            }
+            edit
+        };
+        self.apply_deck_edits(&[edit], None)?;
+        let id = self
+            .session
+            .deck()
+            .shapes(slide_id)?
+            .last()
+            .context("Missing inserted shape")?
+            .id;
+        canvas_edit::select(self, [id]);
+        Ok(())
+    }
+
+    /// Table Layout commands on the cell or cell range being edited: rows and
+    /// columns go in after it or are deleted, merges cover the range.
+    fn table_command(&mut self, action: ActionId) -> Result<()> {
+        use bitefoundry_pptx::tables;
+        use ActionId::*;
+        let (cell, range) = (self.ui.table_cell, self.ui.table_selection);
+        if self.manip.text_draft.is_some() {
+            canvas_edit::finish_text(self, true)?;
+        }
+        let slide_id = self.ui.selected_slide_id;
+        let id = self
+            .ui
+            .selected_shape_id
+            .or(cell.map(|c| c.0))
+            .context("Select a table")?;
+        let shape = selected_shape(self.session.deck().shapes(slide_id)?, id);
+        let Some(ShapeKind::GraphicFrame(GraphicFrameKind::Table(mut table))) =
+            shape.map(|s| s.kind)
+        else {
+            anyhow::bail!("Select a table")
+        };
+        let (a, b) = match (range, cell) {
+            (Some((t, a, b)), _) if t == id => (a, b),
+            (_, Some((t, r, c))) if t == id => ((r, c), (r, c)),
+            _ => ((0, 0), (0, 0)),
+        };
+        let (r0, r1) = (a.0.min(b.0), a.0.max(b.0));
+        let (c0, c1) = (a.1.min(b.1), a.1.max(b.1));
+        let height = table.rows.get(r1).map_or(370_840, |r| r.height_emu);
+        let width = table.cols_emu.get(c1).copied().unwrap_or(914_400);
+        match action {
+            TableInsertRow => tables::insert_row(&mut table, r1 + 1, height)?,
+            TableInsertCol => tables::insert_col(&mut table, c1 + 1, width)?,
+            TableDeleteRow => {
+                anyhow::ensure!(r1 - r0 + 1 < table.rows.len(), "A table keeps one row");
+                for r in (r0..=r1).rev() {
+                    tables::delete_row(&mut table, r)?;
+                }
+            }
+            TableDeleteCol => {
+                anyhow::ensure!(
+                    c1 - c0 + 1 < table.cols_emu.len(),
+                    "A table keeps one column"
+                );
+                for c in (c0..=c1).rev() {
+                    tables::delete_col(&mut table, c)?;
+                }
+            }
+            TableMergeCells => tables::merge_cells(&mut table, r0, c0, r1 - r0 + 1, c1 - c0 + 1)?,
+            _ => tables::unmerge_cells(&mut table, r0, c0)?,
+        }
+        let last = (table.rows.len() - 1, table.cols_emu.len() - 1);
+        let edit = PptxEdit::SetTable {
+            slide_id,
+            shape_id: Some(id),
+            xfrm: None,
+            table,
+        };
+        canvas_edit::apply(self, &[edit], [id].into())?;
+        self.ui.table_selection = None;
+        self.ui.table_cell = cell.map(|(t, r, c)| (t, r.min(last.0), c.min(last.1)));
+        Ok(())
+    }
+}
+
+/// A connector end glued to (shape id, connection site).
+type Glue = Option<(u32, u32)>;
+
+/// A connector named `name` over `line`, glued to the given shape sites.
+fn add_connector(
+    slide_id: u32,
+    name: String,
+    line: Transform2D,
+    geom: Option<ShapeGeom>,
+    (start_cxn, end_cxn): (Glue, Glue),
+) -> PptxEdit {
+    PptxEdit::AddConnector {
+        slide_id,
+        shape: Box::new(ShapeNode {
+            id: 0,
+            name,
+            alt_title: None,
+            alt_desc: None,
+            placeholder: None,
+            raw_xfrm: Some(line),
+            effective_xfrm: None,
+            xml_span: Default::default(),
+            style: None,
+            locks: Default::default(),
+            kind: ShapeKind::Connector {
+                geom,
+                line: Some(Box::new(LineSpec {
+                    fill: accent(),
+                    width_emu: Some(25400),
+                    ..Default::default()
+                })),
+                start_cxn,
+                end_cxn,
+            },
+        }),
     }
 }
 
@@ -3184,13 +3303,7 @@ mod tests {
             app.draft.push('!');
             app.commit_inline_edit();
         }
-        for action in [
-            InsertTextBox,
-            InsertRect,
-            InsertRoundRect,
-            InsertEllipse,
-            InsertTable,
-        ] {
+        for action in [InsertTextBox, InsertRect, InsertRoundRect, InsertEllipse] {
             app.perform_action(action);
             if action == InsertTextBox {
                 app.draft = "caption".into();
@@ -3202,6 +3315,7 @@ mod tests {
                 app.toasts.current()
             );
         }
+        popovers::table_grid_insert(&mut app, 3, 3)?;
         assert_eq!(app.session.deck().shapes(id)?.len(), 7);
         assert_eq!(app.session.deck().tables(id)?[0].1.rows.len(), 3);
         let layout = app.frame_view().active_layout_name;

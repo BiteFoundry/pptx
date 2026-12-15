@@ -219,7 +219,7 @@ fn focus_context_drops_a_stale_contextual_tab() -> Result<()> {
         [RibbonTabId::TableDesign, RibbonTabId::TableLayout]
     );
     let mut app = StudioApp::blank(false, false)?;
-    app.perform_action(ActionId::InsertTable);
+    pptx_cli::studio::popovers::table_grid_insert(&mut app, 3, 3)?;
     app.sync_focus_context();
     assert_eq!(app.ui.focus_context, FocusContext::Table);
     app.ui.active_tab = RibbonTabId::TableLayout;

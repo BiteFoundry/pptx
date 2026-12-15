@@ -748,15 +748,16 @@ fn export(
             s.keycap_style()
         }
     };
+    // Same order as the pixel dialog's format and layout rows.
     let formats = if ko {
-        ["PDF", "PNG", "마크다운", "인쇄"]
+        ["PDF", "PNG", "마크다운", "인쇄", "HTML", "SVG"]
     } else {
-        ["PDF", "PNG", "Markdown", "Print"]
+        ["PDF", "PNG", "Markdown", "Print", "HTML", "SVG"]
     };
     let layouts = if ko {
-        ["슬라이드", "노트", "2쪽", "4쪽", "6쪽"]
+        ["슬라이드", "노트", "2쪽", "4쪽", "6쪽", "3쪽"]
     } else {
-        ["Slides", "Notes", "2-up", "4-up", "6-up"]
+        ["Slides", "Notes", "2-up", "4-up", "6-up", "3-up"]
     };
     let mut options = |labels: &[&str], selected: usize, id: fn(usize) -> Hit| {
         let items = labels
@@ -769,15 +770,18 @@ fn export(
     options(&formats, state.format_idx, Hit::Format);
     options(
         &layouts,
-        [Deck, Notes, Handout2, Handout4, Handout6]
+        [Deck, Notes, Handout2, Handout4, Handout6, Handout3]
             .iter()
             .position(|&v| v == state.layout)
-            .unwrap(),
+            .unwrap_or(usize::MAX),
         Hit::PdfLayout,
     );
     options(
         &["96 DPI", "150 DPI", "300 DPI"],
-        [96, 150, 300].iter().position(|&v| v == state.dpi).unwrap(),
+        [96, 150, 300]
+            .iter()
+            .position(|&v| v == state.dpi)
+            .unwrap_or(usize::MAX),
         Hit::Dpi,
     );
     let toggle = rows(&mut area, 1);
@@ -937,10 +941,10 @@ fn modal(
             let hint = match (view.ui.table_cell.is_some(), ko) {
                 (_, true) if super::popovers::active(view) => " Enter 적용 · Esc 취소 ",
                 (_, false) if super::popovers::active(view) => " Enter apply · Esc cancel ",
-                (true, true) => " Tab/Shift+Tab 셀 이동 · Enter/Esc 완료 ",
-                (true, false) => " Tab/Shift+Tab move · Enter/Esc done ",
-                (false, true) => " Enter 줄바꿈 · Ctrl+Enter/Esc 완료 ",
-                (false, false) => " Enter newline · Ctrl+Enter/Esc done ",
+                (true, true) => " Tab/Shift+Tab 셀 이동 · Enter 완료 · Esc 취소 ",
+                (true, false) => " Tab/Shift+Tab move · Enter done · Esc cancel ",
+                (false, true) => " Enter 줄바꿈 · Ctrl+Enter 완료 · Esc 취소 ",
+                (false, false) => " Enter newline · Ctrl+Enter done · Esc cancel ",
             };
             fill_surface(frame.buffer_mut(), card, s.surface_bar_style());
             frame.render_widget(
@@ -1056,6 +1060,16 @@ pub fn popover_items(view: &StudioFrameView<'_>, hits: &Hits) -> Vec<String> {
             Choice::Theme(i) => bitefoundry_pptx::builtin_themes()[i].0.into(),
             Choice::Font(name) => name,
             Choice::FontSize(sz) => (sz as f32 / 100.).to_string(),
+            Choice::ShapePreset(preset) => super::popovers::SHAPE_GALLERY
+                .iter()
+                .find(|i| i.preset == preset)
+                .map_or(preset, |i| if ko { i.label_ko } else { i.label_en })
+                .into(),
+            Choice::TableStyle(i) => super::popovers::table_style_presets()[i].1.into(),
+            Choice::Paste(i) => {
+                let (en, kr) = super::popovers::PASTE_SPECIAL[i];
+                if ko { kr } else { en }.into()
+            }
             Choice::Color(Some([r, g, b])) => format!("#{r:02X}{g:02X}{b:02X}"),
             Choice::Color(None) => match (view.ui.active_popover, ko) {
                 (Some(RibbonPopover::ColorPicker(super::ColorTarget::Text)), true) => "자동",
@@ -1391,7 +1405,7 @@ mod tests {
         app.perform_action(ActionId::EditNotes);
         app.draft = "발표자 메모".into();
         app.commit_inline_edit();
-        app.perform_action(ActionId::InsertTable);
+        super::super::popovers::table_grid_insert(&mut app, 3, 3)?;
         let slide = app.ui.selected_slide_id;
         let shape = app.ui.selected_shape_id.unwrap();
         app.perform_action(ActionId::ToggleTextUi);

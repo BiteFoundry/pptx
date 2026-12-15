@@ -1929,10 +1929,13 @@ pub fn filtered_fonts(fonts: Option<&cosmic_text::FontSystem>, filter: &str) -> 
 // ---------------------------------------------------------------------------
 // Popovers that `chrome::popover_items` leaves empty.
 
-const GRID: (usize, usize) = (6, 8);
-const PASTE_SPECIAL: [(&str, &str); 2] = [
+/// Rows and columns of the Insert Table grid.
+pub(super) const GRID: (usize, usize) = (6, 8);
+/// Paste special modes in `clipboard::PasteMode` order.
+pub(super) const PASTE_SPECIAL: [(&str, &str); 3] = [
     ("Keep source formatting", "원본 서식 유지"),
     ("Keep text only", "텍스트만 유지"),
+    ("Picture", "그림"),
 ];
 
 /// Paint the table grid, table style and paste special popovers. Returns
@@ -2057,10 +2060,13 @@ fn paint_list_popover(
         if r.is_empty() {
             continue;
         }
+        // Both lists change the deck, so --read-only shows them disabled.
         let hit = StudioHit::PopoverItem(i);
-        bar.register(r, hit);
-        if view.ui.popover_selected == i || bar.hover == Some(hit) {
-            bar.pill(r, p.accent_soft_hover);
+        if !view.read_only {
+            bar.register(r, hit);
+            if view.ui.popover_selected == i || bar.hover == Some(hit) {
+                bar.pill(r, p.accent_soft_hover);
+            }
         }
         let mut text = r.inner(Margin::new(1, 0));
         if anchor == ActionId::TableStyleGallery {
@@ -2078,12 +2084,14 @@ fn paint_list_popover(
                 .surf
                 .stroke_rounded_rect(rect, 2., 1., p.border_strong);
         }
-        bar.label(text, name, p.ink, UiFontRole::Secondary);
+        let ink = if view.read_only { p.subtle } else { p.ink };
+        bar.label(text, name, ink, UiFontRole::Secondary);
     }
 }
 
 /// Apply table style `index` of `table_style_presets` to the selected table.
 pub fn choose_table_style(app: &mut StudioApp, index: usize) -> Result<()> {
+    ensure!(!app.read_only, "writes disabled by --read-only");
     let (id, _) = table_style_presets()
         .get(index)
         .context("No such table style")?;
@@ -2093,12 +2101,17 @@ pub fn choose_table_style(app: &mut StudioApp, index: usize) -> Result<()> {
     )
 }
 
-/// Run paste special item `index`: keep source formatting, or text only.
+/// Run paste special item `index` of `PASTE_SPECIAL`.
 pub fn paste_special(app: &mut StudioApp, index: usize) -> Result<()> {
-    match index {
-        0 => super::clipboard::perform_action(app, ActionId::Paste),
-        _ => super::clipboard::paste_plain(app, &super::clipboard::paste_text()),
-    }
+    use super::clipboard::PasteMode;
+    ensure!(!app.read_only, "writes disabled by --read-only");
+    let mode = match index {
+        0 => PasteMode::KeepSource,
+        1 => PasteMode::PlainText,
+        2 => PasteMode::Picture,
+        _ => anyhow::bail!("No such paste mode"),
+    };
+    super::clipboard::paste_special(app, mode)
 }
 
 #[test]

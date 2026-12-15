@@ -358,11 +358,12 @@ mod studio {
             let id = app.ui.selected_shape_id.unwrap();
             key(&mut app, Enter, Mods::NONE);
             handle_event(&mut app, Event::Paste("Callout".into()), AREA);
+            key(&mut app, Char('a'), Mods::CONTROL);
             for c in ['b', 'i', 'u'] {
                 key(&mut app, Char(c), Mods::CONTROL);
             }
             key(&mut app, Char('>'), Mods::CONTROL | Mods::SHIFT);
-            key(&mut app, Esc, Mods::NONE);
+            key(&mut app, Enter, Mods::CONTROL);
             key(&mut app, Char('1'), Mods::CONTROL);
             assert_eq!(app.right_drawer.as_ref().unwrap().kind, DrawerKind::Format);
             frame(&mut app, AREA);
@@ -388,7 +389,7 @@ mod studio {
             assert_eq!(run.text, "Callout");
             assert_eq!(run.style.bold, Some(true));
             assert_eq!(run.style.italic, Some(true));
-            assert_eq!(run.style.underline.as_deref(), Some("s"));
+            assert_eq!(run.style.underline.as_deref(), Some("sng"));
             assert_eq!(run.style.size_100pt, Some(2200));
             assert_eq!(run.style.latin.as_deref(), Some("Arial"));
             assert!(matches!(
@@ -414,7 +415,7 @@ mod studio {
         let rendered = frame(&mut app, AREA);
         let bar = target(&app, StudioHit::ModalCard);
         assert_eq!((bar.y, bar.height), (app.layout.canvas.y, 3));
-        assert!(rendered.contains("Enter newline · Ctrl+Enter/Esc done"));
+        assert!(rendered.contains("Enter newline · Ctrl+Enter done · Esc cancel"));
         let subtitle = app
             .hits
             .entries()
@@ -427,7 +428,7 @@ mod studio {
         assert_eq!(app.session.deck().slides()[0].title.as_deref(), Some("T"));
         assert!(app.manip.text_draft.is_some());
         key(&mut app, Char('S'), Mods::NONE);
-        key(&mut app, Esc, Mods::NONE);
+        key(&mut app, Enter, Mods::CONTROL);
         let shapes = app.session.deck().shapes(256)?;
         assert_eq!(shapes[1].placeholder.as_ref().unwrap().kind, "subTitle");
         Ok(())
@@ -444,7 +445,7 @@ mod studio {
             frame(&mut app, AREA);
             press(&mut app, Action(ActionId::ShapeGallery));
             key(&mut app, Down, Mods::NONE);
-            assert_eq!(app.ui.popover_selected, 1);
+            assert_eq!(app.ui.popover_selected, app.ui.popover_cols);
             frame(&mut app, AREA);
             key(&mut app, Enter, Mods::NONE);
             assert!(app.ui.active_popover.is_none());
@@ -492,7 +493,7 @@ mod studio {
     fn table_cell_single_click_and_bidirectional_typing() -> anyhow::Result<()> {
         for text in [true, false] {
             let mut app = StudioApp::blank(false, text)?;
-            app.perform_action(ActionId::InsertTable);
+            pptx_cli::studio::popovers::table_grid_insert(&mut app, 3, 3)?;
             let id = app.ui.selected_shape_id.unwrap();
             app.select_slide(256);
             frame(&mut app, AREA);
@@ -507,7 +508,7 @@ mod studio {
             for (col, value, code, mods) in [
                 (1, "CellA", Tab, Mods::NONE),
                 (2, "CellB", BackTab, Mods::SHIFT),
-                (1, "!", Esc, Mods::NONE),
+                (1, "!", Enter, Mods::CONTROL),
             ] {
                 frame(&mut app, AREA);
                 assert_eq!(app.ui.table_cell, Some((id, 1, col)));
@@ -529,7 +530,7 @@ mod studio {
     fn table_cell_click_tab_and_outside_commit() -> anyhow::Result<()> {
         for text in [true, false] {
             let mut app = StudioApp::blank(false, text)?;
-            app.perform_action(ActionId::InsertTable);
+            pptx_cli::studio::popovers::table_grid_insert(&mut app, 3, 3)?;
             let id = app.ui.selected_shape_id.unwrap();
             frame(&mut app, AREA);
             if text {
@@ -572,10 +573,18 @@ mod studio {
         handle_event(&mut app, Event::Paste("Next".into()), AREA);
         key(&mut app, Enter, Mods::CONTROL);
         let id = app.ui.selected_shape_id;
-        for url in ["https://example.org/", "2", "#slide:257"] {
+        for url in ["https://example.org/", "#slide:257"] {
             assert_eq!(app.ui.selected_shape_id, id);
             app.perform_action(InsertHyperlink);
-            handle_event(&mut app, Event::Paste(url.into()), AREA);
+            if url.starts_with('#') {
+                // Link to: Slide in this deck, then the second slide.
+                for code in [Right, Tab, Tab, Right] {
+                    key(&mut app, code, Mods::NONE);
+                }
+            } else {
+                key(&mut app, Tab, Mods::NONE);
+                handle_event(&mut app, Event::Paste(url.into()), AREA);
+            }
             key(&mut app, Enter, Mods::NONE);
             assert!(
                 matches!(app.ui.edit_mode, EditMode::Normal),
@@ -607,6 +616,7 @@ mod studio {
         key(&mut app, Enter, Mods::NONE);
         app.select_slide(257);
         app.perform_action(InsertChart);
+        key(&mut app, Enter, Mods::NONE);
         assert!(app.toasts.is_empty(), "{:?}", app.toasts.current());
         let file = tmp.path().join("shapes.pptx");
         app.session.save_as(&file, Default::default())?;
@@ -658,9 +668,8 @@ mod studio {
             handle_event(&mut app, Event::Paste("sample".into()), area);
             frame(&mut app, area);
             press(&mut app, ModalCard);
-            press(&mut app, ModalInput);
-            assert!(matches!(app.ui.edit_mode, EditMode::InsertPicturePath));
-            assert_eq!(app.editor.caret, 0);
+            assert!(matches!(&app.ui.edit_mode, EditMode::Dialog(d)
+                if d.kind == pptx_cli::studio::dialogs::DialogKind::PictureDialog));
             key(&mut app, Esc, Mods::NONE);
             key(&mut app, Char('k'), Mods::CONTROL);
             handle_event(&mut app, Event::Paste("6".into()), area);
