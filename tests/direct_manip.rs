@@ -342,7 +342,7 @@ fn rotated_text_click_ime_and_f6_keep_rich_runs() -> Result<()> {
         3
     );
     let epoch = app.deck_epoch;
-    key(&mut app, KeyCode::F(8), Mods::NONE);
+    key(&mut app, KeyCode::Char(' '), Mods::SHIFT);
     key(&mut app, KeyCode::Char('g'), Mods::NONE);
     key(&mut app, KeyCode::F(6), Mods::NONE);
     assert!(app.text_ui && app.editor.composing());

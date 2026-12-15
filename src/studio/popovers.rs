@@ -127,6 +127,22 @@ pub(super) fn open(app: &mut StudioApp) -> Result<()> {
     Ok(())
 }
 
+/// Open a dialog the core does not build: HTML and SVG export, Markdown
+/// import, template fill and slide background.
+pub(super) fn open_dialog(_app: &mut StudioApp, action: super::ActionId) -> Result<()> {
+    anyhow::bail!("{action:?} is not available yet")
+}
+
+/// Apply a dialog the core does not handle itself: the chart, picture and
+/// hyperlink editors and custom forms.
+pub(super) fn apply_dialog(
+    _app: &mut StudioApp,
+    state: super::dialogs::DialogState,
+    _secondary: bool,
+) -> Result<()> {
+    anyhow::bail!("{} is not available yet", state.title)
+}
+
 pub(super) fn active(view: &StudioFrameView<'_>) -> bool {
     matches!(&view.ui.edit_mode,EditMode::InlineText{label,..} if label==LABEL)
 }

@@ -806,6 +806,8 @@ pub(super) fn popover_items(
             ToggleFormatDrawer,
         ],
         Menu::Overflow => return overflow_items(view, hits),
+        Menu::PasteSpecialMenu => &[Paste],
+        Menu::TableGridPicker { .. } | Menu::TableStylePicker => return vec![],
         Menu::FontSizePicker => {
             return font_sizes(view)
                 .0
@@ -909,6 +911,9 @@ pub(super) fn paint_popover(
         Menu::ColorPicker(ColorTarget::Outline) => below(ActionId::ShapeOutline),
         Menu::ContextMenu { x, y, .. } => (x, y),
         Menu::Overflow => (top.right(), top.bottom()),
+        Menu::TableGridPicker { .. } => below(ActionId::InsertTable),
+        Menu::TableStylePicker => below(ActionId::TableStyleGallery),
+        Menu::PasteSpecialMenu => below(ActionId::PasteSpecial),
     };
     let (cell_w, preferred_cols, cell_h) = match menu {
         Menu::LayoutGallery => (26, 3, 3),
