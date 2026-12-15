@@ -10,11 +10,14 @@ use std::{
     sync::Mutex,
 };
 
-#[derive(Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 pub struct SaveOptions {
     pub strip_signatures: bool,
     pub strip_macros: bool,
     pub allow_macro_loss: bool,
+    /// Explicit consent to replace this one existing Save As target. It never
+    /// unlocks the signed open source or another link to it.
+    pub allow_overwrite_target: Option<PathBuf>,
 }
 
 struct Source {
@@ -25,11 +28,14 @@ struct Source {
     disk_source_bytes: Vec<u8>,
 }
 
+/// One undo or redo step and the label shown for it.
+type HistoryEntry = (EditReplay, Option<String>);
+
 pub struct DeckSession {
     deck: PptxDeck,
     source: Option<Source>,
-    undo: VecDeque<EditReplay>,
-    redo: VecDeque<EditReplay>,
+    undo: VecDeque<HistoryEntry>,
+    redo: VecDeque<HistoryEntry>,
 }
 
 fn load(bytes: Vec<u8>) -> Result<PptxDeck> {
@@ -114,8 +120,40 @@ impl DeckSession {
         Ok(bytes != src.disk_source_bytes)
     }
 
+    pub fn is_signed(&self) -> bool {
+        self.source.as_ref().is_some_and(|s| s.signed) || self.deck.is_digitally_signed()
+    }
+
+    pub fn is_protected(&self) -> bool {
+        self.deck.summary().protection.is_some()
+    }
+
+    pub fn has_macros(&self) -> bool {
+        self.deck.has_vba_macros()
+    }
+
     pub fn apply_edits(&mut self, edits: &[PptxEdit], opts: &EditOptions) -> Result<bool> {
+        self.apply_edits_labeled(edits, opts, None)
+    }
+
+    pub fn apply_edits_labeled(
+        &mut self,
+        edits: &[PptxEdit],
+        opts: &EditOptions,
+        label: Option<&str>,
+    ) -> Result<bool> {
         let (patch, replay) = self.deck.apply_edits(edits, opts)?;
+        self.apply_patch(patch, replay, label)
+    }
+
+    /// Applies a package patch built elsewhere (for example a cross-deck
+    /// snapshot insert) as one undoable step.
+    pub fn apply_patch(
+        &mut self,
+        patch: PackagePatch,
+        replay: EditReplay,
+        label: Option<&str>,
+    ) -> Result<bool> {
         if replay.deltas.is_empty() {
             return Ok(false);
         }
@@ -123,7 +161,7 @@ impl DeckSession {
         if self.undo.len() == 200 {
             self.undo.pop_front();
         }
-        self.undo.push_back(replay);
+        self.undo.push_back((replay, label.map(str::to_owned)));
         self.redo.clear();
         Ok(true)
     }
@@ -134,6 +172,14 @@ impl DeckSession {
 
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
+    }
+
+    pub fn undo_label(&self) -> Option<&str> {
+        self.undo.back().and_then(|(_, label)| label.as_deref())
+    }
+
+    pub fn redo_label(&self) -> Option<&str> {
+        self.redo.back().and_then(|(_, label)| label.as_deref())
     }
 
     pub fn undo(&mut self) -> Result<bool> {
@@ -150,7 +196,7 @@ impl DeckSession {
         } else {
             (&mut self.undo, &mut self.redo)
         };
-        let Some(entry) = from.back() else {
+        let Some((entry, _)) = from.back() else {
             return Ok(false);
         };
         let mut patch = PackagePatch {
@@ -196,8 +242,17 @@ impl DeckSession {
                 ));
             }
         }
-        if existing && !in_place {
-            return Err(OpsError::Conflict("output already exists".into()));
+        let overwrite = existing && !in_place;
+        if overwrite {
+            let consented = match &opts.allow_overwrite_target {
+                Some(target) => {
+                    target == dst || (target.try_exists()? && same_file::is_same_file(target, dst)?)
+                }
+                None => false,
+            };
+            if !consented {
+                return Err(OpsError::Conflict("output already exists".into()));
+            }
         }
         let pptx = dst
             .extension()
@@ -238,6 +293,8 @@ impl DeckSession {
                 ));
             }
             write_atomic_no_follow(&self.source.as_ref().unwrap().path, &bytes)?;
+        } else if overwrite {
+            write_atomic_no_follow(dst, &bytes)?;
         } else {
             let mut temp = tempfile::NamedTempFile::new_in(dst.parent().unwrap_or(Path::new(".")))?;
             temp.write_all(&bytes)?;

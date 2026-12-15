@@ -117,7 +117,11 @@ async fn scenario_a_studio_to_slideshow_exports_and_reopen() -> Result<()> {
 
     let selected = app.ui.selected_shape_id;
     key(&mut app, F(2));
-    key(&mut app, F(8));
+    handle_event(
+        &mut app,
+        Event::Key(KeyEvent::new(Char(' '), Mods::SHIFT)),
+        AREA,
+    );
     key(&mut app, Char('g'));
     key(&mut app, F(6));
     assert!(app.text_ui && app.editor.composing());
@@ -141,14 +145,14 @@ async fn scenario_a_studio_to_slideshow_exports_and_reopen() -> Result<()> {
     key(&mut app, F(6));
     assert!(app.text_ui && app.ui.slideshow.is_none());
     key(&mut app, F(6));
+    // F5 committed the draft before the show, so the show's navigation stays.
+    assert!(app.manip.text_draft.is_none() && selected.is_some());
     assert_eq!(
         (app.current_slide_id(), app.ui.selected_shape_id),
-        (Some(256), selected)
+        (Some(257), None)
     );
+    app.select_slide(256);
     assert_eq!(app.active_notes_text(), "Explain the change");
-    assert_eq!(app.draft, "中 94%한");
-    key(&mut app, Esc);
-    assert!(app.manip.text_draft.is_none());
 
     let deck = app.session.deck();
     for (layout, pages) in [

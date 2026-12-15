@@ -1,9 +1,10 @@
 use super::{
-    actions::{ActionId, RibbonTabId},
+    actions::{ActionId, FocusContext, RibbonTabId},
+    dialogs::DialogState,
     layout::StudioLayout,
 };
 use crate::{
-    export::{ExportOptions, PdfLayout},
+    export::{ExportOptions, PaperSize, PdfLayout},
     render::SlideScene,
 };
 use bitefoundry_media::TerminalImageProtocol;
@@ -14,6 +15,7 @@ use bitefoundry_tui_chrome::{ConfirmSpec, Editor, PaletteState, ToastLevel};
 use bitefoundry_tui_mouse::{DragDropState, PaneDividerDrag};
 use ratatui::{layout::Rect, style::Color::Rgb};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::time::Instant;
 
 pub const PPTX_BRAND: BrandAccent = BrandAccent {
@@ -68,6 +70,12 @@ pub enum RibbonPopover {
         y: u16,
         slide_index: Option<usize>,
     },
+    /// Rows and columns under the pointer, both zero-based.
+    TableGridPicker {
+        hover: (usize, usize),
+    },
+    TableStylePicker,
+    PasteSpecialMenu,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -92,12 +100,27 @@ pub enum ResizeHandle {
     W,
 }
 
+/// Gestures stay `Copy` so a drag can be read while the app is mutated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DragKind {
     Move,
     Resize(ResizeHandle),
     Rotate,
     Marquee,
+    /// Rubber-band a new shape with this preset geometry name.
+    DrawShape(&'static str),
+    AdjustHandle(usize),
+    /// Path index and point index of a freeform vertex.
+    Vertex(usize, usize),
+    ConnectorEnd {
+        start: bool,
+    },
+    /// Table shape id and the border index between two rows or columns.
+    TableRowBorder(u32, usize),
+    TableColBorder(u32, usize),
+    Pan,
+    /// Table shape id and the anchor cell.
+    TableCellSelect(u32, usize, usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -133,11 +156,19 @@ pub struct DirectManipState {
 pub struct ExportDialogState {
     pub layout: PdfLayout,
     pub dpi: u32,
-    /// 0 = PDF, 1 = PNG, 2 = Markdown, 3 = Print.
+    /// Index into the export dialog's format list:
+    /// 0 = PDF, 1 = PNG, 2 = Markdown, 3 = HTML, 4 = SVG, 5 = Print.
     pub format_idx: usize,
     pub output_path: String,
     pub overwrite: bool,
     pub status_msg: Option<String>,
+    pub skip_hidden: bool,
+    pub paper_size: PaperSize,
+    pub landscape: bool,
+    /// Comma-separated slide numbers or ranges. Empty exports every slide.
+    pub slide_ids_text: String,
+    pub preview_page: usize,
+    pub copies: u32,
 }
 
 impl Default for ExportDialogState {
@@ -150,6 +181,12 @@ impl Default for ExportDialogState {
             output_path: String::new(),
             overwrite: options.overwrite,
             status_msg: None,
+            skip_hidden: options.skip_hidden,
+            paper_size: options.paper_size,
+            landscape: options.landscape,
+            slide_ids_text: String::new(),
+            preview_page: 0,
+            copies: 1,
         }
     }
 }
@@ -171,6 +208,104 @@ pub enum EditMode {
     Confirm(ConfirmSpec),
     Palette(PaletteState),
     Help,
+    /// A structured form from [`super::dialogs`].
+    Dialog(Box<DialogState>),
+}
+
+/// A table cell range: table shape id, anchor (row, column) and focus (row, column).
+pub type TableSelection = (u32, (usize, usize), (usize, usize));
+
+/// The state of a toggle across a selection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TriState {
+    #[default]
+    Off,
+    On,
+    Mixed,
+}
+
+impl TriState {
+    /// `Off` for no values, `Mixed` when the values disagree.
+    pub fn from_values(values: impl IntoIterator<Item = bool>) -> Self {
+        let mut state = None;
+        for v in values {
+            let next = if v { Self::On } else { Self::Off };
+            if state.is_some_and(|s| s != next) {
+                return Self::Mixed;
+            }
+            state = Some(next);
+        }
+        state.unwrap_or_default()
+    }
+
+    pub fn is_on(self) -> bool {
+        self == Self::On
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FormatPainterMode {
+    #[default]
+    Off,
+    /// Apply once, then turn off.
+    Single,
+    /// Keep applying until Esc.
+    Locked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindMatch {
+    pub slide_id: u32,
+    pub slide_index: usize,
+    pub shape_id: Option<u32>,
+    /// "shape", "notes", "table" or "comment".
+    pub source_kind: String,
+    /// UTF-8 byte offsets into the source's plain text.
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FindReplaceState {
+    pub open: bool,
+    /// Keys go to the find bar until a click lands elsewhere.
+    pub focused: bool,
+    pub replace_open: bool,
+    pub query: String,
+    pub replace: String,
+    pub focus_replace: bool,
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub matches: Vec<FindMatch>,
+    pub current: usize,
+}
+
+impl FindReplaceState {
+    /// Rows the find bar takes from the top of the canvas.
+    pub fn rows(&self) -> u16 {
+        match (self.open, self.replace_open) {
+            (false, _) => 0,
+            (true, false) => 1,
+            (true, true) => 2,
+        }
+    }
+}
+
+/// Most recent first, without duplicates.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecentFiles {
+    pub paths: Vec<PathBuf>,
+}
+
+impl RecentFiles {
+    pub const LIMIT: usize = 10;
+
+    pub fn push(&mut self, path: PathBuf) {
+        self.paths.retain(|p| *p != path);
+        self.paths.insert(0, path);
+        self.paths.truncate(Self::LIMIT);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -232,6 +367,36 @@ pub struct StudioUiState {
     pub notes_drag: Option<PaneDividerDrag>,
     pub hover: Option<StudioHit>,
     pub last_cell_px: (u16, u16),
+    /// Hangul 2-beolsik input. Independent of the UI language in `ko`.
+    pub ime_hangul: bool,
+    pub focus_context: FocusContext,
+    pub keytips_open: bool,
+    /// First letter of a two-letter key tip typed so far.
+    pub keytip_prefix: Option<char>,
+    pub format_painter: FormatPainterMode,
+    pub snap_enabled: bool,
+    pub filmstrip_drag: Option<PaneDividerDrag>,
+    pub drawer_drag: Option<PaneDividerDrag>,
+    pub find: FindReplaceState,
+    /// Table shape id with the anchor and focus cells (row, column).
+    pub table_selection: Option<TableSelection>,
+    /// Group shape entered by a double click.
+    pub group_edit_id: Option<u32>,
+    pub recent_colors: Vec<[u8; 3]>,
+    pub font_filter: String,
+    /// Columns of a grid popover. Zero or one means a plain list.
+    pub popover_cols: usize,
+    pub comment_author: String,
+    pub comment_filter_unresolved: bool,
+    pub comment_deck_wide: bool,
+    pub editing_comment_id: Option<String>,
+    pub files_dir: Option<PathBuf>,
+    /// Name and whether the entry is a directory.
+    pub files_entries: Vec<(String, bool)>,
+    pub files_indexing: bool,
+    pub format_focus: usize,
+    pub format_editing: bool,
+    pub format_draft: String,
 }
 
 impl Default for StudioUiState {
@@ -264,6 +429,30 @@ impl Default for StudioUiState {
             notes_drag: None,
             hover: None,
             last_cell_px: (10, 20),
+            ime_hangul: false,
+            focus_context: FocusContext::None,
+            keytips_open: false,
+            keytip_prefix: None,
+            format_painter: FormatPainterMode::Off,
+            snap_enabled: true,
+            filmstrip_drag: None,
+            drawer_drag: None,
+            find: FindReplaceState::default(),
+            table_selection: None,
+            group_edit_id: None,
+            recent_colors: vec![],
+            font_filter: String::new(),
+            popover_cols: 0,
+            comment_author: String::new(),
+            comment_filter_unresolved: false,
+            comment_deck_wide: false,
+            editing_comment_id: None,
+            files_dir: None,
+            files_entries: vec![],
+            files_indexing: false,
+            format_focus: 0,
+            format_editing: false,
+            format_draft: String::new(),
         }
     }
 }
@@ -391,6 +580,40 @@ pub enum StudioHit {
     NotesSave,
     StatusLayout,
     FormatField(usize),
+    FilmstripDivider,
+    RightDrawerDivider,
+    StatusZoomSlider,
+    DialogField(usize),
+    /// Row and column of a dialog grid cell. Row 0 is the first data row.
+    DialogGridCell(usize, usize),
+    /// 0 = primary, 1 = cancel, 2 = secondary.
+    DialogButton(usize),
+    FindInput,
+    ReplaceInput,
+    FindPrev,
+    FindNext,
+    FindReplaceOne,
+    FindReplaceAll,
+    FindToggleCase,
+    FindToggleWord,
+    FindClose,
+    MiniToolbarAction(ActionId),
+    CanvasCommentPin(usize),
+    CanvasScrollbarH,
+    CanvasScrollbarV,
+    StatusBadgeReload,
+    PopoverSearchInput,
+    PopoverTab(usize),
+    TableGridCell(usize, usize),
+    AuditQuickFix(usize),
+    CommentEdit(usize),
+    CommentFilterToggle,
+    CommentScopeToggle,
+    CommentAuthorEdit,
+    FileBrowserEntry(usize),
+    FileBrowserUp,
+    FileRecent(usize),
+    FormatToggle(usize),
 }
 
 pub struct StudioFrameView<'a> {
@@ -418,6 +641,18 @@ pub struct StudioFrameView<'a> {
     pub protocol: TerminalImageProtocol,
     pub preedit: Option<String>,
     pub scene: Option<&'a SlideScene>,
+    pub read_only: bool,
+    /// The file changed on disk since it was opened or saved. A badge only.
+    pub external_changed: bool,
+    pub is_signed: bool,
+    pub is_protected: bool,
+    pub has_macros: bool,
+    pub undo_label: Option<&'a str>,
+    pub redo_label: Option<&'a str>,
+    pub recent_files: &'a [PathBuf],
+    pub bold_state: TriState,
+    pub italic_state: TriState,
+    pub underline_state: TriState,
 }
 
 #[test]

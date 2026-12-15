@@ -234,7 +234,7 @@ fn review(app: &mut StudioApp, key: KeyEvent) -> Result<()> {
         PptxEdit::AddComment { .. } | PptxEdit::ReplyComment { .. }
     ) {
         drawer.query.clear();
-        app.editor = Editor::new(app.ui.ko);
+        app.editor = Editor::new(app.ui.ime_hangul);
     }
     Ok(())
 }
@@ -274,7 +274,7 @@ pub fn handle_event(app: &mut StudioApp, event: &Event) -> Option<InputOutcome> 
     let kind = app.right_drawer.as_ref()?.kind;
     if matches!(event,Event::Key(k) if k.code==Esc) {
         app.right_drawer = None;
-        app.editor = Editor::new(app.ui.ko);
+        app.editor = Editor::new(app.ui.ime_hangul);
         return Some(InputOutcome::Base);
     }
     let area = app

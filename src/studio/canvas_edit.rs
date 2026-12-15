@@ -404,6 +404,7 @@ fn drag(app: &mut StudioApp, kind: DragKind, p: Pt, shift: bool, release: bool) 
                 app.manip.live_angle_deg = Some(deg);
             }
             DragKind::Marquee => unreachable!(),
+            _ => continue,
         }
         app.manip.previews.insert(s.id, x);
     }
