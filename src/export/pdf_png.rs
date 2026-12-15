@@ -41,7 +41,6 @@ use krilla_svg::{SurfaceExt, SvgSettings};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs,
-    hash::{DefaultHasher, Hasher},
     io::{self, Write},
     num::NonZeroU16,
     ops::Range,
@@ -278,14 +277,27 @@ struct PdfFonts {
     families: HashSet<String>,
     known: usize,
     substituted: BTreeSet<String>,
+    /// Whether each face may be embedded, read once per face.
+    embeddable: HashMap<fontdb::ID, bool>,
+    /// Raster state of filtered groups, kept apart from `svg_db`.
+    media: MediaCache,
+    swash: SwashCache,
+}
+
+/// Whether face `id` of `db` may be embedded in a PDF, by `memo` once read.
+fn embeddable(memo: &mut HashMap<fontdb::ID, bool>, db: &fontdb::Database, id: fontdb::ID) -> bool {
+    *memo
+        .entry(id)
+        .or_insert_with(|| db.with_face_data(id, render::font_is_pdf_embeddable) == Some(true))
 }
 
 impl PdfFonts {
     fn new(system: FontSystem) -> Result<Self> {
         let (locale, mut db) = system.into_locale_and_db();
+        let mut memo = HashMap::new();
         let excluded: Vec<_> = db
             .faces()
-            .filter(|f| db.with_face_data(f.id, render::font_is_pdf_embeddable) != Some(true))
+            .filter(|f| !embeddable(&mut memo, &db, f.id))
             .map(|f| f.id)
             .collect();
         for id in excluded {
@@ -307,6 +319,9 @@ impl PdfFonts {
             cache: HashMap::new(),
             families,
             substituted: BTreeSet::new(),
+            embeddable: memo,
+            media: MediaCache::new(),
+            swash: SwashCache::new(),
         })
     }
 
@@ -317,10 +332,11 @@ impl PdfFonts {
             return;
         }
         self.known = db.len();
+        let memo = &mut self.embeddable;
         let deck: Vec<_> = db
             .faces()
             .filter(|f| matches!(f.source, fontdb::Source::Binary(_)))
-            .filter(|f| db.with_face_data(f.id, render::font_is_pdf_embeddable) == Some(true))
+            .filter(|f| embeddable(memo, db, f.id))
             .flat_map(|f| f.families.iter().map(|(name, _)| name.to_lowercase()))
             .collect();
         self.families.extend(deck);
@@ -583,9 +599,10 @@ impl PdfFonts {
             }
         }
         let mut db = self.system.db().clone();
+        let memo = &mut self.embeddable;
         let restricted: Vec<_> = db
             .faces()
-            .filter(|f| db.with_face_data(f.id, render::font_is_pdf_embeddable) != Some(true))
+            .filter(|f| !embeddable(memo, &db, f.id))
             .map(|f| f.id)
             .collect();
         for id in restricted {
@@ -735,11 +752,13 @@ fn draw_image(
 }
 
 /// The bitmaps a filtered group paints at 144 DPI, the reflection first, with
-/// their rectangles in points.
+/// their rectangles in points. `media` and `swash` last one export.
 pub(super) fn filtered_layers(
     op: &SceneOp,
     deck: &PptxDeck,
     fonts: &mut FontSystem,
+    media: &mut MediaCache,
+    swash: &mut SwashCache,
 ) -> Vec<(tiny_skia::Pixmap, [f32; 4])> {
     let SceneOp::FilteredGroup {
         rect_pt,
@@ -751,31 +770,33 @@ pub(super) fn filtered_layers(
     else {
         return Vec::new();
     };
-    let mut hasher = DefaultHasher::new();
-    hasher.write(deck.package().source_bytes());
-    let Some((layer, s, reflected)) = render::raster::rasterize_filtered_group(
-        *rect_pt,
-        outline,
-        *soft_edge_pt,
-        reflection.as_ref(),
-        ops,
-        2.,
-        deck,
-        hasher.finish(),
-        &mut MediaCache::default(),
-        fonts,
-        &mut SwashCache::new(),
-    ) else {
+    // Fonts are only added during an export, so the face count tells their generation.
+    media.sync_fonts(fonts.db().len() as u64, || Arc::new(fonts.db().clone()));
+    // The top bit keeps package revisions apart from studio media keys.
+    let key = deck.package().revision() | (1u64 << 63);
+    let group = media.filtered(key, op, 2., |media| {
+        render::raster::rasterize_filtered_group(
+            *rect_pt,
+            outline,
+            *soft_edge_pt,
+            reflection.as_ref(),
+            ops,
+            2.,
+            deck,
+            key,
+            media,
+            fonts,
+            swash,
+        )
+    });
+    let Some((layer, s, reflected)) = group.as_deref() else {
         return Vec::new();
     };
-    let at = |pix: tiny_skia::Pixmap, [x, y]: [f32; 2]| {
+    let at = |pix: &tiny_skia::Pixmap, [x, y]: [f32; 2]| {
         let r = [x, y, pix.width() as f32 / s, pix.height() as f32 / s];
-        (pix, r)
+        (pix.clone(), r)
     };
-    let mut out: Vec<_> = reflected
-        .map(|(p, r)| at(p, [r[0], r[1]]))
-        .into_iter()
-        .collect();
+    let mut out: Vec<_> = reflected.iter().map(|(p, r)| at(p, [r[0], r[1]])).collect();
     out.push(at(layer, [rect_pt[0], rect_pt[1]]));
     out
 }
@@ -890,7 +911,8 @@ fn draw(
             }
         }
         SceneOp::FilteredGroup { .. } => {
-            for (pix, r) in filtered_layers(op, deck, &mut fonts.system) {
+            let (system, media, swash) = (&mut fonts.system, &mut fonts.media, &mut fonts.swash);
+            for (pix, r) in filtered_layers(op, deck, system, media, swash) {
                 if let Some(img) = pix
                     .encode_png()
                     .ok()

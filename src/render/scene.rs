@@ -226,13 +226,8 @@ pub fn build_slide_scene(
 
 impl SlideScene {
     pub fn build(deck: &PptxDeck, slide_id: u32, fonts: &mut FontSystem) -> Result<Self> {
-        Self::from_parts(
-            deck,
-            slide_id,
-            fonts,
-            &deck.slide_resolved(slide_id)?.slide,
-            &deck.shapes(slide_id)?,
-        )
+        let (shapes, inherit) = deck.shapes_with_inheritance(slide_id)?;
+        Self::from_parts(deck, slide_id, fonts, &inherit, &shapes)
     }
 
     pub(crate) fn from_parts(
@@ -242,9 +237,21 @@ impl SlideScene {
         inherit: &Inheritance,
         shapes: &[ShapeNode],
     ) -> Result<Self> {
+        super::text_layout::register_embedded_fonts(deck, fonts);
+        Self::from_parts_no_fonts(deck, slide_id, fonts, inherit, shapes)
+    }
+
+    /// [`Self::from_parts`] for a font system that has the deck's embedded fonts.
+    pub(crate) fn from_parts_no_fonts(
+        deck: &PptxDeck,
+        slide_id: u32,
+        fonts: &mut FontSystem,
+        inherit: &Inheritance,
+        shapes: &[ShapeNode],
+    ) -> Result<Self> {
         let size = &deck.summary().slide_size;
-        let parts = WorkingParts::new(deck.package());
-        let xml = parts.read_utf8(&inherit.part_path)?;
+        let bytes = deck.read_part_cached(&inherit.part_path)?;
+        let xml = slide_xml(&bytes)?;
         let mut b = Builder {
             scene: Self {
                 slide_id,
@@ -255,12 +262,11 @@ impl SlideScene {
             fonts,
             inherit,
             deck,
-            styles: deck.table_styles()?.unwrap_or_default(),
+            styles: None,
             lists: HashMap::new(),
             clicks: HashMap::new(),
             is_master_decor: true,
         };
-        b.register_embedded_fonts();
         b.background();
         for decoration in deck.master_layout_shapes(slide_id)? {
             b.shape(
@@ -294,9 +300,9 @@ impl SlideScene {
         }
         // The engine exposes run links and placeholder styles, but leaves
         // shape actions and ordinary text-box list overrides in the slide XML.
-        if xml.contains("hlinkClick") || xml.contains("lstStyle") {
-            let root = xml_util::parse(&xml)?;
-            let rels = parts.read_rels(&inherit.part_path)?;
+        if has_overrides(xml) {
+            let root = xml_util::parse(xml)?;
+            let rels = WorkingParts::new(deck.package()).read_rels(&inherit.part_path)?;
             let mut nodes = vec![&root];
             while let Some(el) = nodes.pop() {
                 nodes.extend(&el.children);
@@ -351,6 +357,94 @@ impl SlideScene {
         }
         Ok(b.scene)
     }
+
+    /// Rebuild the ops of top-level `shape` in place, as a full build would draw it
+    /// now. Ok(false) leaves the scene alone: tables, groups, charts, pictures,
+    /// connectors, shapes that grow to fit text, and slides with links or list
+    /// overrides need a full build.
+    #[allow(dead_code)] // Stage 3C
+    pub(crate) fn rebuild_shape(
+        &mut self,
+        deck: &PptxDeck,
+        fonts: &mut FontSystem,
+        inherit: &Inheritance,
+        shape: &ShapeNode,
+    ) -> Result<bool> {
+        let id = shape.id;
+        let plain = matches!(&shape.kind, ShapeKind::Shape { text, .. }
+            if !text.as_ref().is_some_and(|t| t.props.autofit == Some(AutofitMode::Shape)));
+        let mut hits = self
+            .hit_bounds
+            .iter()
+            .enumerate()
+            .filter(|h| h.1.shape_id == id);
+        let (Some((i, _)), None) = (hits.next(), hits.next()) else {
+            return Ok(false);
+        };
+        let old = self.shape_op_ranges.get(&id).cloned();
+        let Some(old) = old.filter(|_| id != 0 && plain && self.links.is_empty()) else {
+            return Ok(false);
+        };
+        // Empty list styles, which PowerPoint writes in text bodies, override nothing.
+        let empty = |x: &str| x.matches("lstStyle").count() == x.matches("<a:lstStyle/>").count();
+        let xml = deck.read_part_cached(&inherit.part_path)?;
+        if slide_xml(&xml).map_or(true, |x| x.contains("hlinkClick") || !empty(x)) {
+            return Ok(false);
+        }
+        let scene = SlideScene {
+            slide_id: self.slide_id,
+            ..Default::default()
+        };
+        let (lists, clicks) = (HashMap::new(), HashMap::new());
+        let (styles, is_master_decor) = (None, false);
+        let mut b = Builder {
+            scene,
+            fonts,
+            inherit,
+            deck,
+            styles,
+            lists,
+            clicks,
+            is_master_decor,
+        };
+        b.shape(shape, Affine2D::identity(), &inherit.part_path);
+        let new = b.scene;
+        if !new.links.is_empty() || new.hit_bounds.len() != 1 || !new.table_cells.is_empty() {
+            return Ok(false);
+        }
+        let end = old.start + new.ops.len();
+        self.ops.splice(old.clone(), new.ops);
+        for r in self
+            .shape_op_ranges
+            .values_mut()
+            .filter(|r| r.start >= old.end)
+        {
+            *r = r.start - old.end + end..r.end - old.end + end;
+        }
+        self.shape_op_ranges.insert(id, old.start..end);
+        let mut hit = new.hit_bounds[0].clone();
+        hit.z_index = self.hit_bounds[i].z_index;
+        self.hit_bounds[i] = hit;
+        // Overflows stay in drawing order.
+        self.overflows.retain(|o| o.shape_id != id);
+        let z = |o: &TextOverflowInfo| {
+            self.hit_bounds
+                .iter()
+                .position(|h| h.shape_id == o.shape_id)
+        };
+        let at = self.overflows.iter().take_while(|o| z(o) < Some(i)).count();
+        self.overflows.splice(at..at, new.overflows);
+        Ok(true)
+    }
+}
+
+fn slide_xml(bytes: &[u8]) -> Result<&str> {
+    std::str::from_utf8(bytes).map_err(|e| PptxError::InvalidPptx(e.to_string()))
+}
+
+/// Shape actions and text-box list overrides, which only the slide XML holds.
+fn has_overrides(xml: &str) -> bool {
+    xml.contains("hlinkClick") || xml.contains("lstStyle")
 }
 
 pub(super) struct Builder<'a> {
@@ -358,7 +452,8 @@ pub(super) struct Builder<'a> {
     pub fonts: &'a mut FontSystem,
     pub inherit: &'a Inheritance,
     pub(super) deck: &'a PptxDeck,
-    styles: TableStyleSet,
+    /// Read with the first table.
+    styles: Option<TableStyleSet>,
     pub lists: HashMap<u32, TextStyleCascade>,
     clicks: HashMap<u32, HyperlinkAction>,
     /// Drawing shapes from another part (master and layout decorations, SmartArt
@@ -606,11 +701,18 @@ impl Builder<'_> {
         } else {
             path
         };
-        let gradient = geom::to_tiny_skia_path(&body).and_then(|p| {
-            let b = p.bounds();
-            self.gradient(&line.fill, [b.left(), b.top(), b.width(), b.height()])
-        });
-        for (band_path, band_width) in geom::compound_strokes(&body, line, width_pt) {
+        let gradient = matches!(line.fill, FillSpec::Gradient { .. })
+            .then(|| geom::to_tiny_skia_path(&body))
+            .flatten()
+            .and_then(|p| {
+                let b = p.bounds();
+                self.gradient(&line.fill, [b.left(), b.top(), b.width(), b.height()])
+            });
+        let bands = match line.compound {
+            None | Some(LineCompound::Single) => vec![(body, width_pt)],
+            Some(_) => geom::compound_strokes(&body, line, width_pt),
+        };
+        for (band_path, band_width) in bands {
             if band_path.len() < 2 || band_width <= 0. {
                 continue;
             }
@@ -1098,10 +1200,14 @@ impl Builder<'_> {
         if rows == 0 || cols == 0 {
             return;
         }
+        let deck = self.deck;
+        let styles = &*self
+            .styles
+            .get_or_insert_with(|| deck.table_styles().ok().flatten().unwrap_or_default());
         let (cells, background) = {
             let resolve = |r, c| {
                 resolve_cell_style_with_theme(
-                    &self.styles,
+                    styles,
                     Some(&inherit.theme),
                     Some(&inherit.color_map),
                     t,
@@ -1138,7 +1244,7 @@ impl Builder<'_> {
                     cells.push((i, j, cell, style, body));
                 }
             }
-            let background = resolve_table_background(&self.styles, Some(&inherit.theme), t);
+            let background = resolve_table_background(styles, Some(&inherit.theme), t);
             (cells, background)
         };
         let edges = |sizes: &mut dyn Iterator<Item = f32>| {
@@ -1248,4 +1354,107 @@ fn resolve_part(source: &str, target: &str) -> String {
         }
     }
     parts.join("/")
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    /// A blank deck with `content` added to slide 256, after `configure` stages more.
+    pub(crate) fn deck(content: &str, configure: impl FnOnce(&mut WorkingParts<'_>)) -> PptxDeck {
+        const SLIDE: &str = "ppt/slides/slide1.xml";
+        let blank = PptxDeck::blank().unwrap();
+        let mut parts = WorkingParts::new(blank.package());
+        let xml = parts.read_utf8(SLIDE).unwrap();
+        parts.stage(
+            SLIDE,
+            xml.replace("</p:spTree>", &format!("{content}</p:spTree>")),
+        );
+        configure(&mut parts);
+        let patch = parts.into_patch_and_replay(false).unwrap().0;
+        let bytes = blank.package().save_patched_to_bytes(&patch).unwrap();
+        PptxDeck::from_bytes(bytes, Default::default()).unwrap()
+    }
+
+    /// A filled 144 x 36 pt text box at `x` EMU, with `more` after its fill.
+    pub(crate) fn sp(id: u32, x: i64, more: &str, body_pr: &str, text: &str) -> String {
+        format!(
+            r#"<p:sp><p:nvSpPr><p:cNvPr id="{id}" name="Shape {id}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="{x}" y="457200"/><a:ext cx="1828800" cy="457200"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="DDEEFF"/></a:solidFill>{more}</p:spPr><p:txBody>{body_pr}<a:lstStyle/><a:p><a:r><a:rPr lang="en-US" sz="1800"/><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>"#
+        )
+    }
+
+    fn snapshot(s: &SlideScene) -> String {
+        let mut ranges: Vec<_> = s.shape_op_ranges.iter().collect();
+        ranges.sort_by_key(|r| *r.0);
+        let hits = (&s.hit_bounds, &s.links, &s.overflows, &s.table_cells);
+        format!("{:?}", (&s.ops, hits, &s.placeholder_guides, ranges))
+    }
+
+    #[test]
+    fn rebuilt_shape_matches_a_full_build() {
+        let mut fonts = FontSystem::new();
+        let long = "Text that wraps onto more lines than its box holds. ".repeat(4);
+        let line = r#"<a:ln w="12700"><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:ln>"#;
+        let slide = |first: String| {
+            let second = sp(3, 4572000, "", "<a:bodyPr/>", &long);
+            deck(&(first + &second), |_| {})
+        };
+        let before = slide(sp(2, 457200, "", "<a:bodyPr/>", "Short"));
+        // The first shape gains an outline and overflowing text, so the second's ops move.
+        let after = slide(sp(2, 457200, line, "<a:bodyPr/>", &long));
+        let mut scene = SlideScene::build(&before, 256, &mut fonts).unwrap();
+        let moved = scene.shape_op_ranges[&3].clone();
+        let (shapes, inherit) = after.shapes_with_inheritance(256).unwrap();
+        let first = shapes.iter().find(|s| s.id == 2).unwrap();
+        assert!(scene
+            .rebuild_shape(&after, &mut fonts, &inherit, first)
+            .unwrap());
+        let full = SlideScene::build(&after, 256, &mut fonts).unwrap();
+        assert_eq!(snapshot(&scene), snapshot(&full));
+        assert!(full.shape_op_ranges[&3].start > moved.start);
+        assert!(fonts.db().is_empty() || full.overflows.len() == 2);
+    }
+
+    #[test]
+    fn rebuild_declines_what_needs_a_full_build() {
+        let mut fonts = FontSystem::new();
+        let grows = sp(2, 0, "", "<a:bodyPr><a:spAutoFit/></a:bodyPr>", "Grows");
+        let table = r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="5" name="Table"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="457200"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblPr/><a:tblGrid><a:gridCol w="914400"/></a:tblGrid><a:tr h="457200"><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>Cell</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#;
+        let group = format!(
+            r#"<p:grpSp><p:nvGrpSpPr><p:cNvPr id="6" name="Group"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1828800" cy="457200"/><a:chOff x="0" y="0"/><a:chExt cx="1828800" cy="457200"/></a:xfrm></p:grpSpPr>{}</p:grpSp>"#,
+            sp(7, 0, "", "<a:bodyPr/>", "Child")
+        );
+        let connector = r#"<p:cxnSp><p:nvCxnSpPr><p:cNvPr id="8" name="Connector"/><p:cNvCxnSpPr/><p:nvPr/></p:nvCxnSpPr><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="0"/></a:xfrm><a:prstGeom prst="line"><a:avLst/></a:prstGeom><a:ln w="12700"><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:ln></p:spPr></p:cxnSp>"#;
+        let plain = sp(4, 0, "", "<a:bodyPr/>", "Plain");
+        let d = deck(&[&grows, table, &group, connector, &plain].concat(), |_| {});
+        let mut scene = SlideScene::build(&d, 256, &mut fonts).unwrap();
+        let (shapes, inherit) = d.shapes_with_inheritance(256).unwrap();
+        let by_id = |id| shapes.iter().find(|s| s.id == id).unwrap();
+        let mut unnamed = by_id(4).clone();
+        unnamed.id = 0;
+        let child = match &by_id(6).kind {
+            ShapeKind::Group { children, .. } => children[0].clone(),
+            _ => panic!("group"),
+        };
+        let before = snapshot(&scene);
+        for s in [by_id(2), by_id(5), by_id(6), by_id(8), &unnamed, &child] {
+            let rebuilt = scene.rebuild_shape(&d, &mut fonts, &inherit, s).unwrap();
+            assert!(!rebuilt, "shape {} {:?}", s.id, s.name);
+        }
+        assert_eq!(snapshot(&scene), before);
+        assert!(scene
+            .rebuild_shape(&d, &mut fonts, &inherit, by_id(4))
+            .unwrap());
+        assert_eq!(snapshot(&scene), before);
+        // A list style override anywhere on the slide needs the full build.
+        let listed = plain.replace(
+            "<a:lstStyle/>",
+            r#"<a:lstStyle><a:lvl1pPr marL="0"/></a:lstStyle>"#,
+        );
+        let d = deck(&listed, |_| {});
+        let mut scene = SlideScene::build(&d, 256, &mut fonts).unwrap();
+        let (shapes, inherit) = d.shapes_with_inheritance(256).unwrap();
+        let s = shapes.iter().find(|s| s.id == 4).unwrap();
+        assert!(!scene.rebuild_shape(&d, &mut fonts, &inherit, s).unwrap());
+    }
 }

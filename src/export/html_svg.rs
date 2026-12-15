@@ -210,7 +210,13 @@ fn link_target(target: &HyperlinkAction, pos: usize, slides: &[&SlideInfo]) -> O
     }
 }
 
-type Images = HashMap<String, Option<(String, [u32; 2])>>;
+/// Image data URIs by part and effects, and the raster state of filtered groups.
+#[derive(Default)]
+struct Images {
+    uris: HashMap<String, Option<(String, [u32; 2])>>,
+    media: render::MediaCache,
+    swash: Option<cosmic_text::SwashCache>,
+}
 
 /// One slide's SVG markup, with element ids that start with `prefix`.
 struct SvgSlide<'a> {
@@ -360,6 +366,7 @@ impl SvgSlide<'_> {
         let deck = self.deck;
         let image = self
             .images
+            .uris
             .entry(effects.key(part))
             .or_insert_with(|| image_uri(deck, part, effects))
             .clone();
@@ -529,7 +536,12 @@ impl SvgSlide<'_> {
                 }
             }
             SceneOp::FilteredGroup { .. } => {
-                for (pix, r) in filtered_layers(op, self.deck, self.fonts) {
+                let swash = self
+                    .images
+                    .swash
+                    .get_or_insert_with(cosmic_text::SwashCache::new);
+                let media = &mut self.images.media;
+                for (pix, r) in filtered_layers(op, self.deck, self.fonts, media, swash) {
                     self.layer(&pix, r);
                 }
             }
@@ -665,7 +677,7 @@ pub fn export_svg_slides(
         })
         .collect();
     let mut fonts = FontSystem::new();
-    let mut images = Images::new();
+    let mut images = Images::default();
     write_batch(&files, options.overwrite, !single, |i, tmp| {
         let href = |target: &HyperlinkAction| match link_target(target, i, &slides)? {
             Href::Url(url) => Some(url),
@@ -790,7 +802,7 @@ pub fn export_html_deck(
         slides.len()
     );
     let mut fonts = FontSystem::new();
-    let mut images = Images::new();
+    let mut images = Images::default();
     for (i, slide) in slides.iter().enumerate() {
         let n = slide.index + 1;
         let href = |target: &HyperlinkAction| match link_target(target, i, &slides)? {
