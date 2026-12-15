@@ -86,6 +86,8 @@ fn shape(
             raw_xfrm: Some(rect(bounds)),
             effective_xfrm: None,
             xml_span: Default::default(),
+            style: None,
+            locks: Default::default(),
             kind: ShapeKind::Shape {
                 geom: Some(ShapeGeom::Preset {
                     name: preset.into(),
@@ -93,7 +95,7 @@ fn shape(
                 }),
                 fill,
                 line: None,
-                shadow: None,
+                effects: Default::default(),
                 text: body.map(Box::new),
             },
         }),
@@ -140,6 +142,7 @@ fn metrics() -> TableData {
                     text: text(value, 19, fg, row == 0 || col == 0 || col == 3),
                     fill: fill(bg),
                     borders: Default::default(),
+                    ..Default::default()
                 }
             })
             .collect();
@@ -186,6 +189,7 @@ fn demo() -> Result<StudioApp> {
         values: values.map(Some).into(),
         x_values: vec![],
         color: Some(ColorSpec::Srgb(color, vec![])),
+        ..Default::default()
     })
     .to_vec();
     let book = chart_workbook(session.deck(), None, ChartKind::Col, &series)?;
@@ -203,8 +207,8 @@ fn demo() -> Result<StudioApp> {
         label(growth,[40,56,880,62],"Quarterly revenue rose 20% to $3.6M",37,INK),
         label(growth,[43,135,570,38],"Revenue by quarter ($ millions)",19,INK),
         PptxEdit::UpsertChart {slide_id:growth, shape_id:None,xfrm:Some(rect([40,181,552,316])),
-            payload:ChartEditPayload {kind:Some(ChartKind::Col),grouping:Some(ChartGrouping::Clustered),
-                series:Some(series),workbook_bytes:Some(book),..Default::default()}},
+            payload:Box::new(ChartEditPayload {kind:Some(ChartKind::Col),grouping:Some(ChartGrouping::Clustered),
+                series:Some(series),workbook_bytes:Some(book),..Default::default()})},
         PptxEdit::SetNotes {slide_id:growth,body:text("Q4 sales grew by $600,000 over Q3. We added 180 active accounts and renewed 94% of contracts up for renewal.",16,INK,false)},
         label(table,[42,18,800,38],"TIDELINE    /    OPERATIONS",15,TEAL),
         label(table,[40,56,880,62],"Q4 metrics",39,INK),

@@ -312,6 +312,7 @@ fn shape_rows(
                 "{} · {name}",
                 if ko { "연결선" } else { "Connector" }
             )),
+            ShapeKind::Ink { .. } => push(format!("{} · {name}", if ko { "잉크" } else { "Ink" })),
             ShapeKind::Group { children, .. } => {
                 push(format!("{} · {name}", if ko { "그룹" } else { "Group" }));
                 shape_rows(children, width, depth + 1, ko, rows);

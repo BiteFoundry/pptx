@@ -473,11 +473,13 @@ impl Slide {
                 raw_xfrm: Some(frame),
                 effective_xfrm: None,
                 xml_span: Default::default(),
+                style: None,
+                locks: Default::default(),
                 kind: ShapeKind::Shape {
                     geom: None,
                     fill: FillSpec::None,
                     line: None,
-                    shadow: None,
+                    effects: Default::default(),
                     text: None,
                 },
             };

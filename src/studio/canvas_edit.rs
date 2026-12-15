@@ -760,11 +760,13 @@ pub(super) fn placeholder(guide: &PlaceholderGuide, body: TextBody) -> ShapeNode
         raw_xfrm: None,
         effective_xfrm: None,
         xml_span: Default::default(),
+        style: None,
+        locks: Default::default(),
         kind: ShapeKind::Shape {
             geom: None,
             fill: bitefoundry_pptx::FillSpec::None,
             line: None,
-            shadow: None,
+            effects: Default::default(),
             text: Some(Box::new(body)),
         },
     }
@@ -879,6 +881,7 @@ fn clusters(scene: &SlideScene, id: u32, cell: Option<Cell>) -> Vec<Cluster> {
             shape_id,
             runs,
             box_pt,
+            ..
         } = op
         else {
             continue;

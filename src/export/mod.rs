@@ -1,7 +1,9 @@
 //! Shared options and results for Studio and API exports.
+pub mod html_svg;
 pub mod markdown;
 pub mod pdf_png;
 
+pub use html_svg::{export_html_deck, export_svg_slides};
 pub use markdown::{export_markdown, import_markdown_edits};
 pub use pdf_png::{export_pdf, export_pngs, print_deck_pdf};
 

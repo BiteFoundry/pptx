@@ -1828,6 +1828,7 @@ fn audit_finds_table_tokens_and_missing_alt() {
         text,
         fill: FillSpec::None,
         borders: Default::default(),
+        ..Default::default()
     };
     let table = TableData {
         rows: vec![TableRow {

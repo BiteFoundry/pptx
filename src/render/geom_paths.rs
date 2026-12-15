@@ -1,7 +1,8 @@
 //! Local geometry in points, shared by scene producers and output backends.
+use super::scene::{StrokeCap, StrokeJoin};
 use bitefoundry_pptx::{
     xml_util::{parse, Element, NS_DML, NS_PML, NS_REL},
-    LineEndSpec,
+    CustomPath, CustomTextRect, LineEndSpec, LineJoin, LineSpec, ShapeGeom,
 };
 use std::f32::consts::{FRAC_PI_2, TAU};
 
@@ -14,6 +15,64 @@ pub enum PathCmd {
     Close,
 }
 use PathCmd::*;
+
+/// How a geometry path fills: `a:path/@fill`. The shaded modes tint the shape fill.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PathFillMode {
+    None,
+    #[default]
+    Norm,
+    Lighten,
+    LightenLess,
+    Darken,
+    DarkenLess,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StyledPath {
+    pub cmds: Vec<PathCmd>,
+    pub fill_mode: PathFillMode,
+    pub stroke: bool,
+}
+
+/// A shape's geometry in local points: its paths and the rectangle its text lays out in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GeomResult {
+    pub paths: Vec<StyledPath>,
+    /// [x, y, width, height]; None uses the whole shape.
+    pub text_rect: Option<[f32; 4]>,
+}
+
+impl GeomResult {
+    pub fn single(cmds: Vec<PathCmd>) -> Self {
+        Self {
+            paths: vec![StyledPath {
+                cmds,
+                fill_mode: PathFillMode::Norm,
+                stroke: true,
+            }],
+            text_rect: None,
+        }
+    }
+    /// Every path, for clips and effects.
+    pub fn outline(&self) -> Vec<PathCmd> {
+        self.paths
+            .iter()
+            .flat_map(|p| p.cmds.iter().copied())
+            .collect()
+    }
+}
+
+/// The geometry a shape draws, with `default` when it has none.
+pub fn shape_geom(geom: Option<&ShapeGeom>, default: &str, w: f32, h: f32) -> GeomResult {
+    match geom {
+        Some(ShapeGeom::Custom {
+            paths, text_rect, ..
+        }) => custom_geom_paths(paths, text_rect.as_ref(), w, h),
+        Some(ShapeGeom::Preset { name, av_lst }) => preset_geom_path(name, av_lst, w, h),
+        None => preset_geom_path(default, &[], w, h),
+    }
+}
 
 pub fn to_tiny_skia_path(path: &[PathCmd]) -> Option<tiny_skia::Path> {
     let mut b = tiny_skia::PathBuilder::new();
@@ -80,7 +139,12 @@ pub(super) fn ellipse(cx: f32, cy: f32, rx: f32, ry: f32) -> Vec<PathCmd> {
     p
 }
 
-pub fn preset_geom_path(name: &str, av_lst: &[(String, String)], w: f32, h: f32) -> Vec<PathCmd> {
+pub fn preset_geom_path(name: &str, av_lst: &[(String, String)], w: f32, h: f32) -> GeomResult {
+    super::presets_187::preset_shape_geom(name, w, h, av_lst)
+        .unwrap_or_else(|| GeomResult::single(builtin_preset(name, av_lst, w, h)))
+}
+
+fn builtin_preset(name: &str, av_lst: &[(String, String)], w: f32, h: f32) -> Vec<PathCmd> {
     let adj = |key: &str, default: f32| {
         av_lst
             .iter()
@@ -285,20 +349,26 @@ pub(super) fn fragment(xml: &str) -> Option<Element> {
     .ok()
 }
 
-pub fn custom_geom_paths(paths: &[String], w: f32, h: f32) -> Vec<PathCmd> {
+/// `a:custGeom` paths. Each path keeps its own fill mode and stroke flag.
+pub fn custom_geom_paths(
+    paths: &[CustomPath],
+    text_rect: Option<&CustomTextRect>,
+    w: f32,
+    h: f32,
+) -> GeomResult {
     let mut out = vec![];
-    for xml in paths {
-        let Some(path) = fragment(xml).and_then(|e| e.children.into_iter().next()) else {
+    for path in paths {
+        let Some(root) = fragment(&path.xml_cmds) else {
             continue;
         };
-        let scale = |key, size| {
-            path.num::<f32>(key)
-                .filter(|v| v.is_finite() && *v > 0.)
-                .map_or(1. / 12700., |v| size / v)
+        let scale = |v: Option<i64>, size: f32| {
+            v.filter(|v| *v > 0)
+                .map_or(1. / 12700., |v| size / v as f32)
         };
-        let (sx, sy) = (scale("w", w), scale("h", h));
+        let (sx, sy) = (scale(path.w, w), scale(path.h, h));
+        let mut cmds = vec![];
         let mut cur = (0., 0.);
-        for cmd in &path.children {
+        for cmd in &root.children {
             let pts: Vec<_> = cmd
                 .children
                 .iter()
@@ -306,10 +376,10 @@ pub fn custom_geom_paths(paths: &[String], w: f32, h: f32) -> Vec<PathCmd> {
                 .filter(|(x, y)| x.is_finite() && y.is_finite())
                 .collect();
             match (cmd.name.as_str(), pts.as_slice()) {
-                ("moveTo", &[(x, y)]) => out.push(MoveTo(x, y)),
-                ("lnTo", &[(x, y)]) => out.push(LineTo(x, y)),
-                ("quadBezTo", &[(a, b), (x, y)]) => out.push(QuadTo(a, b, x, y)),
-                ("cubicBezTo", &[(a, b), (c, d), (x, y)]) => out.push(CubicTo(a, b, c, d, x, y)),
+                ("moveTo", &[(x, y)]) => cmds.push(MoveTo(x, y)),
+                ("lnTo", &[(x, y)]) => cmds.push(LineTo(x, y)),
+                ("quadBezTo", &[(a, b), (x, y)]) => cmds.push(QuadTo(a, b, x, y)),
+                ("cubicBezTo", &[(a, b), (c, d), (x, y)]) => cmds.push(CubicTo(a, b, c, d, x, y)),
                 ("arcTo", _) => {
                     let val = |key| {
                         cmd.num::<f32>(key)
@@ -320,19 +390,107 @@ pub fn custom_geom_paths(paths: &[String], w: f32, h: f32) -> Vec<PathCmd> {
                     let t = (val("stAng") / 60000.).to_radians();
                     let sweep = (val("swAng") / 60000.).to_radians().clamp(-TAU, TAU);
                     let center = (cur.0 - rx * t.cos(), cur.1 - ry * t.sin());
-                    arc(&mut out, center, (rx, ry), t, sweep);
+                    arc(&mut cmds, center, (rx, ry), t, sweep);
                     cur = (
                         center.0 + rx * (t + sweep).cos(),
                         center.1 + ry * (t + sweep).sin(),
                     );
                 }
-                ("close", _) => out.push(Close),
+                ("close", _) => cmds.push(Close),
                 _ => continue,
             }
             if let Some(&pt) = pts.last() {
                 cur = pt;
             }
         }
+        out.push(StyledPath {
+            cmds,
+            fill_mode: match path.fill.as_deref() {
+                Some("none") => PathFillMode::None,
+                Some("lighten") => PathFillMode::Lighten,
+                Some("lightenLess") => PathFillMode::LightenLess,
+                Some("darken") => PathFillMode::Darken,
+                Some("darkenLess") => PathFillMode::DarkenLess,
+                _ => PathFillMode::Norm,
+            },
+            stroke: path.stroke.unwrap_or(true),
+        });
     }
-    out
+    // Shape coordinates are EMU; the edge guides name the shape's own bounds.
+    let coord = |v: &str, size: f32| match v {
+        "l" | "t" => Some(0.),
+        "r" | "b" | "w" | "h" => Some(size),
+        "hc" | "vc" => Some(size / 2.),
+        _ => v.parse::<f32>().ok().map(|v| v / 12700.),
+    };
+    let text_rect = text_rect.and_then(|r| {
+        let (l, t) = (coord(&r.l, w)?, coord(&r.t, h)?);
+        Some([l, t, coord(&r.r, w)? - l, coord(&r.b, h)? - t])
+    });
+    GeomResult {
+        paths: out,
+        text_rect,
+    }
+}
+
+/// Dash, cap and join for a line of `width_pt`.
+pub fn stroke_style(line: &LineSpec, width_pt: f32) -> (Option<Vec<f32>>, StrokeCap, StrokeJoin) {
+    let cap = match line.cap.as_deref() {
+        Some("rnd") => StrokeCap::Round,
+        Some("sq") => StrokeCap::Square,
+        _ => StrokeCap::Butt,
+    };
+    let dash = if line.cust_dash.is_empty() {
+        match line.dash.as_deref() {
+            Some("dot" | "sysDot") => Some(vec![1., 2.]),
+            Some("dash" | "sysDash") => Some(vec![4., 3.]),
+            Some("lgDash") => Some(vec![8., 3.]),
+            Some("dashDot" | "lgDashDot" | "sysDashDot") => Some(vec![4., 2., 1., 2.]),
+            _ => None,
+        }
+    } else {
+        Some(
+            line.cust_dash
+                .iter()
+                .flat_map(|&(d, s)| [d as f32 / 100000., s as f32 / 100000.])
+                .collect(),
+        )
+    }
+    .map(|v| v.into_iter().map(|x| x * width_pt).collect());
+    let join = match line.join {
+        Some(LineJoin::Round) => StrokeJoin::Round,
+        Some(LineJoin::Bevel) => StrokeJoin::Bevel,
+        _ => StrokeJoin::Miter,
+    };
+    (dash, cap, join)
+}
+
+/// The line's arrowheads: open ends stroke, the others fill.
+pub fn line_ends(path: &[PathCmd], line: &LineSpec, width_pt: f32) -> Vec<(bool, Vec<PathCmd>)> {
+    let mut ends = vec![];
+    if line.head.is_none() && line.tail.is_none() {
+        return ends;
+    }
+    let mut points = vec![];
+    for &cmd in path {
+        match cmd {
+            MoveTo(x, y) | LineTo(x, y) => points.push((x, y)),
+            QuadTo(a, b, x, y) => points.extend([(a, b), (x, y)]),
+            CubicTo(a, b, c, d, x, y) => points.extend([(a, b), (c, d), (x, y)]),
+            Close => {}
+        }
+    }
+    points.dedup();
+    let n = points.len();
+    if n >= 2 {
+        for (end, i, j) in [(&line.head, 0, 1), (&line.tail, n - 1, n - 2)] {
+            if let Some(spec) = end {
+                ends.push((
+                    spec.kind == "arrow",
+                    arrowhead(spec, points[i], points[j], width_pt),
+                ));
+            }
+        }
+    }
+    ends
 }

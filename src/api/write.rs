@@ -145,6 +145,10 @@ fn shape(scope: &PathScope, deck: &PptxDeck, action: &str, a: &Value) -> Result<
                     shape_id,
                     bytes: Some(bytes),
                     crop: None,
+                    svg_bytes: None,
+                    alt_title: None,
+                    alt_desc: None,
+                    effects: None,
                 }
             } else {
                 AddPicture {
@@ -152,6 +156,10 @@ fn shape(scope: &PathScope, deck: &PptxDeck, action: &str, a: &Value) -> Result<
                     bytes,
                     xfrm: xfrm()?,
                     alt_desc: get(a, "alt_desc")?,
+                    svg_bytes: None,
+                    alt_title: None,
+                    crop: None,
+                    effects: Default::default(),
                 }
             }
         }
@@ -176,7 +184,7 @@ fn shape(scope: &PathScope, deck: &PptxDeck, action: &str, a: &Value) -> Result<
                             geom: None,
                             fill: FillSpec::None,
                             line: None,
-                            shadow: None,
+                            effects: Default::default(),
                             text: None,
                         }
                     };
@@ -189,6 +197,8 @@ fn shape(scope: &PathScope, deck: &PptxDeck, action: &str, a: &Value) -> Result<
                         raw_xfrm: Some(xfrm()?),
                         effective_xfrm: None,
                         xml_span: Default::default(),
+                        style: None,
+                        locks: Default::default(),
                         kind,
                     }
                 };
@@ -334,6 +344,7 @@ fn chart(deck: &PptxDeck, action: &str, a: &Value) -> Result<PptxEdit> {
                 categories: get::<Option<_>>(r, "categories")?.unwrap_or_default(),
                 x_values: get::<Option<_>>(r, "x_values")?.unwrap_or_default(),
                 color: r["color"].as_str().map(color).transpose()?,
+                ..Default::default()
             };
             if actual == ChartKind::Scatter && !data.categories.is_empty()
                 || actual != ChartKind::Scatter && !data.x_values.is_empty()
@@ -354,7 +365,7 @@ fn chart(deck: &PptxDeck, action: &str, a: &Value) -> Result<PptxEdit> {
         slide_id,
         shape_id,
         xfrm,
-        payload,
+        payload: Box::new(payload),
     })
 }
 

@@ -1759,6 +1759,8 @@ fn add_shape(slide_id: u32, xfrm: Transform2D, action: ActionId, text: TextBody)
         raw_xfrm: Some(xfrm),
         effective_xfrm: None,
         xml_span: Default::default(),
+        style: None,
+        locks: Default::default(),
         kind: ShapeKind::Shape {
             geom: Some(ShapeGeom::Preset {
                 name: preset.into(),
@@ -1770,7 +1772,7 @@ fn add_shape(slide_id: u32, xfrm: Transform2D, action: ActionId, text: TextBody)
                 accent()
             },
             line: None,
-            shadow: None,
+            effects: Default::default(),
             text: Some(Box::new(text)),
         },
     };
@@ -1803,6 +1805,10 @@ impl StudioApp {
                     bytes,
                     xfrm,
                     alt_desc: None,
+                    svg_bytes: None,
+                    alt_title: None,
+                    crop: None,
+                    effects: Default::default(),
                 }
             }
             InsertChart => {
@@ -1812,6 +1818,7 @@ impl StudioApp {
                     values: [3., 5., 4., 7.].map(Some).into(),
                     x_values: vec![],
                     color: None,
+                    ..Default::default()
                 }];
                 let workbook_bytes = Some(crate::ops::chart_workbook(
                     deck,
@@ -1823,13 +1830,13 @@ impl StudioApp {
                     slide_id,
                     shape_id: None,
                     xfrm: Some(xfrm),
-                    payload: ChartEditPayload {
+                    payload: Box::new(ChartEditPayload {
                         kind: Some(ChartKind::Col),
                         grouping: Some(ChartGrouping::Clustered),
                         series: Some(series),
                         workbook_bytes,
                         ..Default::default()
-                    },
+                    }),
                 }
             }
             InsertConnector => {
@@ -1886,6 +1893,8 @@ impl StudioApp {
                         raw_xfrm: Some(line),
                         effective_xfrm: None,
                         xml_span: Default::default(),
+                        style: None,
+                        locks: Default::default(),
                         kind: ShapeKind::Connector {
                             geom: None,
                             line: Some(Box::new(LineSpec {
@@ -1935,6 +1944,7 @@ fn insert_table(slide_id: u32, xfrm: Transform2D) -> PptxEdit {
                 text: text_body("", false),
                 fill,
                 borders: Default::default(),
+                ..Default::default()
             };
             TableRow {
                 height_emu: xfrm.ext_cy / 3,

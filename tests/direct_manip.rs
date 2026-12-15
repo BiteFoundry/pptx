@@ -551,6 +551,10 @@ fn paste_cropped_picture_and_move_slide() -> Result<()> {
             bytes,
             xfrm: shape(100, 100),
             alt_desc: Some("test".into()),
+            svg_bytes: None,
+            alt_title: None,
+            crop: None,
+            effects: Default::default(),
         }],
         None,
     )?;
@@ -565,6 +569,10 @@ fn paste_cropped_picture_and_move_slide() -> Result<()> {
             shape_id,
             bytes: None,
             crop,
+            svg_bytes: None,
+            alt_title: None,
+            alt_desc: None,
+            effects: None,
         }],
         None,
     )?;
