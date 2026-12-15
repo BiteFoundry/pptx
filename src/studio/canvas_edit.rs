@@ -3903,7 +3903,7 @@ mod tests {
     fn merged_cell_tab_keeps_other_runs_links_and_fills() -> Result<()> {
         let mut app = workspace()?;
         let slide_id = app.ui.selected_slide_id;
-        app.perform_action(ActionId::InsertTable);
+        crate::studio::popovers::table_grid_insert(&mut app, 3, 3)?;
         let id = app.ui.selected_shape_id.unwrap();
         let mut t = table(&app, id)?;
         t.rows[0].cells[0].grid_span = 2;

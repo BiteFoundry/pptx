@@ -2169,7 +2169,7 @@ fn rows_follow_the_selection() -> Result<()> {
     app.perform_action(ActionId::InsertRect);
     let shape = labels(&app);
     assert!(shape.iter().any(|l| l == "Clear formatting") && shape.iter().any(|l| l == "Shadow"));
-    app.perform_action(ActionId::InsertTable);
+    super::popovers::table_grid_insert(&mut app, 3, 3)?;
     let table = labels(&app);
     assert!(table[0].starts_with("Format Table"));
     assert!([
@@ -2183,6 +2183,7 @@ fn rows_follow_the_selection() -> Result<()> {
     .iter()
     .all(|l| table.iter().any(|s| s == l)));
     app.perform_action(ActionId::InsertChart);
+    app.finish_dialog(super::dialogs::DialogOutcome::Submit { secondary: false });
     let chart = labels(&app);
     assert!(chart[0].starts_with("Format Chart") && chart.iter().any(|l| l == "Edit data…"));
     app.perform_action(ActionId::InsertConnector);

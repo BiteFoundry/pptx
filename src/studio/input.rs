@@ -75,6 +75,25 @@ fn route(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome {
             keytip(app, k);
             return Base;
         }
+        if let Some(RibbonPopover::TableGridPicker { hover: (r, c) }) = app.ui.active_popover {
+            // Arrows size the table, Enter inserts it.
+            let (rows, cols) = super::popovers::GRID;
+            let hover = match k.code {
+                KeyCode::Up => Some((r.saturating_sub(1), c)),
+                KeyCode::Down => Some(((r + 1).min(rows - 1), c)),
+                KeyCode::Left => Some((r, c.saturating_sub(1))),
+                KeyCode::Right => Some((r, (c + 1).min(cols - 1))),
+                KeyCode::Enter => {
+                    insert_table_grid(app, r, c);
+                    None
+                }
+                _ => None,
+            };
+            app.ui.active_popover = hover.map(|hover| RibbonPopover::TableGridPicker { hover });
+            if !matches!(k.code, KeyCode::F(5 | 6)) {
+                return Base;
+            }
+        }
         if app.ui.active_popover.is_some() {
             let cols = app.ui.popover_cols.max(1);
             match k.code {
@@ -96,6 +115,8 @@ fn route(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome {
                         .min(last);
                 }
                 KeyCode::Enter => activate_item(app, app.ui.popover_selected),
+                // Typing filters the font list instead of closing it.
+                _ if super::chrome::handle_popover_search_key(app, k) => {}
                 _ => app.ui.active_popover = None,
             }
             if !matches!(k.code, KeyCode::F(5 | 6)) {
@@ -175,32 +196,18 @@ fn route(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome {
             _ => Ignored,
         };
     }
-    if app.ui.find.open && app.ui.find.focused && matches!(app.ui.edit_mode, EditMode::Normal) {
-        let outcome = match &ev {
-            Event::Key(k) => find_key(app, *k),
-            Event::Paste(s) => {
-                let find = &mut app.ui.find;
-                let field = if find.focus_replace {
-                    &mut find.replace
-                } else {
-                    &mut find.query
-                };
-                app.editor.paste(field, s, false);
-                app.find_refresh();
-                Some(Base)
-            }
-            _ => None,
-        };
-        if let Some(outcome) = outcome {
-            return outcome;
-        }
-    }
     let inline = matches!(app.ui.edit_mode, EditMode::InlineText { .. });
     if let Event::Mouse(m) = ev {
         if inline || matches!(app.ui.edit_mode, EditMode::Normal) {
             if let Some(result) = pointer(app, m) {
                 return result;
             }
+        }
+    }
+    // The open find bar takes its clicks, and its keys and pastes while focused.
+    if matches!(app.ui.edit_mode, EditMode::Normal) {
+        if let Some(outcome) = super::chrome::handle_find_event(app, &ev) {
+            return outcome;
         }
     }
     if let Event::Key(k) = ev {
@@ -272,6 +279,9 @@ fn draft_damage(app: &StudioApp) -> InputOutcome {
 
 fn key(app: &mut StudioApp, k: KeyEvent) -> InputOutcome {
     use KeyCode::*;
+    if let Some(outcome) = super::notes_pane::handle_notes_key(app, k) {
+        return outcome;
+    }
     match &mut app.ui.edit_mode {
         EditMode::Normal => return shortcut(app, k),
         EditMode::Palette(state)
@@ -500,10 +510,11 @@ fn pointer(app: &mut StudioApp, m: MouseEvent) -> Option<InputOutcome> {
                 app.ui.notes_scroll = app.ui.notes_scroll.saturating_add_signed(delta).min(max);
             }
         } else if layout.canvas.contains(pos) {
-            if !app.ui.zoom_fit && app.ui.zoom > 1. {
-                let limit = app.viewport.slide_h_pt * (1. - 1. / app.ui.zoom) / 2.;
-                app.ui.pan_pt[1] = (app.ui.pan_pt[1] + delta as f32 * 24.).clamp(-limit, limit);
-            } else if matches!(app.ui.edit_mode, EditMode::Normal) {
+            // Ctrl zooms at the pointer; Shift or a zoomed view pans.
+            if let Some(outcome) = super::canvas_edit::handle_event(app, &Event::Mouse(m)) {
+                return Some(outcome);
+            }
+            if matches!(app.ui.edit_mode, EditMode::Normal) {
                 let next = app.current_slide_index().saturating_add_signed(delta);
                 if next != app.current_slide_index() {
                     app.select_slide_by_index(next);
@@ -536,6 +547,12 @@ fn pointer(app: &mut StudioApp, m: MouseEvent) -> Option<InputOutcome> {
                 return Some(mouse(app, m))
             }
             Some(FormatField(_)) if app.manip.text_draft.is_some() => return None,
+            // Text commands apply to the open draft and its selection.
+            Some(h)
+                if app.manip.text_draft.is_some() && super::canvas_edit::keeps_draft(Some(h)) =>
+            {
+                return None
+            }
             Some(CanvasStage | CanvasShape(_) | Placeholder(_) | TableCell(..))
                 if app.manip.text_draft.is_some() =>
             {
@@ -547,6 +564,10 @@ fn pointer(app: &mut StudioApp, m: MouseEvent) -> Option<InputOutcome> {
                 }
             }
         }
+    }
+    if let (Down(Left), Some(CanvasCommentPin(i))) = (m.kind, hit) {
+        open_comment(app, i);
+        return Some(Base);
     }
     app.drawer_focus = drawer;
     app.ui.find.focused = matches!(
@@ -568,6 +589,37 @@ fn pointer(app: &mut StudioApp, m: MouseEvent) -> Option<InputOutcome> {
 fn activate_item(app: &mut StudioApp, index: usize) {
     if let Err(e) = app.choose(index) {
         app.toasts.error(e.to_string());
+    }
+}
+
+/// Close the table grid and insert a table of rows 0..=r and columns 0..=c.
+fn insert_table_grid(app: &mut StudioApp, r: usize, c: usize) {
+    app.ui.active_popover = None;
+    if let Err(e) = super::popovers::table_grid_insert(app, r + 1, c + 1) {
+        app.toasts.error(e.to_string());
+    }
+}
+
+/// Open the Review drawer on the current slide's comment `i`, as its pin shows.
+fn open_comment(app: &mut StudioApp, i: usize) {
+    let deck = app.session.deck();
+    let id = deck
+        .comments(app.ui.selected_slide_id)
+        .ok()
+        .and_then(|c| c.into_iter().nth(i))
+        .map(|c| c.id);
+    let row = super::review_drawer::comment_rows(deck, &app.ui, app.current_slide_index())
+        .ok()
+        .and_then(|rows| rows.iter().position(|r| Some(&r.comment.id) == id.as_ref()));
+    if app
+        .right_drawer
+        .as_ref()
+        .is_none_or(|d| d.kind != DrawerKind::Review)
+    {
+        app.perform_action(ActionId::ToggleReviewDrawer);
+    }
+    if let Some(d) = app.right_drawer.as_mut() {
+        d.selected = row.unwrap_or(0);
     }
 }
 
@@ -598,12 +650,8 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> InputOutcome {
     if app.ui.active_popover.is_some() {
         match hit {
             PopoverItem(i) | ContextMenuItem(i) => activate_item(app, i),
-            TableGridCell(r, c) => {
-                app.ui.active_popover = None;
-                app.next_table = Some((r + 1, c + 1));
-                app.perform_action(ActionId::InsertTable);
-            }
-            ModalCard => return Ignored,
+            TableGridCell(r, c) => insert_table_grid(app, r, c),
+            ModalCard | PopoverSearchInput => return Ignored,
             _ => app.ui.active_popover = None,
         }
         return Base;
@@ -657,6 +705,14 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> InputOutcome {
     }
     match hit {
         RibbonTab(tab) => app.ui.active_tab = tab,
+        // A double click on the brush keeps it for every following click.
+        Action(ActionId::FormatPainter) | MiniToolbarAction(ActionId::FormatPainter)
+            if app.clicks.record(pos).is_double() =>
+        {
+            if let Err(e) = super::canvas_edit::capture_format(app, true) {
+                app.toasts.error(e.to_string());
+            }
+        }
         Action(id) => app.perform_action(id),
         FilmstripToggle => app.perform_action(ActionId::ToggleFilmstrip),
         FilmstripSlide(id) => {
@@ -682,10 +738,11 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> InputOutcome {
         StatusBadgeReload => app.perform_action(ActionId::ReloadDeck),
         MiniToolbarAction(id) => app.perform_action(id),
         StatusZoomSlider => {
-            let r = app.hits.find_rect(|h| *h == StatusZoomSlider).unwrap();
-            let frac = f32::from(pos.x - r.x) / f32::from(r.width.saturating_sub(1).max(1));
-            app.ui.zoom_fit = false;
-            app.ui.zoom = (0.25 + frac * 3.75).clamp(0.25, 4.);
+            if let Some(r) = app.hits.find_rect(|h| *h == StatusZoomSlider) {
+                app.ui.zoom = super::chrome::zoom_from_slider(r, pos.x);
+                app.ui.zoom_fit = false;
+                app.zoom_drag = true;
+            }
         }
         FilmstripDivider => {
             let mut divider = PaneDividerDrag::new();
@@ -697,40 +754,20 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> InputOutcome {
             divider.start(0, pos.x, app.layout.right_drawer.width);
             app.ui.drawer_drag = Some(divider);
         }
-        FindInput | ReplaceInput => {
-            app.editor.flush();
-            app.ui.find.focus_replace = hit == ReplaceInput;
-            let find = &app.ui.find;
-            app.editor.caret = if find.focus_replace {
-                &find.replace
-            } else {
-                &find.query
-            }
-            .len();
-        }
-        FindPrev | FindNext => app.find_step(if hit == FindPrev { -1 } else { 1 }),
-        FindReplaceAll => {
-            if let Err(e) = app.find_replace_all() {
-                app.toasts.error(e.to_string());
-            }
-        }
-        FindToggleCase | FindToggleWord => {
-            let find = &mut app.ui.find;
-            if hit == FindToggleCase {
-                find.case_sensitive = !find.case_sensitive;
-            } else {
-                find.whole_word = !find.whole_word;
-            }
-            app.find_refresh();
-        }
-        FindClose => app.ui.find.open = false,
-        // Canvas and drawer handlers consume their own hits before this pass.
+        // Canvas, drawer and find bar handlers consume their own hits before this pass.
         _ => return Ignored,
     }
     Base
 }
 
 fn drag(app: &mut StudioApp, pos: Position, hit: Option<StudioHit>, release: bool) -> InputOutcome {
+    if app.zoom_drag {
+        if let Some(r) = app.hits.find_rect(|h| *h == StudioHit::StatusZoomSlider) {
+            app.ui.zoom = super::chrome::zoom_from_slider(r, pos.x);
+        }
+        app.zoom_drag &= !release;
+        return Base;
+    }
     let max = app.layout.top.width / 2;
     if let Some(divider) = &mut app.ui.filmstrip_drag {
         if let Some(width) = divider.update(pos.x, 12, max.max(12)) {
@@ -804,71 +841,6 @@ fn drag(app: &mut StudioApp, pos: Position, hit: Option<StudioHit>, release: boo
         }
     }
     Base
-}
-
-/// Keys while the find bar has focus. Control shortcuts and unknown keys fall through.
-fn find_key(app: &mut StudioApp, k: KeyEvent) -> Option<InputOutcome> {
-    use KeyCode::*;
-    let shift = k.modifiers.contains(KeyModifiers::SHIFT);
-    let alt = k.modifiers.contains(KeyModifiers::ALT);
-    match k.code {
-        Esc => {
-            app.editor.flush();
-            app.ui.find.open = false;
-            app.ui.find.focused = false;
-        }
-        Enter if app.ui.find.focus_replace => {
-            app.editor.flush();
-            if let Err(e) = app.find_replace_all() {
-                app.toasts.error(e.to_string());
-            }
-        }
-        Enter | F(3) => {
-            app.editor.flush();
-            app.find_step(if shift { -1 } else { 1 });
-        }
-        Tab | BackTab | Up | Down if app.ui.find.replace_open => {
-            app.editor.flush();
-            let find = &mut app.ui.find;
-            find.focus_replace = !find.focus_replace;
-            app.editor.caret = if find.focus_replace {
-                &find.replace
-            } else {
-                &find.query
-            }
-            .len();
-        }
-        Char('c' | 'C') if alt => {
-            app.ui.find.case_sensitive = !app.ui.find.case_sensitive;
-            app.find_refresh();
-        }
-        Char('w' | 'W') if alt => {
-            app.ui.find.whole_word = !app.ui.find.whole_word;
-            app.find_refresh();
-        }
-        _ if k
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-        {
-            return None
-        }
-        _ => {
-            let find = &mut app.ui.find;
-            let query = !find.focus_replace;
-            let field = if query {
-                &mut find.query
-            } else {
-                &mut find.replace
-            };
-            if !app.editor.edit(field, k, true) {
-                return None;
-            }
-            if query {
-                app.find_refresh();
-            }
-        }
-    }
-    Some(Base)
 }
 
 /// Type a tab's keytip, such as `H` or `JD`. Any other key closes the tips.
