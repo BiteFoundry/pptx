@@ -1,6 +1,6 @@
 # pptx
 
-Version 0.5.1 is a terminal presentation studio for ISO/IEC 29500 files (`.pptx` and `.pptm`).
+Version 0.6.0 is a terminal presentation studio for ISO/IEC 29500 files (`.pptx` and `.pptm`).
 Author, format, present (`F5`), audit, and export slide decks interactively—or drive the same 37 typed operations from the CLI, local HTTP API, and both MCP transports (`stdio` and Streamable HTTP).
 
 ## Install & Start Slide Studio
@@ -19,8 +19,10 @@ Run `pptx` to open a fresh **Title Slide** deck with clickable placeholders, `pp
 | Move, resize & rotate | Select a shape and drag to move it, drag corners/edges to resize with 4pt snap guides, or drag the top handle to rotate. Arrow keys nudge (`Shift+Arrow` 1pt); `Ctrl+Z` undoes one gesture. |
 | Edit text & tables | Double-click a shape or press `F2` (`Enter` inserts a newline, `Ctrl+Enter` or clicking `[Done]` / outside commits, `Esc` cancels, `Shift+Space` toggles 2-beolsik Hangul IME, `F8` switches UI language). Click any table cell to edit inline and press `Tab` / `Shift+Tab` to move across cells. |
 | Edit speaker notes | Click **Speaker Notes** or press `Shift+F2` / `Ctrl+Shift+N`. `Enter` adds a line; click **Save**, click outside, press `Ctrl+S`, or press `Ctrl+Enter` to save (`Esc` cancels). |
-| Present (`F5`) | `F5` starts from slide 1 and `Shift+F5` starts at the current slide. Arrows navigate, `L` toggles the laser pointer, `P` or `H` toggles Presenter HUD, `B`/`W` blanks the screen, and `Esc`/`Q` exits. Text View launches a crisp typography slideshow. |
-| Switch views | `F6` switches between Pixel Studio and framed Text View while keeping your active selection and draft. |
+| Present (`F5`) | `F5` starts from slide 1, `Shift+F5` starts at the current slide, or launch a **Custom show** from the Slide Show tab. Arrows/wheel navigate click-step builds (`OnClick`/`WithPrev`/`AfterPrev`), `P`/`H` toggles split Presenter View (current slide, next slide thumbnail, scrollable notes, `T` pause / `R` reset timer), `G` opens the slide grid, `L` toggles the laser pointer (links remain clickable), `I`/`C` toggles/clears pen & highlighter ink, `B`/`W` blanks the screen, `?` shows shortcuts, and `Esc`/`Q` closes overlays or exits. Text View renders half-block graphics. |
+| Views & layout | `F6` switches between Pixel Studio and framed Text View (with resize/rotate handles, merged table cells, contextual tabs, and Find/Replace). Switch between **Normal**, **Slide Sorter**, **Slide Master** (edit master/layout placeholders and backgrounds), and **Focus** mode from the **View** tab or status bar. Toggle cm/inch **Rulers**, **Gridlines**, draggable **Guides**, **Mouse capture**, and **Selection Pane** (`Alt+F10`, hide/lock/rename/reorder z-order). |
+| Sections, Draw & Motion | Group slides into collapsible **Sections** (`View` tab) with `Ctrl`/`Shift` multi-select. Sketch freehand pen/highlighter strokes or erase ink from the **Draw** tab. Configure 57 **Transitions** (including morph and `Apply to all`) and **Animations** (order, trigger, duration, delay) from their tabs/drawers. |
+| Themes, media & decks | Use **Design → Theme colors & fonts** for master color/font variants, **Insert → Audio / Video** (with OS player launch in the Format inspector), **File → Merge / Compare / Split deck**, **File → App theme** (live theme picker), and **File → Preferences** (saved next to the index unless `--read-only`). |
 | Review & search | Open **Comments**, **Audit**, or **Files** (`Ctrl+O`) from the ribbon or left rail. `Ctrl+F` / `Ctrl+H` find and replace, `F9` shows KeyTips, `F10` reloads an externally changed file, `Ctrl+K` opens the Command Palette, and `F1` opens Help. |
 | Save & export | `Ctrl+S` saves, `F12` saves a copy, and `Ctrl+P` opens Export/Print (PDF, PNG, Markdown, Print, HTML, and SVG). |
 
@@ -103,5 +105,5 @@ expose tools named `pptx_<operation>`.
 
 Run `cargo test --locked --all-targets` and `cargo test --locked --doc`. Set `PPTX_TEST_TIKTOKEN_PYTHON`
 to an interpreter with tiktoken for exact `o200k_base` measurements. Run `cargo run --locked --example studio_capture`
-with `DEMO_THEME_MODE=dark` or `light` and `DEMO_PIXEL_DIR` set to an external directory for 1440×864 captures.
+with `DEMO_THEME_MODE=dark` or `light` and `DEMO_PIXEL_DIR` set to an external directory for 1440×864 captures (including Slide Sorter, Slide Master, Selection Pane, Transitions, App Theme Picker, and split Presenter View).
 See [AGENTS.md](https://github.com/BiteFoundry/pptx/blob/main/AGENTS.md) for the full checks.

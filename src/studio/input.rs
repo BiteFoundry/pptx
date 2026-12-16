@@ -277,6 +277,7 @@ fn route(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome {
         return match ev {
             Event::Key(k) => theme_prefs::handle_theme_picker_key(app, k),
             Event::Mouse(m) => theme_prefs::handle_theme_picker_mouse(app, m, area),
+            Event::Paste(text) => theme_prefs::handle_theme_picker_paste(app, &text),
             _ => Ignored,
         };
     }
@@ -610,11 +611,20 @@ fn pointer(app: &mut StudioApp, m: MouseEvent) -> Option<InputOutcome> {
         let delta = if m.kind == ScrollDown { 1 } else { -1 };
         let count = app.session.deck().slides().len();
         if layout.left.contains(pos) || layout.filmstrip_overlay.is_some_and(|r| r.contains(pos)) {
-            app.ui.filmstrip_scroll = app
-                .ui
-                .filmstrip_scroll
-                .saturating_add_signed(delta)
-                .min(count.saturating_sub(1));
+            if app.ui.view_mode == ViewMode::SlideMaster {
+                let parts = super::filmstrip::master_parts(app.session.deck()).len();
+                app.ui.master_scroll = app
+                    .ui
+                    .master_scroll
+                    .saturating_add_signed(delta)
+                    .min(parts.saturating_sub(1));
+            } else {
+                app.ui.filmstrip_scroll = app
+                    .ui
+                    .filmstrip_scroll
+                    .saturating_add_signed(delta)
+                    .min(count.saturating_sub(1));
+            }
         } else if layout.notes.contains(pos) {
             if draft_damage(app) == NotesOnly {
                 app.editor.vertical(&app.draft, delta > 0);

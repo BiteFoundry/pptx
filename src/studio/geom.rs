@@ -852,8 +852,6 @@ pub struct StudioFrameView<'a> {
     pub master_shapes: Option<&'a [ShapeNode]>,
     pub theme_picker: Option<&'a ThemePickerState>,
     pub(crate) master_epoch: u64,
-    #[allow(dead_code)] // Stage 3B-1
-    pub(crate) theme_hash: u64,
 }
 
 impl StudioFrameView<'_> {

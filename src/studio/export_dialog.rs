@@ -96,7 +96,7 @@ pub(super) const fn export_hit_id(hit: ExportHit) -> usize {
     }
 }
 
-const SAVE_PDF: usize = 16;
+pub(super) const SAVE_PDF: usize = 16;
 
 fn decode(id: usize) -> Option<ExportHit> {
     use ExportHit::*;

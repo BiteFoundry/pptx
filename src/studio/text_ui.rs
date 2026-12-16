@@ -267,42 +267,6 @@ fn untitled(title: Option<&str>, ko: bool) -> &str {
     })
 }
 
-/// Masters, each followed by its layouts, as (is a layout, name, part path).
-/// `MasterPart(i)` indexes this list.
-pub(super) fn master_parts<'a>(view: &StudioFrameView<'a>) -> Vec<(bool, String, &'a str)> {
-    let ko = view.ui.ko;
-    let deck = view.deck;
-    let mut parts = vec![];
-    for m in deck.masters() {
-        let name = m.name.as_deref().map_or(
-            if ko {
-                "슬라이드 마스터"
-            } else {
-                "Slide Master"
-            }
-            .into(),
-            |n| inline(n).into_owned(),
-        );
-        parts.push((false, name, m.part_path.as_str()));
-        for l in deck
-            .layouts()
-            .iter()
-            .filter(|l| l.master_part == m.part_path)
-        {
-            let name = l
-                .name
-                .as_deref()
-                .unwrap_or(ActionId::LayoutGallery.label(ko));
-            parts.push((
-                true,
-                inline(layout_label(name, ko)).into_owned(),
-                l.part_path.as_str(),
-            ));
-        }
-    }
-    parts
-}
-
 fn outline(buf: &mut Buffer, view: &StudioFrameView<'_>, hits: &mut Hits, area: Rect) {
     let s = &view.styles;
     let ko = view.ui.ko;
@@ -322,16 +286,23 @@ fn outline(buf: &mut Buffer, view: &StudioFrameView<'_>, hits: &mut Hits, area: 
         return;
     }
     if view.ui.view_mode == ViewMode::SlideMaster {
-        let parts = master_parts(view).into_iter().enumerate();
-        for (row, (i, (layout, name, path))) in rows.zip(parts.skip(view.ui.master_scroll)) {
-            let style = if view.ui.master_part.as_deref() == Some(path) {
+        let parts = super::filmstrip::master_parts(view.deck)
+            .into_iter()
+            .enumerate();
+        for (row, (i, entry)) in rows.zip(parts.skip(view.ui.master_scroll)) {
+            let style = if view.ui.master_part.as_deref() == Some(entry.part.as_str()) {
                 s.nav_selection()
-            } else if layout {
+            } else if entry.layout {
                 s.primary_style()
             } else {
                 s.accent_bold_style()
             };
-            let label = format!("{}{name}", if layout { "   " } else { " " });
+            let name = if entry.layout {
+                inline(layout_label(&entry.name, ko)).into_owned()
+            } else {
+                inline(&entry.name).into_owned()
+            };
+            let label = format!("{}{name}", if entry.layout { "   " } else { " " });
             paint_row(buf, row, &truncate_width(&label, row.width.into()), style);
             hits.push(row, MasterPart(i));
         }
@@ -929,11 +900,17 @@ fn master_canvas(buf: &mut Buffer, view: &StudioFrameView<'_>, hits: &mut Hits, 
     if card.is_empty() {
         return;
     }
-    let parts = master_parts(view);
+    let parts = super::filmstrip::master_parts(view.deck);
     let name = (parts.iter())
-        .find(|p| view.ui.master_part.as_deref() == Some(p.2))
+        .find(|p| view.ui.master_part.as_deref() == Some(p.part.as_str()))
         .or(parts.first())
-        .map_or("", |p| p.1.as_str());
+        .map_or_else(String::new, |p| {
+            if p.layout {
+                inline(layout_label(&p.name, view.ui.ko)).into_owned()
+            } else {
+                inline(&p.name).into_owned()
+            }
+        });
     let paper = Style::default()
         .bg(Color::Rgb(250, 249, 246))
         .fg(Color::Rgb(39, 45, 60));
@@ -1396,7 +1373,7 @@ fn export(
     );
     if state.format_idx == 3 {
         // Printing leads with saving the PDF, as the pixel dialog's Ctrl+S button does.
-        let save_pdf = ModalItem(export_hit_id(Hit::Format(4)) - 1);
+        let save_pdf = ModalItem(super::export_dialog::SAVE_PDF);
         let print = ActionId::PrintDeck.label(ko);
         buttons(
             frame.buffer_mut(),
