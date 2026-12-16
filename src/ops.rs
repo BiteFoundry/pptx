@@ -3,14 +3,17 @@ use bitefoundry_pptx::{
     xml_util, ChartKind, ChartSeriesData, ChartSummary, CoreProperties, CustomShowSpec, PptxDeck,
     PptxEdit, PptxError,
 };
-use bitefoundry_runtime::write_atomic_no_follow;
+use bitefoundry_runtime::{
+    path_scope::{self, ScopeError},
+    write_atomic_no_follow,
+};
 use bitefoundry_xlsx::{CellCoord, CellValue, EditValue, SheetEdit, XlsxEdit, XlsxWorkbook};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fmt, fs,
     io::{self, Write},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 #[derive(Debug)]
@@ -57,53 +60,31 @@ pub(crate) fn bad(e: impl ToString) -> OpsError {
     OpsError::BadRequest(e.to_string())
 }
 
+/// `--root` containment. Outside paths, `..` and inaccessible or dangling links share one error.
 #[derive(Clone, Default)]
 pub struct PathScope {
-    root: Option<PathBuf>,
+    inner: path_scope::PathScope,
 }
 
 impl PathScope {
     pub fn new(root: Option<&Path>) -> Result<Self> {
-        let root = root.map(Path::canonicalize).transpose()?;
-        if root.as_ref().is_some_and(|p| !p.is_dir()) {
-            return Err(bad("--root must be a directory"));
-        }
-        Ok(Self { root })
+        let Some(root) = root else {
+            return Ok(Self::default());
+        };
+        let inner = path_scope::PathScope::new(root, true).map_err(|e| match e {
+            ScopeError::NotADirectory(_) => bad("--root must be a directory"),
+            ScopeError::Io { source, .. } => source.into(),
+            e => bad(e),
+        })?;
+        Ok(Self { inner })
     }
 
     pub fn resolve(&self, raw: &str) -> Result<PathBuf> {
-        let raw = Path::new(raw);
-        if raw.as_os_str().is_empty() {
+        if raw.is_empty() {
             return Err(bad("empty path"));
         }
-        let Some(root) = &self.root else {
-            return Ok(raw.to_owned());
-        };
-        let outside = || OpsError::Forbidden("path outside --root or inaccessible link".into());
-        if raw.components().any(|c| matches!(c, Component::ParentDir)) {
-            return Err(outside());
-        }
-        let path = root.join(raw);
-        // A dangling link is an existing entry, never a missing suffix.
-        for ancestor in path.ancestors() {
-            match fs::symlink_metadata(ancestor) {
-                Ok(_) => {
-                    let real = ancestor.canonicalize().map_err(|_| outside())?;
-                    if !real.starts_with(root) {
-                        return Err(outside());
-                    }
-                    let tail = path.strip_prefix(ancestor).unwrap();
-                    return Ok(if tail.as_os_str().is_empty() {
-                        real
-                    } else {
-                        real.join(tail)
-                    });
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(_) => return Err(outside()),
-            }
-        }
-        Err(outside())
+        (self.inner.resolve(Path::new(raw), true))
+            .map_err(|_| OpsError::Forbidden("path outside --root or inaccessible link".into()))
     }
 }
 

@@ -2466,7 +2466,8 @@ impl StudioApp {
                 &mut self.fonts.swash,
             );
         } else {
-            text_ui::draw_text_ui_scrolled(frame, &view, &mut self.hits, self.ui.help_scroll);
+            let edit =
+                text_ui::draw_text_ui_scrolled(frame, &view, &mut self.hits, self.ui.help_scroll);
             // Above the base view only. A modal or popover keeps its own hits on top.
             if self.ui.active_popover.is_none()
                 && matches!(
@@ -2483,6 +2484,11 @@ impl StudioApp {
                 if let Some(pos) = paint_find_bar(&mut g, &view, &mut self.hits) {
                     frame.set_cursor_position(pos);
                 }
+            }
+            // Clicks, drags and vertical moves follow the rows this frame showed.
+            if let Some((top, width)) = edit {
+                self.editor.set_scroll(top);
+                self.editor.set_width(width);
             }
         }
         if self.no_color {

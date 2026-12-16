@@ -3,7 +3,7 @@
 //! variants, media playback and custom shows.
 use super::{
     canvas_edit,
-    chrome::{columns, rows as chrome_rows, trailing, Chrome},
+    chrome::{columns, rows as chrome_rows, Chrome},
     dialogs::{parse_hex, DialogField, DialogKind, DialogState},
     geom::{DrawTool, RulerUnit},
     input::InputOutcome,
@@ -13,7 +13,7 @@ use super::{
     StudioUiState,
 };
 use anyhow::{bail, ensure, Context, Result};
-use bitefoundry_pixel_ui::{DrawCtx, UiFontRole};
+use bitefoundry_pixel_ui::{DrawCtx, ThemePickerLabels, UiFontRole};
 use bitefoundry_pptx::{
     AnimationClass, AnimationNode, AnimationTrigger, ColorSpec, CustomShowSpec, DiffKind,
     EditOptions, PptxDeck, PptxEdit, ShapeKind, ShapeNode, TransitionSpec,
@@ -27,7 +27,7 @@ use ratatui::{
         Event, KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
     },
     layout::{Margin, Rect},
-    style::{Color, Modifier},
+    style::Modifier,
     Frame,
 };
 use serde::{Deserialize, Serialize};
@@ -1891,13 +1891,6 @@ fn pick_row(app: &mut StudioApp, i: usize) {
     }
 }
 
-fn rgba(c: Color) -> Option<[u8; 4]> {
-    match c {
-        Color::Rgb(r, g, b) => Some([r, g, b, 255]),
-        _ => None,
-    }
-}
-
 /// The theme picker over area, the whole terminal; returns the caret cell
 /// while the filter is being typed.
 pub fn paint_theme_picker_pixel(
@@ -1906,125 +1899,33 @@ pub fn paint_theme_picker_pixel(
     ctx: &mut DrawCtx<'_>,
     hits: &mut HitMap<StudioHit>,
 ) -> Option<(u16, u16)> {
-    use UiFontRole::*;
-    let p = view.palette;
     let ko = view.ui.ko;
-    let mut bar = Chrome::new(view, area, ctx, hits);
-    bar.register(area, StudioHit::ThemePickerBackdrop);
-    let dim = bar.px(area);
-    bar.ctx.surf.fill_rect(dim, [0, 0, 0, 140]);
+    hits.push(area, StudioHit::ThemePickerBackdrop);
     let picker = view.theme_picker?;
-    let list = picker.filtered.len().clamp(1, 14) as u16;
-    let (w, h) = (
-        area.width.saturating_sub(4).min(60),
-        (list + 5).min(area.height.saturating_sub(2)),
-    );
-    let card = Rect::new(
-        area.x + (area.width - w) / 2,
-        area.y + (area.height - h) / 2,
-        w,
-        h,
-    );
-    bar.register(card, StudioHit::ModalCard);
-    let rect = bar.px(card);
-    bar.ctx.surf.shadow(rect, 10.);
-    bar.ctx
-        .surf
-        .fill_rounded_rect(rect, 10., p.surface_elevated);
-    bar.ctx
-        .surf
-        .stroke_rounded_rect(rect, 10., 1., p.popover_border);
-    let mut body = card.inner(Margin::new(2, 1));
-    bar.label(
-        chrome_rows(&mut body, 1),
-        tr(ko, "App Theme", "앱 테마"),
-        p.ink,
-        Primary,
-    );
-    let filter_row = chrome_rows(&mut body, 1);
-    let filter = format!("/ {}", picker.query);
-    let hint = match (picker.filter_active, picker.query.is_empty()) {
-        (false, true) => tr(ko, "Type to filter", "입력하여 찾기").to_owned(),
-        _ => filter.clone(),
+    let hover = match view.ui.hover {
+        Some(StudioHit::ThemePickerRow(i)) => Some(i),
+        _ => None,
     };
-    bar.label(filter_row, &hint, p.ink_soft, Secondary);
-    let footer = trailing_row(&mut body);
-    bar.label(
-        footer,
-        tr(ko, "Enter apply · Esc cancel", "Enter 적용 · Esc 취소"),
-        p.muted,
-        Secondary,
-    );
-    let n = usize::from(body.height).max(1);
-    let sel = picker.selected;
-    let top = if sel >= picker.scroll + n {
-        sel + 1 - n
-    } else {
-        picker.scroll.min(sel)
+    let labels = ThemePickerLabels {
+        title: tr(ko, "App Theme", "앱 테마"),
+        filter_placeholder: tr(ko, "Type to filter", "입력하여 찾기"),
+        footer: tr(ko, "Enter apply · Esc cancel", "Enter 적용 · Esc 취소"),
+        light_tag: tr(ko, "light", "밝음"),
+        dark_tag: tr(ko, "dark", "어두움"),
     };
-    for (row, (i, &entry)) in body
-        .rows()
-        .zip(picker.filtered.iter().enumerate().skip(top))
-    {
-        let Some(e) = picker.entries.get(entry) else {
-            continue;
-        };
-        let hit = StudioHit::ThemePickerRow(i);
-        bar.register(row, hit);
-        let [x, y, rw, rh] = bar.px(row);
-        let fill = match (i == sel, bar.hover == Some(hit)) {
-            (true, _) => Some(p.accent_soft),
-            (false, true) => Some(p.btn_hover),
-            _ => None,
-        };
-        if let Some(fill) = fill {
-            bar.ctx.surf.fill_rounded_rect([x, y, rw, rh], 4., fill);
-        }
-        let mut label = row;
-        let swatches = trailing(&mut label, 7);
-        let tag = trailing(&mut label, 7);
-        let name = match e.id == picker.active_id {
-            true => format!("{} ✓", e.label),
-            false => e.label.clone(),
-        };
-        let ink = if i == sel { p.accent } else { p.ink };
-        bar.label(label, &name, ink, Primary);
-        let light = match e.is_light {
-            true => tr(ko, "light", "밝음"),
-            false => tr(ko, "dark", "어두움"),
-        };
-        bar.label(tag, light, p.ink_soft, Secondary);
-        let [sx, sy, sw, sh] = bar.px(swatches);
-        let r = (sh * 0.28).min(sw / 7.);
-        let t = &e.tokens;
-        let bg = if t.bg_canvas == Color::Reset {
-            t.sidebar_surface_bg()
-        } else {
-            t.bg_canvas
-        };
-        for (k, color) in [bg, t.fg_primary, t.accent].into_iter().enumerate() {
-            if let Some(color) = rgba(color) {
-                let cx = sx + sw * (0.2 + 0.3 * k as f32);
-                let cy = sy + sh / 2.;
-                bar.ctx.surf.fill_circle(cx, cy, r + 1., p.popover_border);
-                bar.ctx.surf.fill_circle(cx, cy, r, color);
-            }
-        }
+    let (layout, cursor) = bitefoundry_pixel_ui::paint_theme_picker_pixel(
+        ctx,
+        area,
+        view.cell_px,
+        picker,
+        hover,
+        &labels,
+    );
+    hits.push(layout.modal_area, StudioHit::ModalCard);
+    for (i, row) in layout.row_rects {
+        hits.push(row, StudioHit::ThemePickerRow(i));
     }
-    picker
-        .filter_active
-        .then(|| (filter_row.x + bar.width(&filter, Secondary), filter_row.y))
-}
-
-/// The last row of area, taken off its bottom.
-fn trailing_row(area: &mut Rect) -> Rect {
-    let height = area.height.min(1);
-    area.height -= height;
-    Rect {
-        y: area.bottom(),
-        height,
-        ..*area
-    }
+    cursor
 }
 
 fn apply_picker_outcome(app: &mut StudioApp, outcome: ThemePickerOutcome) -> InputOutcome {

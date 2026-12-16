@@ -2812,7 +2812,7 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> Result<bool> {
                 let _ = scene;
                 app.hits
                     .find_rect(|h| *h == StudioHit::ModalInput)
-                    .map(|field| super::text_ui::edit_box_offset(&app.draft, field, pos.x, pos.y))
+                    .map(|field| app.editor.drag_offset(&app.draft, field, pos.x, pos.y))
             } else {
                 caret_at(scene, id, cell, pt)
             };

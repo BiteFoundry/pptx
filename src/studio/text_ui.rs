@@ -14,6 +14,7 @@ use bitefoundry_pptx::{
     ShapeNode, TableData, TextStyle, Transform2D,
 };
 use bitefoundry_runtime::{sanitize_terminal_inline as inline, sanitize_terminal_text};
+use bitefoundry_tui_chrome::editor::{draw_multiline_wrapped, MultilineRender};
 use bitefoundry_tui_chrome::{
     apply_backdrop_scrim, centered_modal_rect, draw_elevated_card, fill_surface,
     render_confirm_modal_with_layout, render_palette_modal, selection_offset, truncate_width,
@@ -1209,7 +1210,13 @@ fn status(buf: &mut Buffer, view: &StudioFrameView<'_>, hits: &mut Hits) {
 }
 
 // The shared editor owns composition. A draw-only copy of its caret keeps this view immutable.
-fn input(frame: &mut Frame<'_>, view: &StudioFrameView<'_>, field: Rect, multiline: bool) {
+// A multiline field returns its first visible row and width for the editor.
+fn input(
+    frame: &mut Frame<'_>,
+    view: &StudioFrameView<'_>,
+    field: Rect,
+    multiline: bool,
+) -> Option<(usize, u16)> {
     if multiline {
         return edit_box(frame, view, field);
     }
@@ -1230,143 +1237,41 @@ fn input(frame: &mut Frame<'_>, view: &StudioFrameView<'_>, field: Rect, multili
     if let Some(cursor) = editor.cursor {
         frame.set_cursor_position(cursor);
     }
-}
-
-thread_local! {
-    static EDIT_SCROLL: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
-}
-
-struct WrappedEdit {
-    glyphs: Vec<(u16, u16, usize, char, u16)>,
-    row_ends: Vec<usize>,
-    last_row: u16,
-    cursor: (u16, u16),
-}
-
-fn wrap_edit_box(draft: &str, width: u16, caret: usize) -> WrappedEdit {
-    use unicode_width::UnicodeWidthChar;
-    let width = width.max(1);
-    let mut glyphs = vec![];
-    let mut row_ends = vec![];
-    let (mut row, mut col, mut cursor) = (0u16, 0u16, None);
-    for (at, c) in draft.char_indices() {
-        if c == '\n' {
-            if at == caret {
-                cursor = Some((row, col));
-            }
-            row_ends.push(at);
-            (row, col) = (row + 1, 0);
-            continue;
-        }
-        // Control characters have no width and are not drawn.
-        let w = c.width().unwrap_or(0) as u16;
-        if col + w > width && col > 0 {
-            row_ends.push(at);
-            (row, col) = (row + 1, 0);
-        }
-        if at == caret {
-            cursor = Some((row, col));
-        }
-        if w > 0 {
-            glyphs.push((row, col, at, c, w));
-        }
-        col += w;
-    }
-    row_ends.push(draft.len());
-    let (crow, ccol) = cursor.unwrap_or((row, col));
-    WrappedEdit {
-        glyphs,
-        row_ends,
-        last_row: row,
-        cursor: (crow, ccol.min(width - 1)),
-    }
-}
-
-/// Byte offset in `draft` for a terminal cell click/drag inside `edit_box`, scrolling
-/// when the pointer drags above or below `field`.
-pub(super) fn edit_box_offset(draft: &str, field: Rect, col: u16, row_y: u16) -> usize {
-    if field.is_empty() {
-        return draft.len();
-    }
-    let wrapped = wrap_edit_box(draft, field.width, draft.len());
-    let (glyphs, row_ends, last_row) = (wrapped.glyphs, wrapped.row_ends, wrapped.last_row);
-    let max_top = (last_row + 1).saturating_sub(field.height);
-    let target_row = EDIT_SCROLL.with(|cell| {
-        let top = cell.get().min(max_top);
-        if row_y < field.y {
-            let next = top.saturating_sub(field.y - row_y);
-            cell.set(next);
-            next
-        } else if row_y >= field.bottom() {
-            let next = (top + (row_y - field.bottom()) + 1).min(max_top);
-            cell.set(next);
-            (next + field.height - 1).min(last_row)
-        } else {
-            (top + (row_y - field.y)).min(last_row)
-        }
-    });
-    let target_col = col.saturating_sub(field.x);
-    for (r, c, at, _, w) in glyphs {
-        if r == target_row && target_col < c + w {
-            return at;
-        }
-    }
-    row_ends
-        .get(usize::from(target_row))
-        .copied()
-        .unwrap_or(draft.len())
+    None
 }
 
 /// The draft wrapped to `field` with its selection, caret and composing syllable underlined.
-fn edit_box(frame: &mut Frame<'_>, view: &StudioFrameView<'_>, field: Rect) {
-    if field.is_empty() {
-        return;
-    }
+/// Returns the first visible row and the wrap width for the shared editor.
+fn edit_box(
+    frame: &mut Frame<'_>,
+    view: &StudioFrameView<'_>,
+    field: Rect,
+) -> Option<(usize, u16)> {
     let s = &view.styles;
-    let draft = view.draft;
-    let caret = draft.floor_char_boundary(view.editor.caret);
     let selection = (view.manip.text_draft.as_ref())
         .and_then(|d| d.selection)
         .map(|(a, b)| a.min(b)..a.max(b));
-    let composing = (view.preedit.as_deref())
-        .filter(|p| draft[..caret].ends_with(p))
-        .map(|p| caret - p.len()..caret);
-    let wrapped = wrap_edit_box(draft, field.width, caret);
-    let (glyphs, last_row, (crow, ccol)) = (wrapped.glyphs, wrapped.last_row, wrapped.cursor);
-    let max_top = (last_row + 1).saturating_sub(field.height);
-    let top = EDIT_SCROLL.with(|cell| {
-        let mut t = cell.get().min(max_top);
-        if crow < t {
-            t = crow;
-        } else if crow >= t + field.height {
-            t = crow + 1 - field.height;
-        }
-        cell.set(t);
-        t
-    });
+    let style = MultilineRender {
+        base: s.composer_style(),
+        selection,
+        selection_style: s.nav_selection(),
+        preedit: view.preedit.as_deref(),
+    };
+    let caret = view.editor.caret;
     let buf = frame.buffer_mut();
-    fill_surface(buf, field, s.composer_style());
-    for (r, c, at, ch, w) in glyphs {
-        if r < top || r - top >= field.height {
-            continue;
-        }
-        let mut style = s.composer_style();
-        if selection.as_ref().is_some_and(|sel| sel.contains(&at)) {
-            style = s.nav_selection();
-        }
-        if composing.as_ref().is_some_and(|p| p.contains(&at)) {
-            style = style.add_modifier(Modifier::UNDERLINED);
-        }
-        let symbol = ch.encode_utf8(&mut [0; 4]).to_owned();
-        buf.set_stringn(field.x + c, field.y + r - top, symbol, w.into(), style);
-    }
-    frame.set_cursor_position((field.x + ccol, field.y + crow - top));
+    let (cursor, top) =
+        draw_multiline_wrapped(buf, field, view.draft, caret, view.editor.scroll(), &style);
+    frame.set_cursor_position(cursor?);
+    Some((top, field.width))
 }
 
-fn notes(frame: &mut Frame<'_>, view: &StudioFrameView<'_>, hits: &mut Hits, area: Rect) {
-    let Some(divider) = area.rows().next() else {
-        return;
-    };
+fn notes(
+    frame: &mut Frame<'_>,
+    view: &StudioFrameView<'_>,
+    hits: &mut Hits,
+    area: Rect,
+) -> Option<(usize, u16)> {
+    let divider = area.rows().next()?;
     let s = &view.styles;
     let label = if view.ui.ko {
         " ▾ 발표자 노트 "
@@ -1399,17 +1304,17 @@ fn notes(frame: &mut Frame<'_>, view: &StudioFrameView<'_>, hits: &mut Hits, are
     let field = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
     hits.push(field, NotesArea);
     if editing {
-        input(frame, view, field, true);
-    } else {
-        let text = sanitize_terminal_text(&view.active_notes);
-        frame.render_widget(
-            Paragraph::new(text)
-                .scroll((view.ui.notes_scroll as u16, 0))
-                .wrap(Wrap { trim: false })
-                .style(s.composer_style()),
-            field,
-        );
+        return input(frame, view, field, true);
     }
+    let text = sanitize_terminal_text(&view.active_notes);
+    frame.render_widget(
+        Paragraph::new(text)
+            .scroll((view.ui.notes_scroll as u16, 0))
+            .wrap(Wrap { trim: false })
+            .style(s.composer_style()),
+        field,
+    );
+    None
 }
 
 fn export(
@@ -1559,7 +1464,7 @@ fn modal(
     hits: &mut Hits,
     help_scroll: usize,
     canvas: Rect,
-) {
+) -> Option<(usize, u16)> {
     let s = &view.styles;
     let area = frame.area();
     let ko = view.ui.ko;
@@ -1568,7 +1473,7 @@ fn modal(
         || matches!(mode, EditMode::InlineText { is_notes: true, .. })
             && view.layout.notes.height > 1
     {
-        return;
+        return None;
     }
     if !matches!(mode, EditMode::InlineText { .. }) {
         hits.push(area, ModalBackdrop);
@@ -1594,7 +1499,7 @@ fn modal(
                     hits.push(row, ThemePickerRow(i));
                 }
             }
-            return;
+            return None;
         }
         EditMode::Confirm(spec) => {
             let layout = render_confirm_modal_with_layout(frame.buffer_mut(), area, spec, s);
@@ -1613,18 +1518,18 @@ fn modal(
                         ("취소 (N)", s.keycap_style(), ModalConfirm(false)),
                     ],
                 );
-                return;
+                return None;
             }
             hits.push(layout.ok_button, ModalConfirm(true));
             hits.push(layout.cancel_button, ModalConfirm(false));
-            return;
+            return None;
         }
         EditMode::Palette(state) => {
             let card = render_palette_modal(frame.buffer_mut(), area, state, s);
             hits.push(card, ModalCard);
             let inner = card.inner(Margin::new(1, 1));
             if inner.is_empty() {
-                return;
+                return None;
             }
             let field = Rect::new(inner.x, inner.y, inner.width, 1);
             hits.push(field, ModalInput);
@@ -1662,7 +1567,7 @@ fn modal(
                 }
                 hits.push(row, ModalItem(index));
             }
-            return;
+            return None;
         }
         EditMode::InlineText {
             label,
@@ -1734,8 +1639,7 @@ fn modal(
                 hits.push(pill, NotesSave);
             }
             hits.push(field, ModalInput);
-            input(frame, view, field, true);
-            return;
+            return input(frame, view, field, true);
         }
         EditMode::InlineText { label, .. } => (label.as_str(), 12),
         EditMode::OpenPath => (ActionId::OpenDeck.label(ko), 3),
@@ -1746,7 +1650,8 @@ fn modal(
         EditMode::Help => (ActionId::OpenHelp.label(ko), 24),
         EditMode::Normal => unreachable!(),
         EditMode::Dialog(state) => {
-            return super::dialogs::paint_dialog_text(frame, area, s, state, view.editor, hits);
+            super::dialogs::paint_dialog_text(frame, area, s, state, view.editor, hits);
+            return None;
         }
     };
     apply_backdrop_scrim(frame.buffer_mut(), area, s.tokens());
@@ -1761,6 +1666,7 @@ fn modal(
     );
     if let EditMode::Export(state) = mode {
         export(frame, view, hits, inner, state);
+        None
     } else if matches!(mode, EditMode::Help) {
         let shortcuts: Vec<_> = actions::ACTIONS
             .iter()
@@ -1805,6 +1711,7 @@ fn modal(
             paint_row(frame.buffer_mut(), row, &label, s.primary_style());
             hits.push(row, ModalItem(action.id as usize));
         }
+        None
     } else {
         hits.push(inner, ModalInput);
         input(
@@ -1812,7 +1719,7 @@ fn modal(
             view,
             inner,
             matches!(mode, EditMode::InlineText { .. }),
-        );
+        )
     }
 }
 
@@ -1966,16 +1873,17 @@ pub fn draw_text_ui(
 }
 
 /// Scroll offset is the first shortcut shown when the help card cannot fit the full list.
+/// Returns the first visible row and width of the multiline field being edited.
 pub fn draw_text_ui_scrolled(
     frame: &mut Frame<'_>,
     view: &StudioFrameView<'_>,
     hits: &mut Hits,
     help_scroll: usize,
-) {
+) -> Option<(usize, u16)> {
     hits.clear();
     let area = frame.area();
     if area.is_empty() {
-        return;
+        return None;
     }
     if matches!(view.ui.edit_mode, EditMode::InlineText { .. }) {
         hits.push(area, ModalBackdrop);
@@ -2026,7 +1934,7 @@ pub fn draw_text_ui_scrolled(
         paint_row(buf, r, label, view.styles.brand_pill_style(false));
         hits.push(r, FocusExit);
     }
-    notes(frame, view, hits, layout.notes);
+    let notes_edit = notes(frame, view, hits, layout.notes);
     if let Some(drawer) = view.right_drawer {
         let rect = layout.right_drawer_overlay.unwrap_or(layout.right_drawer);
         fill_surface(frame.buffer_mut(), rect, view.styles.canvas_style());
@@ -2046,7 +1954,7 @@ pub fn draw_text_ui_scrolled(
     {
         popover(frame, view, hits, pop)
     }
-    modal(frame, view, hits, help_scroll, layout.canvas);
+    modal(frame, view, hits, help_scroll, layout.canvas).or(notes_edit)
 }
 
 #[cfg(test)]
@@ -2371,7 +2279,9 @@ mod tests {
             .filter(|a| !a.shortcut.is_empty())
             .collect();
         for (offset, target) in [(0, actions[0]), (usize::MAX, *actions.last().unwrap())] {
-            term.draw(|f| draw_text_ui_scrolled(f, &app.frame_view(), &mut hits, offset))?;
+            term.draw(|f| {
+                draw_text_ui_scrolled(f, &app.frame_view(), &mut hits, offset);
+            })?;
             let hit = ModalItem(target.id as usize);
             let row = hits.find_rect(|h| *h == hit).unwrap();
             assert_eq!(hits.hit(row.x, row.y), Some(hit));

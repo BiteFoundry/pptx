@@ -813,7 +813,7 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> InputOutcome {
                         .as_ref()
                         .and_then(|d| d.selection)
                         .map_or(app.editor.caret, |(a, _)| a);
-                    let at = super::text_ui::edit_box_offset(&app.draft, field, pos.x, pos.y);
+                    let at = app.editor.drag_offset(&app.draft, field, pos.x, pos.y);
                     app.editor.caret = app.draft.floor_char_boundary(at);
                     if let Some(d) = &mut app.manip.text_draft {
                         d.selection = m
@@ -844,7 +844,7 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> InputOutcome {
                 let mut field = app.hits.find_rect(|h| *h == NotesArea).unwrap();
                 if app.text_ui {
                     app.editor.flush();
-                    let at = super::text_ui::edit_box_offset(&app.draft, field, pos.x, pos.y);
+                    let at = app.editor.drag_offset(&app.draft, field, pos.x, pos.y);
                     app.editor.caret = app.draft.floor_char_boundary(at);
                 } else {
                     if field.width > 3 {
