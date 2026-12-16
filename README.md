@@ -1,6 +1,6 @@
 # pptx
 
-Version 0.4.0 is a terminal presentation studio for ISO/IEC 29500 files (`.pptx` and `.pptm`).
+Version 0.6.0 is a terminal presentation studio for ISO/IEC 29500 files (`.pptx` and `.pptm`).
 Author, format, present (`F5`), audit, and export slide decks interactively—or drive the same 37 typed operations from the CLI, local HTTP API, and both MCP transports (`stdio` and Streamable HTTP).
 
 ## Install & Start Slide Studio
@@ -17,12 +17,14 @@ Run `pptx` to open a fresh **Title Slide** deck with clickable placeholders, `pp
 | Author a slide | Click dashed `Click to add title` / `Click to add subtitle` placeholders to type immediately. Use `New slide` (`Ctrl+M` / `Alt+M`) for a Title & Content slide, or open `Layout` / `Design → Themes` galleries. |
 | Format shapes & text | Use the grouped **Home** ribbon (`Font`, `Size`, `B`/`I`/`U`, `Text color`, `Bullets`, `Align`, `Shapes`, `Fill`, `Arrange`) or press `Ctrl+1` / click **Format** to open the right-hand Format Shape inspector. Right-click shapes or filmstrip thumbnails for quick actions. |
 | Move, resize & rotate | Select a shape and drag to move it, drag corners/edges to resize with 4pt snap guides, or drag the top handle to rotate. Arrow keys nudge (`Shift+Arrow` 1pt); `Ctrl+Z` undoes one gesture. |
-| Edit text & tables | Double-click a shape or press `F2` (`Enter` inserts a newline, `Ctrl+Enter` or `Esc` commits, `F8` switches input language). Click any table cell to edit inline and press `Tab` / `Shift+Tab` to move across cells. |
+| Edit text & tables | Double-click a shape or press `F2` (`Enter` inserts a newline, `Ctrl+Enter` or clicking `[Done]` / outside commits, `Esc` cancels, `Shift+Space` toggles 2-beolsik Hangul IME, `F8` switches UI language). Click any table cell to edit inline and press `Tab` / `Shift+Tab` to move across cells. |
 | Edit speaker notes | Click **Speaker Notes** or press `Shift+F2` / `Ctrl+Shift+N`. `Enter` adds a line; click **Save**, click outside, press `Ctrl+S`, or press `Ctrl+Enter` to save (`Esc` cancels). |
-| Present (`F5`) | `F5` starts from slide 1 and `Shift+F5` starts at the current slide. Arrows navigate, `L` toggles the laser pointer, `P` or `H` toggles Presenter HUD, `B`/`W` blanks the screen, and `Esc`/`Q` exits. Text View launches a crisp typography slideshow. |
-| Switch views | `F6` switches between Pixel Studio and framed Text View while keeping your active selection and draft. |
-| Review & search | Open **Comments**, **Audit**, or **Files** (`Ctrl+O`) from the ribbon or left rail. `Ctrl+K` opens the Command Palette and `F1` opens Help. |
-| Save & export | `Ctrl+S` saves, `F12` saves a copy, and `Ctrl+P` opens Export/Print (`Tab` switches PDF, PNG, Markdown, and Print). |
+| Present (`F5`) | `F5` starts from slide 1, `Shift+F5` starts at the current slide, or launch a **Custom show** from the Slide Show tab. Arrows/wheel navigate click-step builds (`OnClick`/`WithPrev`/`AfterPrev`), `P`/`H` toggles split Presenter View (current slide, next slide thumbnail, scrollable notes, `T` pause / `R` reset timer), `G` opens the slide grid, `L` toggles the laser pointer (links remain clickable), `I`/`C` toggles/clears pen & highlighter ink, `B`/`W` blanks the screen, `?` shows shortcuts, and `Esc`/`Q` closes overlays or exits. Text View renders half-block graphics. |
+| Views & layout | `F6` switches between Pixel Studio and framed Text View (with resize/rotate handles, merged table cells, contextual tabs, and Find/Replace). Switch between **Normal**, **Slide Sorter**, **Slide Master** (edit master/layout placeholders and backgrounds), and **Focus** mode from the **View** tab or status bar. Toggle cm/inch **Rulers**, **Gridlines**, draggable **Guides**, **Mouse capture**, and **Selection Pane** (`Alt+F10`, hide/lock/rename/reorder z-order). |
+| Sections, Draw & Motion | Group slides into collapsible **Sections** (`View` tab) with `Ctrl`/`Shift` multi-select. Sketch freehand pen/highlighter strokes or erase ink from the **Draw** tab. Configure 57 **Transitions** (including morph and `Apply to all`) and **Animations** (order, trigger, duration, delay) from their tabs/drawers. |
+| Themes, media & decks | Use **Design → Theme colors & fonts** for master color/font variants, **Insert → Audio / Video** (with OS player launch in the Format inspector), **File → Merge / Compare / Split deck**, **File → App theme** (live theme picker), and **File → Preferences** (saved next to the index unless `--read-only`). |
+| Review & search | Open **Comments**, **Audit**, or **Files** (`Ctrl+O`) from the ribbon or left rail. `Ctrl+F` / `Ctrl+H` find and replace, `F9` shows KeyTips, `F10` reloads an externally changed file, `Ctrl+K` opens the Command Palette, and `F1` opens Help. |
+| Save & export | `Ctrl+S` saves, `F12` saves a copy, and `Ctrl+P` opens Export/Print (PDF, PNG, Markdown, Print, HTML, and SVG). |
 
 ## Create, check and export
 
@@ -38,14 +40,16 @@ pptx export review.pptx --format png --dpi 150 --output-path frames
 pptx export review.pptx --format markdown --output-path script.md
 ```
 
-Markdown headings start slides, inline Markdown (`**bold**`, `*italic*`, `` `code` ``, `[links](url)`, `- [x]` checklists) maps to styled runs, and blockquotes supply speaker notes. Import appends slides.
-Vector PDF layouts are `deck`, `notes`, `handout2`, `handout4` and `handout6`.
+Markdown `#` sets the deck title property, `##` starts each slide, `###` becomes a bold bullet, inline Markdown (`**bold**`, `*italic*`, `` `code` ``, `[links](url)`, `- [x]` checklists) maps to styled runs, and blockquotes supply speaker notes. Import appends slides.
+Vector PDF layouts are `deck`, `notes`, `handout2`, `handout3`, `handout4` and `handout6`, with optional `--paper-size` (`letter` / `a4`), `--landscape` and `--skip-hidden`.
 PNG export (`--dpi 1..=600`, max 64M px) stages the whole set before publishing `slide-001.png`, `slide-002.png` and so on.
 Use `--overwrite` to replace existing exports. A failed batch rolls back files already published.
-Markdown export includes slide text, tables, chart labels and notes.
+Also supports self-contained `--format html` (single-file HTML deck) and `--format svg` (per-slide SVG directory).
+Markdown export includes slide text, inline formatting, tables, chart data tables, comments and notes.
 
-The seven audit checks cover missing alternative text, unresolved tokens, empty slides,
-missing notes, off-slide shapes, low text contrast and text overflow.
+The seven structural audit checks cover missing alternative text, unresolved tokens, empty slides,
+missing notes, off-slide shapes, low text contrast and text overflow; four fidelity checks also report
+`unsupported_embedded_font`, `missing_font`, `broken_link` and `fallback_element`.
 
 ## Quick Open and search
 
@@ -78,6 +82,7 @@ Updating chart series also updates the embedded workbook.
 | --- | --- |
 | Read (13) | `info`, `outline`, `get`, `find`, `audit`, `list-layouts`, `list-themes`, `list-comments`, `list-charts`, `list-media`, `list-sections`, `slide-preview`, `search` |
 | Write (24) | `new`, `edit`, `slide`, `shape`, `text`, `group`, `align`, `connector`, `picture`, `table`, `chart`, `notes`, `comment`, `hyperlink`, `section`, `transition`, `theme`, `replace`, `fill`, `sanitize`, `import-markdown`, `export`, `print`, `index` |
+| CLI-only (5) | `merge`, `split`, `diff`, `core-properties`, `custom-show` (kebab-case flags; outside MCP/HTTP to keep the 37-tool schema compact) |
 
 The loopback server prints its address and bearer token to stderr. Send `Authorization: Bearer <token>`.
 All operations accept JSON at `POST /api/<operation>`. Reads also accept query parameters such as
@@ -91,14 +96,14 @@ expose tools named `pptx_<operation>`.
 
 ## Security & Privacy
 
-- **Local-only execution**: `pptx` makes zero outbound network requests and sends no telemetry. All rendering, indexing, auditing, and PDF/PNG/Markdown exports run offline using local OS fonts.
-- **Local data & deletion**: Running `pptx index` stores a local SQLite FTS5 index at `$XDG_DATA_HOME/pptx-cli/index.db` (`~/.local/share/pptx-cli/index.db` on Linux, `~/Library/Application Support/pptx-cli/index.db` on macOS, `%LOCALAPPDATA%\pptx-cli\index.db` on Windows), created with `0600` permissions on Unix. Override the directory with `PPTX_DATA_DIR`, or delete `index.db` (and any `index.db-wal`/`index.db-shm`) at any time to wipe cached index data.
+- **Local-only execution**: `pptx` makes zero outbound network requests and sends no telemetry. All rendering, indexing, auditing, and PDF/PNG/HTML/SVG/Markdown exports run offline using local OS fonts.
+- **Local data & deletion**: Running `pptx index` stores a local SQLite FTS5 index at `$XDG_DATA_HOME/pptx-cli/index.db` (`~/.local/share/pptx-cli/index.db` on Linux, `~/Library/Application Support/pptx-cli/index.db` on macOS, `%LOCALAPPDATA%\pptx-cli\index.db` on Windows), and Studio saves UI preferences (such as theme, author, ruler/grid toggles, and default zoom) to `studio-preferences.json` in the same directory; both files are created with `0600` permissions on Unix (saved presentations and exported files also use `0600` permissions on Unix). Override the directory with `PPTX_DATA_DIR`, delete `index.db` (and any `index.db-wal`/`index.db-shm`) to wipe cached index data, or delete `studio-preferences.json` to reset Studio preferences.
 - **Loopback HTTP auth**: `pptx serve` binds `127.0.0.1` by default, enforces `Host`/`Origin` CSRF checks, and prints a freshly generated ephemeral bearer token to stderr (never written to disk).
-- **Privacy sanitization**: `pptx sanitize --doc-props --comments --notes --hidden-slides --thumbnail --confirm` strips document properties (including embedded chart `.xlsx` metadata), comments, notes, hidden slides, and thumbnails on opt-in basis.
+- **Privacy sanitization**: `pptx sanitize deck.pptx --doc-props --comments --notes --hidden-slides --thumbnail --confirm` strips document properties (including embedded chart `.xlsx` metadata), comments, notes, hidden slides, and thumbnails on opt-in basis.
 
 ## Local verification
 
 Run `cargo test --locked --all-targets` and `cargo test --locked --doc`. Set `PPTX_TEST_TIKTOKEN_PYTHON`
 to an interpreter with tiktoken for exact `o200k_base` measurements. Run `cargo run --locked --example studio_capture`
-with `DEMO_THEME_MODE=dark` or `light` and `DEMO_PIXEL_DIR` set to an external directory for 1440×864 captures.
+with `DEMO_THEME_MODE=dark` or `light` and `DEMO_PIXEL_DIR` set to an external directory for 1440×864 captures (including Slide Sorter, Slide Master, Selection Pane, Transitions, App Theme Picker, and split Presenter View).
 See [AGENTS.md](https://github.com/BiteFoundry/pptx/blob/main/AGENTS.md) for the full checks.

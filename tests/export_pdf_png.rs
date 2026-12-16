@@ -177,6 +177,8 @@ fn rich_deck() -> Result<(PptxDeck, Vec<u8>)> {
                 raw_xfrm: Some(frame(50 + n as i64 * 210, 50)),
                 effective_xfrm: None,
                 xml_span: Default::default(),
+                style: None,
+                locks: Default::default(),
                 kind: ShapeKind::Shape {
                     geom: Some(ShapeGeom::Preset {
                         name: "ellipse".into(),
@@ -195,7 +197,7 @@ fn rich_deck() -> Result<(PptxDeck, Vec<u8>)> {
                         cap: Some("rnd".into()),
                         ..Default::default()
                     })),
-                    shadow: None,
+                    effects: Default::default(),
                     text: None,
                 },
             }),
@@ -218,6 +220,10 @@ fn rich_deck() -> Result<(PptxDeck, Vec<u8>)> {
             bytes,
             xfrm: frame(50 + n as i64 * 210, 230),
             alt_desc: None,
+            svg_bytes: None,
+            alt_title: None,
+            crop: None,
+            effects: Default::default(),
         });
     }
     let series = vec![ChartSeriesData {
@@ -226,19 +232,20 @@ fn rich_deck() -> Result<(PptxDeck, Vec<u8>)> {
         values: vec![Some(2.), Some(4.)],
         x_values: vec![],
         color: None,
+        ..Default::default()
     }];
     edits.push(PptxEdit::UpsertChart {
         slide_id,
         shape_id: None,
         xfrm: Some(frame(470, 50)),
-        payload: ChartEditPayload {
+        payload: Box::new(ChartEditPayload {
             kind: Some(ChartKind::Col),
             grouping: Some(ChartGrouping::Clustered),
             title: Some("Revenue".into()),
             workbook_bytes: Some(chart_workbook(&base, None, ChartKind::Col, &series)?),
             series: Some(series),
             ..Default::default()
-        },
+        }),
     });
     let deck = apply(&base, &edits)?;
     let src = deck.slides()[1].slide_id;

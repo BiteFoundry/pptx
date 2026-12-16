@@ -7,6 +7,7 @@ pub mod notes_pane;
 pub mod actions;
 pub mod audit_drawer;
 pub mod canvas_edit;
+pub mod dialogs;
 pub mod export_dialog;
 pub mod format_drawer;
 pub mod geom;
@@ -15,23 +16,26 @@ pub mod input;
 pub mod layout;
 pub mod popovers;
 pub mod review_drawer;
+pub mod selection_pane;
 pub mod slideshow;
 pub mod text_ui;
+pub mod theme_prefs;
 
-pub use actions::{ActionId, RibbonTabId};
+pub use actions::{ActionId, FocusContext, RibbonTabId};
 pub use geom::{
-    ColorTarget, DirectManipState, DragKind, DrawerKind, EditMode, ExportDialogState,
-    InPlaceTextDraft, ResizeHandle, RibbonPopover, RightDrawerState, SlideViewport, SlideshowState,
-    SnapGuide, StudioFrameView, StudioHit, StudioUiState,
+    ColorTarget, DirectManipState, DragKind, DrawerKind, EditMode, ExportDialogState, FindMatch,
+    FindReplaceState, FormatPainterMode, InPlaceTextDraft, RecentFiles, ResizeHandle,
+    RibbonPopover, RightDrawerState, SlideViewport, SlideshowState, SnapGuide, StudioFrameView,
+    StudioHit, StudioUiState, TriState, ViewMode,
 };
 pub use layout::StudioLayout;
 
 use crate::{
     audit::{plain, SlideAudit},
     cli::{ProtocolArg, UiFlags},
-    ops::PathScope,
-    render::{MediaCache, SlideScene},
-    session::DeckSession,
+    ops::{OpsError, PathScope},
+    render::{load_embedded_fonts, EmbeddedFontStatus, MediaCache, PlaceholderGuide, SlideScene},
+    session::{DeckSession, SaveOptions},
 };
 use anyhow::{Context, Result};
 use bitefoundry_media::{
@@ -40,29 +44,41 @@ use bitefoundry_media::{
 };
 use bitefoundry_pixel_ui::{DrawCtx, PixelCompositor, RegionSpec, StudioPalette};
 use bitefoundry_pptx::{
-    builtin_themes, BulletSpec, ChartEditPayload, ChartGrouping, ChartKind, ChartSeriesData,
-    ColorSpec, FillSpec, HyperlinkAction, LayoutInfo, LineSpec, PlaceholderRef, PptxEdit,
-    ShapeGeom, ShapeKind, ShapeNode, SlideSize, TableCell, TableData, TableRow, TextAlign,
-    TextBody, TextParagraph, TextRun, TextStyle, Transform2D,
+    builtin_themes, xml_util, AnimationNode, BulletSpec, ColorSpec, CommentEntry, CoreProperties,
+    EditOptions, EditReplay, FillSpec, GraphicFrameKind, HeaderFooterSpec, HyperlinkAction,
+    LayoutInfo, LineSpec, PackagePatch, PlaceholderRef, PptxEdit, PptxError, ShapeGeom, ShapeKind,
+    ShapeNode, SlideSize, TableCell, TableData, TableRow, TextAlign, TextBody, TextParagraph,
+    TextRun, TextStyle, Transform2D, WorkingParts,
 };
-use bitefoundry_runtime::sanitize_terminal_inline;
-use bitefoundry_theme::{builtin_theme, editorial_dark, SemanticStyles};
+use bitefoundry_runtime::{sanitize_terminal_inline, FileStampTracker};
+use bitefoundry_theme::{builtin_theme, editorial_dark, SemanticStyles, ThemePickerState};
 use bitefoundry_tui_chrome::{
-    is_safe_terminal_area, refresh_cell_px_paused, ConfirmSpec, Editor, EventReader, FramePacer,
-    PaletteState, SyncGuard, TerminalGuard, TerminalOptions, ToastQueue,
+    event_invalidates_hitmap, is_safe_terminal_area, refresh_cell_px_paused, ConfirmSpec, Editor,
+    EventReader, FramePacer, PaletteState, SyncGuard, TermEventBacklog, TerminalGuard,
+    TerminalOptions, ToastQueue, BATCH_EVENT_CAP, BATCH_TIME_CAP,
 };
 use bitefoundry_tui_mouse::{ClickTracker, HitMap};
+use dialogs::{DialogField, DialogKind, DialogOutcome, DialogState};
+use geom::{CanvasRasterCache, DirtySlots, PaintKey};
 use input::InputOutcome;
 use ratatui::{
     backend::CrosstermBackend,
-    crossterm::{event::Event, terminal},
+    crossterm::{
+        event::{Event, MouseEventKind},
+        terminal,
+    },
     layout::Rect,
     Terminal, Viewport,
 };
 use std::{
+    collections::{BTreeMap, BTreeSet},
     io::{self, Read, Write},
-    path::Path,
-    sync::mpsc::RecvTimeoutError,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc::RecvTimeoutError,
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use unicode_width::UnicodeWidthStr;
@@ -73,12 +89,117 @@ pub const SLOT_CANVAS: usize = 2;
 pub const SLOT_NOTES: usize = 3;
 pub const SLOT_STATUS: usize = 4;
 pub const SLOT_RIGHT_DRAWER: usize = 5;
-pub const SLOT_KITTY_BASES: [u32; 6] = [15000, 15200, 4300, 15400, 15600, 15800];
+pub const SLOT_FIND: usize = 6;
+pub const SLOT_KITTY_BASES: [u32; 7] = [15000, 15200, 4300, 15400, 15600, 15800, 16000];
 pub type StudioCompositor = PixelCompositor<{ SLOT_KITTY_BASES.len() }>;
 
 pub struct StudioFonts {
     pub fonts: cosmic_text::FontSystem,
     pub swash: cosmic_text::SwashCache,
+    /// False until the OS fonts are scanned, which the first shaped text needs.
+    pub(crate) system_loaded: bool,
+    /// Changes whenever the font set changes, so font-dependent caches can key on it.
+    pub(crate) font_gen: u64,
+    pub(crate) shared_db: Option<Arc<cosmic_text::fontdb::Database>>,
+    pub(crate) embedded_loaded: bool,
+    pub(crate) embedded_for: Option<(u64, u64)>,
+}
+
+fn empty_font_system() -> cosmic_text::FontSystem {
+    cosmic_text::FontSystem::new_with_locale_and_db(
+        "en-US".into(),
+        cosmic_text::fontdb::Database::new(),
+    )
+}
+
+/// Whether `fonts` has a face that shapes Hangul.
+fn shapes_hangul(fonts: &mut cosmic_text::FontSystem) -> bool {
+    let mut buf = cosmic_text::Buffer::new(fonts, cosmic_text::Metrics::new(16.0, 20.0));
+    buf.set_text(
+        "가",
+        &cosmic_text::Attrs::new(),
+        cosmic_text::Shaping::Advanced,
+        None,
+    );
+    buf.shape_until_scroll(fonts, false);
+    let found = buf
+        .layout_runs()
+        .any(|r| r.glyphs.iter().any(|g| g.glyph_id != 0));
+    found
+}
+
+impl StudioFonts {
+    fn with_fonts(fonts: cosmic_text::FontSystem, system_loaded: bool) -> Self {
+        Self {
+            fonts,
+            swash: cosmic_text::SwashCache::new(),
+            system_loaded,
+            font_gen: u64::from(system_loaded),
+            shared_db: None,
+            embedded_loaded: false,
+            embedded_for: None,
+        }
+    }
+
+    /// No faces at all: nothing scans the OS fonts until [`Self::ensure_system_loaded`].
+    pub(crate) fn empty() -> Self {
+        Self::with_fonts(empty_font_system(), false)
+    }
+
+    pub(crate) fn is_system_loaded(&self) -> bool {
+        self.system_loaded
+    }
+
+    pub(crate) fn font_gen(&self) -> u64 {
+        self.font_gen
+    }
+
+    /// Scan the OS fonts once. True when this call loaded them.
+    pub(crate) fn ensure_system_loaded(&mut self) -> bool {
+        if self.system_loaded {
+            return false;
+        }
+        self.fonts = cosmic_text::FontSystem::new();
+        self.system_loaded = true;
+        self.embedded_loaded = false;
+        self.embedded_for = None;
+        self.bump_font_gen();
+        true
+    }
+
+    pub(crate) fn bump_font_gen(&mut self) {
+        self.font_gen = self.font_gen.wrapping_add(1);
+        self.shared_db = None;
+        self.swash = cosmic_text::SwashCache::new();
+    }
+
+    /// Drop a previous deck's embedded fonts. Costs nothing when none were added.
+    pub(crate) fn reset_embedded_if_loaded(&mut self) -> bool {
+        self.embedded_for = None;
+        if !self.embedded_loaded {
+            return false;
+        }
+        self.fonts = if self.system_loaded {
+            cosmic_text::FontSystem::new()
+        } else {
+            empty_font_system()
+        };
+        self.embedded_loaded = false;
+        self.bump_font_gen();
+        true
+    }
+
+    pub(crate) fn shared_db(&mut self) -> Arc<cosmic_text::fontdb::Database> {
+        let fonts = &self.fonts;
+        Arc::clone(
+            self.shared_db
+                .get_or_insert_with(|| Arc::new(fonts.db().clone())),
+        )
+    }
+
+    pub(crate) fn trim_swash(&mut self) {
+        self.swash = cosmic_text::SwashCache::new();
+    }
 }
 
 struct InlineTarget {
@@ -89,12 +210,41 @@ struct InlineTarget {
 
 impl Default for StudioFonts {
     fn default() -> Self {
-        Self {
-            fonts: cosmic_text::FontSystem::new(),
-            swash: cosmic_text::SwashCache::new(),
-        }
+        Self::with_fonts(cosmic_text::FontSystem::new(), true)
     }
 }
+
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_session_id() -> u64 {
+    NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The active slide's parsed parts for one package revision.
+struct ActiveSlideCache {
+    /// (session_id, deck_epoch, package revision, slide_id)
+    key: (u64, u64, u64, u32),
+    shapes: Vec<ShapeNode>,
+    notes: String,
+    comments: Vec<CommentEntry>,
+    /// The selection `text_states` was computed for.
+    sel_key: Vec<u32>,
+    text_states: [TriState; 3],
+    animations: Vec<AnimationNode>,
+    hidden_shapes: BTreeSet<u32>,
+}
+
+static NO_IDS: BTreeSet<u32> = BTreeSet::new();
+
+/// Searchable text of the whole deck for one package revision.
+struct FindCorpus {
+    /// (session_id, deck_epoch, package revision)
+    key: (u64, u64, u64),
+    entries: Vec<FindEntry>,
+}
+
+/// (slide_id, slide index, shape id, source kind, text, ASCII-lowercased text)
+type FindEntry = (u32, usize, Option<u32>, &'static str, String, String);
 
 pub struct StudioApp {
     pub session: DeckSession,
@@ -114,9 +264,11 @@ pub struct StudioApp {
     pub media: MediaCache,
     pub thumbs: filmstrip::ThumbnailCache,
     clicks: ClickTracker,
+    /// The status bar zoom slider follows the pointer until release.
+    zoom_drag: bool,
     drawer_focus: bool,
     scope: PathScope,
-    read_only: bool,
+    pub read_only: bool,
     pub layout: StudioLayout,
     pub viewport: SlideViewport,
     pub protocol: TerminalImageProtocol,
@@ -125,6 +277,57 @@ pub struct StudioApp {
     save_offset: Option<isize>,
     pending_confirm: Option<ActionId>,
     inline_target: Option<InlineTarget>,
+    /// Badge only. [`DeckSession`] alone decides whether a save may replace the file.
+    stamp_tracker: Option<FileStampTracker>,
+    pub external_changed: bool,
+    last_stamp_poll: Instant,
+    pub recent: RecentFiles,
+    /// A save waiting for an overwrite, macro or signature decision.
+    pending_save: Option<(Option<PathBuf>, SaveOptions)>,
+    /// Edits waiting for consent to remove the deck's edit protection.
+    pending_edits: Option<(Vec<PptxEdit>, Option<String>)>,
+    /// New for every opened, reloaded or replaced document.
+    pub(crate) session_id: u64,
+    /// Bumped whenever `scene` is replaced or cleared.
+    pub(crate) scene_gen: u64,
+    pub(crate) media_epoch: u64,
+    pub(crate) font_part_epoch: u64,
+    next_slide_epoch: u64,
+    /// Epoch of every slide without its own entry in `slide_epochs`.
+    slide_epoch_base: u64,
+    slide_epochs: BTreeMap<u32, u64>,
+    dirty_slots: DirtySlots,
+    /// The current event already chose its dirty slots.
+    dirty_slots_recorded: bool,
+    /// The next partial frame may keep the hit map.
+    pub(super) preserve_hits: bool,
+    batch_hits_dirty: bool,
+    last_paint_key: Option<PaintKey>,
+    /// Hit regions per slot and layer, merged into `hits` in z-order.
+    slot_hits: [HitMap<StudioHit>; SLOT_KITTY_BASES.len()],
+    divider_hits: HitMap<StudioHit>,
+    compact_left_hits: HitMap<StudioHit>,
+    compact_right_hits: HitMap<StudioHit>,
+    overlay_hits: HitMap<StudioHit>,
+    slot_cursors: [Option<(u16, u16)>; SLOT_KITTY_BASES.len()],
+    overlay_cursor: Option<(u16, u16)>,
+    had_overlay: bool,
+    /// A painter skipped thumbnails over its budget; another frame follows.
+    pub(super) pending_thumbs: bool,
+    pub(super) thumb_budget: Option<usize>,
+    canvas_cache: CanvasRasterCache,
+    active_slide: Option<ActiveSlideCache>,
+    find_corpus: Option<FindCorpus>,
+    f6_locked: bool,
+    ko_font_checked: bool,
+    pub theme_picker: Option<ThemePickerState>,
+    /// The master view's part, keyed by `master_epoch`.
+    pub(super) master_scene: Option<(u64, String, SlideScene)>,
+    pub(super) master_shapes_cache: Option<(u64, String, Vec<ShapeNode>)>,
+    /// Bumped whenever the deck or session changes the master view's parts.
+    pub(super) master_epoch: u64,
+    /// Media extracted for playback.
+    pub(super) temp_media_dir: Option<tempfile::TempDir>,
 }
 
 // Expand at the borrow site so the view can coexist with mutable painters,
@@ -135,6 +338,25 @@ macro_rules! frame_view {
         let active_slide_index = $app.current_slide_index();
         let slide = deck.slides().get(active_slide_index);
         let styles = $app.styles();
+        let cache = $app
+            .active_slide
+            .as_ref()
+            .filter(|c| slide.is_some_and(|s| c.key == $app.active_slide_key(s.slide_id)));
+        let ids: Vec<u32> = canvas_edit::selection(&$app).into_iter().collect();
+        let [bold_state, italic_state, underline_state] = if ids.is_empty() {
+            [TriState::Off; 3]
+        } else {
+            match cache {
+                Some(c) if c.key.3 == $app.ui.selected_slide_id && c.sel_key == ids => {
+                    c.text_states
+                }
+                Some(c) if c.key.3 == $app.ui.selected_slide_id => text_states_for(&c.shapes, &ids),
+                _ => text_states_for(
+                    &deck.shapes($app.ui.selected_slide_id).unwrap_or_default(),
+                    &ids,
+                ),
+            }
+        };
         StudioFrameView {
             deck,
             deck_epoch: $app.deck_epoch,
@@ -166,19 +388,68 @@ macro_rules! frame_view {
             styles,
             text_ui: $app.text_ui,
             cell_px: $app.ui.last_cell_px,
-            active_notes: $app.active_notes_text(),
+            active_notes: cache.map_or_else(|| $app.active_notes_text(), |c| c.notes.clone()),
             active_slide_index,
             active_layout_name: slide
                 .and_then(|s| s.layout_name.clone())
                 .unwrap_or_default(),
+            read_only: $app.read_only,
+            external_changed: $app.external_changed,
+            is_signed: $app.session.is_signed(),
+            is_protected: $app.session.is_protected(),
+            has_macros: $app.session.has_macros(),
+            undo_label: $app.session.undo_label(),
+            redo_label: $app.session.redo_label(),
+            recent_files: &$app.recent.paths,
+            bold_state,
+            italic_state,
+            underline_state,
+            session_id: $app.session_id,
+            scene_gen: $app.scene_gen,
+            media_epoch: $app.media_epoch,
+            font_gen: $app.fonts.font_gen(),
+            slide_epoch_base: $app.slide_epoch_base,
+            slide_epochs: &$app.slide_epochs,
+            active_shapes: cache.map(|c| c.shapes.as_slice()),
+            active_comments: cache.map(|c| c.comments.as_slice()),
+            draw_inline_strip: true,
+            f6_locked: $app.f6_locked,
+            active_animations: cache.map_or(&[][..], |c| c.animations.as_slice()),
+            active_hidden_shapes: cache.map_or(&NO_IDS, |c| &c.hidden_shapes),
+            master_scene: $app
+                .master_scene
+                .as_ref()
+                .filter(|(epoch, part, _)| $app.master_view_key() == Some((*epoch, part)))
+                .map(|(_, _, scene)| scene),
+            master_shapes: $app
+                .master_shapes_cache
+                .as_ref()
+                .filter(|(epoch, part, _)| $app.master_view_key() == Some((*epoch, part)))
+                .map(|(_, _, shapes)| shapes.as_slice()),
+            theme_picker: $app.theme_picker.as_ref(),
+            master_epoch: $app.master_epoch,
         }
     }};
 }
 
 impl StudioApp {
     pub fn new(session: DeckSession, ko: bool, text_ui: bool) -> Self {
+        let fonts = if text_ui {
+            StudioFonts::empty()
+        } else {
+            StudioFonts::default()
+        };
+        Self::new_with_fonts(session, ko, text_ui, fonts)
+    }
+
+    pub(crate) fn new_with_fonts(
+        session: DeckSession,
+        ko: bool,
+        text_ui: bool,
+        fonts: StudioFonts,
+    ) -> Self {
         let selected_slide_id = session.deck().slides().first().map_or(0, |s| s.slide_id);
-        Self {
+        let mut app = Self {
             session,
             deck_epoch: 0,
             dirty: false,
@@ -186,6 +457,7 @@ impl StudioApp {
             manip: Default::default(),
             ui: StudioUiState {
                 ko,
+                ime_hangul: ko,
                 selected_slide_id,
                 ..Default::default()
             },
@@ -196,10 +468,11 @@ impl StudioApp {
             hits: HitMap::new(),
             editor: Editor::new(ko),
             draft: String::new(),
-            fonts: StudioFonts::default(),
+            fonts,
             media: MediaCache::new(),
             thumbs: filmstrip::ThumbnailCache::new(),
             clicks: ClickTracker::new(),
+            zoom_drag: false,
             drawer_focus: false,
             scope: PathScope::default(),
             read_only: false,
@@ -210,7 +483,47 @@ impl StudioApp {
             save_offset: Some(0),
             pending_confirm: None,
             inline_target: None,
-        }
+            stamp_tracker: None,
+            external_changed: false,
+            last_stamp_poll: Instant::now(),
+            recent: RecentFiles::default(),
+            pending_save: None,
+            pending_edits: None,
+            session_id: next_session_id(),
+            scene_gen: 0,
+            media_epoch: 0,
+            font_part_epoch: 0,
+            next_slide_epoch: 0,
+            slide_epoch_base: 0,
+            slide_epochs: BTreeMap::new(),
+            dirty_slots: DirtySlots::ALL,
+            dirty_slots_recorded: false,
+            preserve_hits: false,
+            batch_hits_dirty: false,
+            last_paint_key: None,
+            slot_hits: std::array::from_fn(|_| HitMap::new()),
+            divider_hits: HitMap::new(),
+            compact_left_hits: HitMap::new(),
+            compact_right_hits: HitMap::new(),
+            overlay_hits: HitMap::new(),
+            slot_cursors: [None; SLOT_KITTY_BASES.len()],
+            overlay_cursor: None,
+            had_overlay: false,
+            pending_thumbs: false,
+            thumb_budget: None,
+            canvas_cache: CanvasRasterCache::default(),
+            active_slide: None,
+            find_corpus: None,
+            f6_locked: false,
+            ko_font_checked: false,
+            theme_picker: None,
+            master_scene: None,
+            master_shapes_cache: None,
+            master_epoch: 0,
+            temp_media_dir: None,
+        };
+        app.watch_source();
+        app
     }
 
     pub fn blank(ko: bool, text_ui: bool) -> Result<Self> {
@@ -221,12 +534,82 @@ impl StudioApp {
         if self.no_color {
             return SemanticStyles::new(bitefoundry_theme::no_color());
         }
-        let base = if self.ui.dark {
-            editorial_dark()
-        } else {
-            builtin_theme("editorial-light").expect("built-in light theme")
-        };
+        // A theme that disagrees with `dark` gives way to the editorial pair.
+        let base = builtin_theme(&self.ui.theme_id)
+            .filter(|t| t.is_light() != self.ui.dark)
+            .unwrap_or_else(|| {
+                if self.ui.dark {
+                    editorial_dark()
+                } else {
+                    builtin_theme("editorial-light").expect("built-in light theme")
+                }
+            });
         SemanticStyles::with_brand_accent(base, geom::PPTX_BRAND)
+    }
+
+    /// Switch to the built-in app theme `id`; `dark` follows it. False for an unknown id.
+    pub(super) fn set_app_theme(&mut self, id: &str) -> bool {
+        let Some(tokens) = builtin_theme(id) else {
+            return false;
+        };
+        self.ui.theme_id = id.into();
+        self.ui.dark = !tokens.is_light();
+        true
+    }
+
+    pub(super) fn set_view_mode(&mut self, mode: ViewMode) {
+        if matches!(mode, ViewMode::SlideSorter | ViewMode::SlideMaster) {
+            canvas_edit::select(self, Vec::new());
+        }
+        if mode == ViewMode::SlideMaster {
+            let deck = self.session.deck();
+            let layout = self.active_layout().map(|l| l.part_path.clone());
+            self.ui.master_part =
+                layout.or_else(|| Some(deck.masters().first()?.part_path.clone()));
+            self.ui.active_tab = RibbonTabId::SlideMaster;
+        }
+        self.ui.view_mode = mode;
+        self.sync_focus_context();
+    }
+
+    /// The master view's (epoch, part) while it is open.
+    fn master_view_key(&self) -> Option<(u64, &String)> {
+        let part = self.ui.master_part.as_ref()?;
+        (self.ui.view_mode == ViewMode::SlideMaster).then_some((self.master_epoch, part))
+    }
+
+    /// Read the master view's part once per master epoch. Its scene needs the
+    /// OS fonts, so only the pixel view asks for it.
+    pub(super) fn prepare_master_part(&mut self, with_scene: bool) {
+        let Some((epoch, part)) = self.master_view_key().map(|(e, p)| (e, p.clone())) else {
+            return;
+        };
+        let fresh = |key: Option<(u64, &String)>| key == Some((epoch, &part));
+        let deck = self.session.deck();
+        if !fresh(self.master_shapes_cache.as_ref().map(|(e, p, _)| (*e, p))) {
+            let shapes = crate::render::scene::read_part_shapes(deck, &part).map(|(s, _)| s);
+            self.master_shapes_cache = Some((epoch, part.clone(), shapes.unwrap_or_default()));
+        }
+        if with_scene && !fresh(self.master_scene.as_ref().map(|(e, p, _)| (*e, p))) {
+            self.ensure_system_fonts();
+            self.ensure_embedded_fonts();
+            let deck = self.session.deck();
+            let scene = SlideScene::build_part_no_fonts(deck, &part, &mut self.fonts.fonts)
+                .unwrap_or_else(|e| {
+                    self.toasts.error(e.to_string());
+                    SlideScene::default()
+                });
+            self.master_scene = Some((epoch, part, scene));
+        }
+    }
+
+    fn toast_unavailable(&mut self, action: ActionId) {
+        let label = action.label(self.ui.ko);
+        self.toasts.info(if self.ui.ko {
+            format!("{label}: 아직 사용할 수 없습니다")
+        } else {
+            format!("{label} is not available yet")
+        });
     }
 
     fn preedit(&self) -> Option<String> {
@@ -323,11 +706,14 @@ impl StudioApp {
         let mut space = usize::from(area.height).saturating_sub(usize::from(self.text_ui));
         let mut first = idx;
         for slide in deck.slides()[..=idx].iter().rev() {
-            let header = deck
+            let section = deck
                 .sections()
                 .iter()
-                .any(|s| s.slide_ids.first() == Some(&slide.slide_id));
-            let Some(rest) = space.checked_sub(rows + usize::from(header)) else {
+                .find(|s| s.slide_ids.contains(&slide.slide_id));
+            let header = section.is_some_and(|s| s.slide_ids.first() == Some(&slide.slide_id));
+            let hidden = section.is_some_and(|s| self.ui.collapsed_sections.contains(&s.id));
+            let cost = if hidden { 0 } else { rows } + usize::from(header);
+            let Some(rest) = space.checked_sub(cost) else {
                 break;
             };
             first = slide.index;
@@ -370,15 +756,60 @@ impl StudioApp {
             .as_ref()
             .is_none_or(|(epoch, id, _)| (*epoch, *id) != (self.deck_epoch, slide_id))
         {
-            let scene = SlideScene::build(self.session.deck(), slide_id, &mut self.fonts.fonts)?;
-            self.scene = Some((self.deck_epoch, slide_id, scene));
+            // cosmic-text cannot shape without any face, so the OS fonts load here first.
+            self.ensure_system_fonts();
+            self.ensure_embedded_fonts();
+            let deck = self.session.deck();
+            let (shapes, inherit) = deck.shapes_with_inheritance(slide_id)?;
+            let scene = SlideScene::from_parts_no_fonts(
+                deck,
+                slide_id,
+                &mut self.fonts.fonts,
+                &inherit,
+                &shapes,
+            )?;
+            self.set_scene(slide_id, scene);
         }
         Ok(&self.scene.as_ref().unwrap().2)
     }
 
+    pub(super) fn bump_scene_gen(&mut self) {
+        self.scene_gen = self.scene_gen.wrapping_add(1);
+    }
+
+    pub(super) fn set_scene(&mut self, slide_id: u32, scene: SlideScene) {
+        self.scene = Some((self.deck_epoch, slide_id, scene));
+        self.bump_scene_gen();
+    }
+
+    pub(super) fn clear_scene(&mut self) {
+        self.scene = None;
+        self.bump_scene_gen();
+    }
+
+    /// Repaint `slots` and rebuild the hit map.
+    fn mark_dirty(&mut self, slots: DirtySlots) {
+        self.dirty_slots |= slots;
+        self.dirty_slots_recorded = true;
+        self.batch_hits_dirty = true;
+        self.preserve_hits = false;
+    }
+
+    /// Repaint `slots` whose hit regions stay put, unless this batch moved some.
+    fn mark_dirty_preserve_hits(&mut self, slots: DirtySlots) {
+        self.dirty_slots |= slots;
+        self.dirty_slots_recorded = true;
+        self.preserve_hits = !self.batch_hits_dirty;
+    }
+
     fn deck_changed(&mut self, save_offset: Option<isize>) {
         self.deck_epoch += 1;
-        self.scene = None;
+        self.master_epoch = self.master_epoch.wrapping_add(1);
+        self.clear_scene();
+        self.active_slide = None;
+        self.find_corpus = None;
+        self.bump_edit_epochs();
+        self.mark_dirty(DirtySlots::ALL);
         self.save_offset = save_offset;
         self.dirty = save_offset != Some(0);
         self.ui.selected_slide_id = self.current_slide_id().unwrap_or(0);
@@ -390,9 +821,47 @@ impl StudioApp {
             .min(self.session.deck().slides().len().saturating_sub(1));
     }
 
+    /// An edit of only slide, notes or comment parts advances those slides'
+    /// epochs. Anything else, or an unknown change, advances every slide.
+    fn bump_edit_epochs(&mut self) {
+        let slides = self.session.deck().slides();
+        let mut touched = BTreeSet::new();
+        let parts = self.session.last_delta_parts();
+        let local = parts.is_some_and(|parts| {
+            parts.iter().all(|part| {
+                let lower = part.to_ascii_lowercase();
+                let mut owned = false;
+                for s in slides {
+                    if s.part_path == *part || s.notes_part.as_deref() == Some(part.as_str()) {
+                        touched.insert(s.slide_id);
+                        owned = true;
+                    }
+                }
+                owned
+                    || (lower.starts_with("ppt/notesslides/notesslide") && lower.ends_with(".xml"))
+                    || (lower.starts_with("ppt/comments/") && lower.ends_with(".xml"))
+            })
+        });
+        if local {
+            for id in touched {
+                self.next_slide_epoch += 1;
+                self.slide_epochs.insert(id, self.next_slide_epoch);
+            }
+            return;
+        }
+        let fonts = parts.is_none_or(|parts| {
+            let mut lower = parts.iter().map(|p| p.to_ascii_lowercase());
+            lower.any(|p| p.contains("font") || p.ends_with("presentation.xml"))
+        });
+        self.media_epoch = self.media_epoch.wrapping_add(1);
+        self.next_slide_epoch += 1;
+        self.slide_epoch_base = self.next_slide_epoch;
+        self.slide_epochs.clear();
+        self.font_part_epoch = self.font_part_epoch.wrapping_add(u64::from(fonts));
+    }
+
     pub fn apply_deck_edits(&mut self, edits: &[PptxEdit], toast_msg: Option<&str>) -> Result<()> {
-        if self.session.apply_edits(edits, &Default::default())? {
-            self.deck_changed(self.save_offset.filter(|n| *n >= 0).map(|n| n + 1));
+        if self.apply_labeled_edits(edits, None, None)? {
             if let Some(msg) = toast_msg {
                 self.toasts.success(msg);
             }
@@ -400,19 +869,182 @@ impl StudioApp {
         Ok(())
     }
 
+    /// Apply `edits` as one undo step named `label`, then select slide index
+    /// `select`. A protected deck asks before its protection is removed.
+    pub(super) fn apply_labeled_edits(
+        &mut self,
+        edits: &[PptxEdit],
+        label: Option<&str>,
+        select: Option<usize>,
+    ) -> Result<bool> {
+        anyhow::ensure!(!self.read_only, "writes disabled by --read-only");
+        let result = self
+            .session
+            .apply_edits_labeled(edits, &Default::default(), label);
+        if matches!(&result, Err(OpsError::Forbidden(m)) if *m == PptxError::Protected.to_string())
+        {
+            self.pending_edits = Some((edits.to_vec(), label.map(str::to_owned)));
+            let ko = self.ui.ko;
+            let t = |en: &'static str, kr: &'static str| if ko { kr } else { en };
+            let mut dialog = DialogState::confirm(
+                DialogKind::SignatureMacroConsent,
+                ko,
+                t("Protected presentation", "보호된 프레젠테이션"),
+                t(
+                    "Remove the editing protection and apply this change?",
+                    "편집 보호를 해제하고 변경 내용을 적용할까요?",
+                ),
+                t("Unprotect", "보호 해제"),
+            );
+            dialog.payload_tag = "unprotect".into();
+            self.open_dialog(dialog);
+            return Ok(false);
+        }
+        let changed = result?;
+        self.edited(changed, select);
+        Ok(changed)
+    }
+
+    /// Apply a patch built elsewhere, such as a snapshot from another deck,
+    /// as one undo step. A patch cannot be replayed after the protection
+    /// question, so a protected deck refuses it instead of asking.
+    pub(super) fn apply_session_patch(
+        &mut self,
+        patch: PackagePatch,
+        replay: EditReplay,
+        label: Option<&str>,
+    ) -> Result<bool> {
+        anyhow::ensure!(!self.read_only, "writes disabled by --read-only");
+        anyhow::ensure!(!self.session.is_protected(), "{}", PptxError::Protected);
+        let changed = self.session.apply_patch(patch, replay, label)?;
+        self.edited(changed, None);
+        Ok(changed)
+    }
+
+    /// Apply a patch built here, such as a merged deck or a shape attribute,
+    /// as one undo step under the same checks as [`Self::apply_session_patch`].
+    pub(super) fn apply_package_patch(
+        &mut self,
+        patch: PackagePatch,
+        replay: EditReplay,
+        label: &str,
+    ) -> Result<bool> {
+        self.apply_session_patch(patch, replay, Some(label))
+    }
+
+    /// Set or remove attributes such as `hidden` or `name` on the `p:cNvPr`
+    /// of shape `shape_id` in a slide, layout or master part, as one undo step.
+    pub(super) fn patch_shape_attrs(
+        &mut self,
+        part_path: &str,
+        shape_id: u32,
+        updates: &[(&str, Option<&str>)],
+        label: &str,
+    ) -> Result<bool> {
+        anyhow::ensure!(!self.read_only, "writes disabled by --read-only");
+        let mut parts = WorkingParts::new(self.session.deck().package());
+        let xml = parts.read_utf8(part_path)?;
+        let root = xml_util::parse(&xml)?;
+        let mut nodes = vec![&root];
+        let nv = std::iter::from_fn(|| {
+            let el = nodes.pop()?;
+            nodes.extend(&el.children);
+            Some(el)
+        })
+        .find(|el| el.name == "cNvPr" && el.num::<u32>("id") == Some(shape_id))
+        .with_context(|| format!("Missing shape {shape_id}"))?;
+        let open = nv.open(&xml);
+        let mut tag = open.to_owned();
+        for &(key, value) in updates {
+            tag = xml_util::patch_attr(&tag, key, value)?;
+        }
+        let start = nv.span.start;
+        let patched = xml_util::splice(&xml, vec![(start..start + open.len(), tag)])?;
+        parts.stage(part_path, patched);
+        let (patch, replay) = parts.into_patch_and_replay(false)?;
+        self.apply_package_patch(patch, replay, label)
+    }
+
+    fn edited(&mut self, changed: bool, select: Option<usize>) {
+        if changed {
+            self.deck_changed(self.save_offset.filter(|n| *n >= 0).map(|n| n + 1));
+        }
+        if let Some(index) = select {
+            self.select_slide_by_index(index);
+        }
+    }
+
     fn replace_session(&mut self, session: DeckSession) {
-        clipboard::clear_clipboard();
         self.right_drawer = None;
         self.ui.active_popover = None;
-        self.ui.table_cell = None;
         self.ui.notes_scroll = 0;
         self.ui.pan_pt = [0.; 2];
         self.session = session;
         self.ui.slideshow = None;
         self.ui.filmstrip_scroll = 0;
         self.ui.selected_slide_id = 0;
+        self.ui.find = Default::default();
+        self.reset_session_caches();
         self.deck_changed(Some(0));
+        self.watch_source();
+    }
+
+    /// Forget everything derived from the previous document.
+    fn reset_session_caches(&mut self) {
+        self.session_id = next_session_id();
+        canvas_edit::clear_working();
+        self.clear_scene();
+        self.active_slide = None;
+        self.find_corpus = None;
+        self.canvas_cache.clear();
+        self.thumbs.clear();
+        self.media = MediaCache::new();
+        self.fonts.reset_embedded_if_loaded();
+        self.fonts.trim_swash();
+        self.ko_font_checked = false;
+        self.media_epoch = self.media_epoch.wrapping_add(1);
+        self.next_slide_epoch += 1;
+        self.slide_epoch_base = self.next_slide_epoch;
+        self.slide_epochs.clear();
+        self.font_part_epoch = self.font_part_epoch.wrapping_add(1);
+        self.pending_thumbs = false;
+        self.pending_save = None;
+        self.pending_edits = None;
+        self.pending_confirm = None;
+        self.clear_hit_layers();
+        self.last_paint_key = None;
+        self.dirty_slots = DirtySlots::ALL;
+        self.dirty_slots_recorded = false;
+        self.preserve_hits = false;
+        self.ui.table_cell = None;
+        self.ui.table_selection = None;
+        self.ui.group_edit_id = None;
+        self.ui.hover = None;
+        self.master_scene = None;
+        self.master_shapes_cache = None;
+        self.master_epoch = self.master_epoch.wrapping_add(1);
+        slideshow::clear_frames();
+        self.ui.view_mode = ViewMode::Normal;
+        self.ui.master_part = None;
+        theme_prefs::cleanup_temp_media(self);
         self.cancel_inline_edit();
+    }
+
+    fn clear_hit_layers(&mut self) {
+        let extra = [
+            &mut self.divider_hits,
+            &mut self.compact_left_hits,
+            &mut self.compact_right_hits,
+            &mut self.overlay_hits,
+        ];
+        self.slot_hits
+            .iter_mut()
+            .chain(extra)
+            .for_each(HitMap::clear);
+        self.slot_cursors = [None; SLOT_KITTY_BASES.len()];
+        self.overlay_cursor = None;
+        self.had_overlay = false;
+        self.hits.clear();
     }
 
     pub fn start_slideshow(&mut self, from_current: bool) {
@@ -440,6 +1072,7 @@ impl StudioApp {
         // Navigation already updates the selection. Merely previewing from
         // the start should leave the editor's slide and shape intact.
         self.ui.slideshow = None;
+        slideshow::clear_frames();
     }
 
     pub fn perform_action(&mut self, action: ActionId) {
@@ -465,7 +1098,7 @@ impl StudioApp {
         use ActionId::*;
         let ko = self.ui.ko;
         if matches!(self.ui.edit_mode, EditMode::Palette(_)) {
-            self.editor = Editor::new(ko);
+            self.editor = Editor::new(self.ui.ime_hangul);
             self.ui.edit_mode = EditMode::Normal;
         }
         if action == DeleteSlide {
@@ -487,7 +1120,7 @@ impl StudioApp {
         let current = || slides.get(idx).context("No slide selected");
         if !confirmed {
             let prompt = match action {
-                NewDeck | OpenDeck | Quit if self.dirty => Some(if ko {
+                NewDeck | OpenDeck | Quit | ReloadDeck if self.dirty => Some(if ko {
                     "저장하지 않은 변경 내용을 버리시겠습니까?"
                 } else {
                     "Discard unsaved changes?"
@@ -518,10 +1151,7 @@ impl StudioApp {
             NewDeck => self.replace_session(DeckSession::blank()?),
             OpenDeck => self.begin_input(EditMode::OpenPath, String::new()),
             Save | SaveAs if self.read_only => anyhow::bail!("writes disabled by --read-only"),
-            Save if self.session.path().is_some() => {
-                self.session.save(Default::default())?;
-                self.saved();
-            }
+            Save if self.session.path().is_some() => self.save_to(None, SaveOptions::default())?,
             Save | SaveAs => self.begin_input(EditMode::SaveAs, String::new()),
             Quit => self.quit = true,
             Undo | Redo => {
@@ -539,22 +1169,14 @@ impl StudioApp {
                     }
                 }
             }
-            NewSlide | DuplicateSlide => {
+            NewSlide => {
                 let index = (idx + 1).min(slides.len());
-                let edit = if action == NewSlide {
-                    PptxEdit::AddSlide {
-                        index,
-                        layout_part: self.layout_for(false)?,
-                    }
-                } else {
-                    PptxEdit::DuplicateSlide {
-                        slide_id: current()?.slide_id,
-                        index,
-                    }
-                };
-                self.apply_deck_edits(&[edit], None)?;
+                let layout_part = self.layout_for(false)?;
+                self.apply_deck_edits(&[PptxEdit::AddSlide { index, layout_part }], None)?;
                 self.select_slide_by_index(index);
             }
+            // Selected shapes are duplicated in place; otherwise the slide.
+            DuplicateSlide => clipboard::duplicate_slide_or_shapes(self)?,
             DeleteSlide => {
                 let mut edits = vec![];
                 if slides.len() == 1 {
@@ -594,14 +1216,9 @@ impl StudioApp {
             }
             EditTitle | EditBody | EditNotes => self.begin_inline(current()?.slide_id, action)?,
             InsertTextBox | InsertRect | InsertRoundRect | InsertEllipse | InsertArrow
-            | InsertTable | InsertChart | InsertConnector => self.insert(action)?,
-            InsertPicture => self.begin_input(EditMode::InsertPicturePath, String::new()),
-            InsertHyperlink => {
-                self.ui
-                    .selected_shape_id
-                    .context("Select a shape with text")?;
-                self.begin_input(EditMode::InsertLinkUrl, String::new());
-            }
+            | InsertConnector => self.insert(action)?,
+            InsertTable | InsertChart | InsertPicture | InsertHyperlink | EditChartData
+            | ReplacePicture | CropPicture => popovers::open_dialog(self, action)?,
             CycleLayout => {
                 let slide = current()?;
                 let layouts = deck.layouts();
@@ -632,7 +1249,13 @@ impl StudioApp {
                     None,
                 )?;
             }
-            ToggleTheme => self.ui.dark = !self.ui.dark,
+            ToggleTheme => {
+                self.set_app_theme(if self.ui.dark {
+                    "editorial-light"
+                } else {
+                    "editorial-dark"
+                });
+            }
             PlayFromStart | PlayFromCurrent => self.start_slideshow(action == PlayFromCurrent),
             TogglePresenterHud => {
                 if self.ui.slideshow.is_none() {
@@ -668,13 +1291,11 @@ impl StudioApp {
             } else {
                 "NO_COLOR uses text view"
             }),
-            ToggleTextUi if self.text_ui && self.protocol == TerminalImageProtocol::Halfblock => {
-                self.toasts.info(if ko {
-                    "하프블록 터미널은 텍스트 보기를 사용합니다"
-                } else {
-                    "Halfblock uses text view"
-                })
-            }
+            ToggleTextUi if self.text_ui && self.f6_locked => self.toasts.info(if ko {
+                "하프블록 터미널은 텍스트 보기를 사용합니다"
+            } else {
+                "Halfblock uses text view"
+            }),
             ToggleTextUi => self.text_ui = !self.text_ui,
             ZoomIn | ZoomOut | ZoomFit => {
                 self.ui.pan_pt = [0.; 2];
@@ -685,11 +1306,16 @@ impl StudioApp {
                     _ => 1.,
                 };
             }
+            // The UI language only. Shift+Space switches the Hangul IME.
             ToggleLang => {
-                self.editor.flush();
                 self.ui.ko = !ko;
-                self.editor.hangul = !ko;
+                if let (EditMode::InlineText { label, .. }, Some(target)) =
+                    (&mut self.ui.edit_mode, &self.inline_target)
+                {
+                    *label = target.action.label(self.ui.ko).into();
+                }
             }
+            ToggleIme => self.toggle_ime(),
             OpenPalette => {
                 self.editor.flush();
                 self.ui.edit_mode = EditMode::Palette(PaletteState::new(
@@ -711,6 +1337,7 @@ impl StudioApp {
             ArrangeMenu => self.toggle_menu(RibbonPopover::ArrangeMenu),
             FontSize => self.toggle_menu(RibbonPopover::FontSizePicker),
             FontSizeUp | FontSizeDown | ToggleBold | ToggleItalic | ToggleUnderline
+            | ToggleStrikethrough | ToggleSubscript | ToggleSuperscript | ClearFormatting
             | ToggleBullets | CycleAlign => {
                 use format_drawer::TextFormatPatch::*;
                 let style = chrome::selected_style(&self.frame_view()).unwrap_or_default();
@@ -721,6 +1348,12 @@ impl StudioApp {
                     ToggleUnderline => {
                         Underline(style.underline.as_deref().is_none_or(|u| u == "none"))
                     }
+                    ToggleStrikethrough => {
+                        Strikethrough(style.strike.as_deref().is_none_or(|s| s == "noStrike"))
+                    }
+                    ToggleSubscript => Subscript(style.baseline_pct.unwrap_or(0) >= 0),
+                    ToggleSuperscript => Superscript(style.baseline_pct.unwrap_or(0) <= 0),
+                    ActionId::ClearFormatting => ClearFormatting,
                     ToggleBullets => Bullets(!matches!(
                         style.bullet,
                         Some(BulletSpec::Char(_) | BulletSpec::AutoNum { .. })
@@ -743,10 +1376,128 @@ impl StudioApp {
                 anyhow::ensure!(!self.read_only, "writes disabled by --read-only");
                 export_dialog::open(self, action);
             }
-            Copy | Cut | Paste | GroupShapes | UngroupShapes | BringForward | SendBackward
-            | BringToFront | SendToBack | AlignLeft | AlignCenter | AlignRight | AlignTop
-            | AlignMiddle | AlignBottom | DistributeH | DistributeV => {
+            ReloadDeck => self.reload_deck()?,
+            DocProperties | SanitizeDeck | SlideSize | HeaderFooter | EditSizePos => {
+                let dialog = self.build_dialog(action)?;
+                self.open_dialog(dialog);
+            }
+            InsertTableGrid if self.text_ui => popovers::open_dialog(self, InsertTable)?,
+            InsertTableGrid => self.toggle_menu(RibbonPopover::TableGridPicker { hover: (0, 0) }),
+            // Dialogs the format and export modules build.
+            ExportHtml | ExportSvg | ImportMarkdown | FillTemplate | FormatBackground => {
+                popovers::open_dialog(self, action)?
+            }
+            PasteSpecial => self.toggle_menu(RibbonPopover::PasteSpecialMenu),
+            TableStyleGallery => self.toggle_menu(RibbonPopover::TableStylePicker),
+            // A second press puts the brush down; a double click locks it (input).
+            FormatPainter if self.ui.format_painter != FormatPainterMode::Off => {
+                self.ui.format_painter = FormatPainterMode::Off
+            }
+            FormatPainter => canvas_edit::capture_format(self, false)?,
+            FindText | ReplaceText => {
+                let find = &mut self.ui.find;
+                find.open = true;
+                find.focused = true;
+                find.replace_open = action == ReplaceText;
+                find.focus_replace = false;
+                self.editor.flush();
+                self.editor.caret = find.query.len();
+                self.find_refresh();
+            }
+            SelectAll => {
+                let ids: Vec<u32> = deck
+                    .shapes(current()?.slide_id)?
+                    .iter()
+                    .map(|s| s.id)
+                    .collect();
+                canvas_edit::select(self, ids);
+            }
+            RemoveHyperlink => {
+                let shape_id = self
+                    .ui
+                    .selected_shape_id
+                    .context("Select a shape with text")?;
+                let edit = PptxEdit::SetHyperlink {
+                    slide_id: current()?.slide_id,
+                    shape_id,
+                    paragraph: 0,
+                    run: 0,
+                    action: None,
+                };
+                canvas_edit::apply(self, &[edit], canvas_edit::selection(self))?;
+            }
+            ToggleSnap => self.ui.snap_enabled = !self.ui.snap_enabled,
+            ToggleRibbonCollapse => self.ui.ribbon_collapsed = !self.ui.ribbon_collapsed,
+            ToggleKeyTips => {
+                self.ui.keytips_open = !self.ui.keytips_open;
+                self.ui.keytip_prefix = None;
+            }
+            OpenHyperlink => popovers::open_selected_hyperlink(self)?,
+            TableInsertRow | TableDeleteRow | TableInsertCol | TableDeleteCol | TableMergeCells
+            | TableUnmergeCells => self.table_command(action)?,
+            // Paragraph, frame, clipboard and arrange commands the canvas module owns.
+            ToggleNumbering | IndentIncrease | IndentDecrease | FlipH | FlipV | Rotate90Cw
+            | Rotate90Ccw | ToggleLock | Copy | Cut | Paste | GroupShapes | UngroupShapes
+            | BringForward | SendBackward | BringToFront | SendToBack | AlignLeft | AlignCenter
+            | AlignRight | AlignTop | AlignMiddle | AlignBottom | DistributeH | DistributeV => {
                 canvas_edit::perform_action(self, action)?
+            }
+            ViewNormal | ViewSlideSorter | ViewSlideMaster | ViewFocus | CloseMasterView => self
+                .set_view_mode(match action {
+                    ViewSlideSorter => ViewMode::SlideSorter,
+                    ViewSlideMaster => ViewMode::SlideMaster,
+                    ViewFocus => ViewMode::Focus,
+                    _ => ViewMode::Normal,
+                }),
+            ToggleRulers | ToggleGridlines | ToggleGuides => {
+                let (on, en, kr) = match action {
+                    ToggleRulers => {
+                        self.ui.show_rulers = !self.ui.show_rulers;
+                        (self.ui.show_rulers, "Rulers", "눈금자")
+                    }
+                    ToggleGridlines => {
+                        self.ui.show_gridlines = !self.ui.show_gridlines;
+                        (self.ui.show_gridlines, "Gridlines", "눈금선")
+                    }
+                    _ => {
+                        self.ui.show_guides = !self.ui.show_guides;
+                        (self.ui.show_guides, "Guides", "안내선")
+                    }
+                };
+                if self.text_ui {
+                    self.toasts.info(if self.ui.ko {
+                        let state = if on { "켬" } else { "끔" };
+                        format!("{kr}: {state} (픽셀 보기 F6에서 표시)")
+                    } else {
+                        let state = if on { "on" } else { "off" };
+                        format!("{en}: {state} (visible in Pixel View, F6)")
+                    });
+                }
+            }
+            ToggleMouseCapture => self.ui.mouse_capture = !self.ui.mouse_capture,
+            ToggleSelectionPane => self.toggle_drawer(DrawerKind::Selection),
+            ToggleTransitionsDrawer => self.toggle_drawer(DrawerKind::Transitions),
+            ToggleAnimationsDrawer => self.toggle_drawer(DrawerKind::Animations),
+            MasterEditBackground
+            | MasterRenameLayout
+            | MasterInsertPlaceholder
+            | MasterInsertShape
+            | AddSection
+            | RenameSection
+            | DeleteSection
+            | ToggleSectionCollapse => {
+                if !selection_pane::handle_action(self, action)? {
+                    self.toast_unavailable(action);
+                }
+            }
+            OpenThemePicker | OpenPreferences | DrawSelect | DrawPen | DrawHighlighter
+            | DrawEraser | DrawColor | TransitionNone | TransitionFade | TransitionPush
+            | TransitionWipe | TransitionMorph | TransitionApplyAll | AddAnimation | AnimMoveUp
+            | AnimMoveDown | AnimDelete | MergeDeck | DiffDeck | SplitDeck | EditThemeVariant
+            | InsertMedia | ManageCustomShows | PlayCustomShow => {
+                if !theme_prefs::handle_action(self, action)? {
+                    self.toast_unavailable(action);
+                }
             }
         }
         Ok(())
@@ -805,6 +1556,12 @@ impl StudioApp {
 
     fn toggle_menu(&mut self, menu: RibbonPopover) {
         self.ui.active_popover = (self.ui.active_popover != Some(menu)).then_some(menu);
+        // The text UI lists every popover in one column.
+        self.ui.popover_cols = if self.text_ui {
+            1
+        } else {
+            chrome::popover_columns(menu)
+        };
         self.ui.popover_selected = if menu == RibbonPopover::FontSizePicker {
             chrome::font_sizes(&self.frame_view()).1
         } else {
@@ -830,7 +1587,16 @@ impl StudioApp {
         let menu = self.ui.active_popover.take();
         let slide_id = self.ui.selected_slide_id;
         match choice.context("Missing menu item")? {
+            Choice::Action(a)
+                if matches!(menu, Some(RibbonPopover::ContextMenu { .. }))
+                    && !chrome::menu_enabled(self.read_only, a) =>
+            {
+                anyhow::bail!("writes disabled by --read-only")
+            }
             Choice::Action(a) => self.execute(a, false)?,
+            Choice::ShapePreset(preset) => self.insert_preset(preset)?,
+            Choice::TableStyle(i) => popovers::choose_table_style(self, i)?,
+            Choice::Paste(i) => popovers::paste_special(self, i)?,
             Choice::Layout(i) => {
                 let layout_part = self.session.deck().layouts()[i].part_path.clone();
                 self.apply_deck_edits(
@@ -858,6 +1624,9 @@ impl StudioApp {
             Choice::FontSize(sz) => apply_text_format(self, Text::Size(sz))?,
             Choice::Font(font) => apply_text_format(self, Text::Font(font))?,
             Choice::Color(rgb) => {
+                if let Some(rgb) = rgb {
+                    popovers::record_recent_color(self, rgb);
+                }
                 let fill = rgb.map_or(FillSpec::None, solid);
                 match menu {
                     Some(RibbonPopover::ColorPicker(ColorTarget::Fill)) => {
@@ -877,7 +1646,7 @@ impl StudioApp {
         let previous = self.right_drawer.take();
         self.drawer_focus = true;
         if matches!(self.ui.edit_mode, EditMode::Normal) {
-            self.editor = Editor::new(self.ui.ko);
+            self.editor = Editor::new(self.ui.ime_hangul);
         }
         if previous.as_ref().is_none_or(|d| d.kind != kind) {
             self.right_drawer = Some(RightDrawerState {
@@ -894,6 +1663,10 @@ impl StudioApp {
     fn saved(&mut self) {
         self.dirty = false;
         self.save_offset = Some(0);
+        self.pending_save = None;
+        self.watch_source();
+        // The title, badges and the Files drawer's recent list can change.
+        self.mark_dirty(DirtySlots::TOP | DirtySlots::STATUS | DirtySlots::RIGHT_DRAWER);
         self.toasts.success(if self.ui.ko {
             "저장했습니다"
         } else {
@@ -903,7 +1676,7 @@ impl StudioApp {
 
     fn begin_input(&mut self, mode: EditMode, draft: String) {
         self.drawer_focus = false;
-        self.editor = Editor::new(self.ui.ko);
+        self.editor = Editor::new(self.ui.ime_hangul);
         self.editor.caret = draft.len();
         self.draft = draft;
         self.ui.edit_mode = mode;
@@ -911,6 +1684,11 @@ impl StudioApp {
 
     fn begin_inline(&mut self, slide_id: u32, action: ActionId) -> Result<()> {
         use ActionId::*;
+        anyhow::ensure!(!self.read_only, "writes disabled by --read-only");
+        // Live previews of the draft shape text only run in pixel mode.
+        if !self.text_ui {
+            self.ensure_system_fonts();
+        }
         let deck = self.session.deck();
         let is_notes = action == EditNotes;
         let (shape_id, original) = if is_notes {
@@ -972,13 +1750,22 @@ impl StudioApp {
         let result = if self.manip.text_draft.is_some() {
             canvas_edit::finish_text(self, true)
         } else {
-            self.submit_input().map(|()| self.cancel_inline_edit())
+            self.submit_input().map(|()| {
+                // A save can stop to ask about an overwrite. Keep that question open.
+                let dialog = matches!(self.ui.edit_mode, EditMode::Dialog(_))
+                    .then(|| std::mem::replace(&mut self.ui.edit_mode, EditMode::Normal));
+                self.cancel_inline_edit();
+                if let Some(mode) = dialog {
+                    self.ui.edit_mode = mode;
+                }
+            })
         };
         if let Err(err) = result {
             self.toasts.error(err.to_string());
             return false;
         }
-        true
+        // A question about an overwrite or protection is still open: nothing is committed yet.
+        !matches!(self.ui.edit_mode, EditMode::Dialog(_))
     }
 
     fn submit_input(&mut self) -> Result<()> {
@@ -1033,9 +1820,7 @@ impl StudioApp {
                 if matches!(self.ui.edit_mode, EditMode::OpenPath) {
                     self.replace_session(DeckSession::open(path)?);
                 } else {
-                    anyhow::ensure!(!self.read_only, "writes disabled by --read-only");
-                    self.session.save_as(path, Default::default())?;
-                    self.saved();
+                    self.save_to(Some(path), SaveOptions::default())?;
                 }
             }
             EditMode::InlineText {
@@ -1082,18 +1867,23 @@ impl StudioApp {
                     }
                 } else {
                     let title = action == ActionId::EditTitle;
-                    let guide = self
-                        .ensure_scene(slide_id)?
-                        .placeholder_guides
-                        .iter()
-                        .find(|g| {
-                            if title {
-                                matches!(g.kind.as_str(), "title" | "ctrTitle")
-                            } else {
-                                matches!(g.kind.as_str(), "body" | "subTitle" | "obj" | "objTx")
-                            }
-                        });
-                    if let Some(g) = guide {
+                    let matches_kind = |kind: &str| {
+                        if title {
+                            matches!(kind, "title" | "ctrTitle")
+                        } else {
+                            matches!(kind, "body" | "subTitle" | "obj" | "objTx")
+                        }
+                    };
+                    let guide = if self.text_ui {
+                        self.unused_placeholder(slide_id, matches_kind)
+                    } else {
+                        self.ensure_scene(slide_id)?
+                            .placeholder_guides
+                            .iter()
+                            .find(|g| matches_kind(&g.kind))
+                            .cloned()
+                    };
+                    if let Some(ref g) = guide {
                         PptxEdit::AddShape {
                             slide_id,
                             shape: Box::new(canvas_edit::placeholder(g, text)),
@@ -1113,7 +1903,7 @@ impl StudioApp {
     pub fn cancel_inline_edit(&mut self) {
         self.ui.active_popover = None;
         self.clear_inline_state();
-        self.editor = Editor::new(self.ui.ko);
+        self.editor = Editor::new(self.ui.ime_hangul);
         self.draft.clear();
         self.inline_target = None;
         self.pending_confirm = None;
@@ -1122,12 +1912,13 @@ impl StudioApp {
 
     pub(super) fn clear_inline_state(&mut self) {
         self.manip.text_draft = None;
-        self.scene = None;
+        self.clear_scene();
     }
 }
 
 impl StudioApp {
     fn prepare_layout(&mut self, area: Rect, cell: (u16, u16)) {
+        self.sync_focus_context();
         let layout = StudioLayout::with_drawer(area, &self.ui, self.right_drawer.as_ref());
         let changed = self.layout.left != layout.left || self.ui.last_cell_px != cell;
         self.ui.last_cell_px = cell;
@@ -1150,7 +1941,9 @@ impl StudioApp {
             )
         };
         if !self.ui.zoom_fit && self.ui.slideshow.is_none() {
-            self.viewport.slide_rect_px[1] -= self.ui.pan_pt[1] * self.viewport.scale_px_per_pt;
+            let scale = self.viewport.scale_px_per_pt;
+            self.viewport.slide_rect_px[0] -= self.ui.pan_pt[0] * scale;
+            self.viewport.slide_rect_px[1] -= self.ui.pan_pt[1] * scale;
         }
         self.editor
             .set_width(self.layout.notes.width.saturating_sub(2));
@@ -1163,36 +1956,72 @@ impl StudioApp {
         cell: (u16, u16),
         area: Rect,
     ) -> Option<Option<(u16, u16)>> {
-        self.paint(compositor, proto, cell, area, InputOutcome::Base)
+        self.paint_internal(compositor, proto, cell, area, DirtySlots::ALL, None, true)
     }
 
-    fn paint(
+    /// Paint the dirty `slots`. A new size, cell, protocol, theme, language, mode
+    /// or layout repaints every slot. Other slots keep their pixels, hits and caret.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_internal(
         &mut self,
         compositor: &mut StudioCompositor,
         proto: TerminalImageProtocol,
         cell: (u16, u16),
         area: Rect,
-        damage: InputOutcome,
+        mut slots: DirtySlots,
+        thumb_budget: Option<usize>,
+        force_layout: bool,
     ) -> Option<Option<(u16, u16)>> {
         if area.is_empty() || cell.0 == 0 || cell.1 == 0 {
             return None;
         }
+        self.ensure_system_fonts();
+        self.ensure_embedded_fonts();
+        let fg = self.fonts.font_gen();
+        let fonts_ref = &mut self.fonts;
+        self.media.sync_fonts(fg, || fonts_ref.shared_db());
         self.protocol = proto;
+        self.thumb_budget = thumb_budget;
+        self.pending_thumbs = false;
         self.prepare_layout(area, cell);
+        self.prepare_active_slide();
         let layout = self.layout;
         let show = self.ui.slideshow.is_some();
-        let full = damage == InputOutcome::Base;
+        let key = PaintKey {
+            area,
+            cell,
+            protocol: proto,
+            ko: self.ui.ko,
+            dark: self.ui.dark,
+            no_color: self.no_color,
+            slideshow: show,
+            layout,
+            view_mode: self.ui.view_mode,
+            theme_hash: geom::hash_of(&self.ui.theme_id),
+            show_rulers: self.ui.show_rulers,
+            show_gridlines: self.ui.show_gridlines,
+            show_guides: self.ui.show_guides,
+            master_part_hash: geom::hash_of(&self.ui.master_part),
+        };
+        let rects = [
+            layout.top,
+            layout.left,
+            layout.canvas,
+            layout.notes,
+            layout.status,
+            layout.right_drawer,
+            layout.find_bar,
+        ];
+        if force_layout
+            || self.last_paint_key != Some(key)
+            || (0..rects.len()).any(|i| compositor.region(i).rect != rects[i])
+        {
+            slots = DirtySlots::ALL;
+        }
+        let full = slots == DirtySlots::ALL;
         if full {
-            self.hits.clear();
+            self.last_paint_key = None;
             let p = self.palette();
-            let rects = [
-                layout.top,
-                layout.left,
-                layout.canvas,
-                layout.notes,
-                layout.status,
-                layout.right_drawer,
-            ];
             let specs = std::array::from_fn(|i| RegionSpec {
                 rect: rects[i],
                 background: if show && i == SLOT_CANVAS {
@@ -1205,6 +2034,11 @@ impl StudioApp {
             if !compositor.layout(specs, cell) {
                 return None;
             }
+            self.last_paint_key = Some(key);
+            self.clear_hit_layers();
+        }
+        let base = full || slots.intersects(DirtySlots::BASE);
+        if base && (show || full || slots.contains(DirtySlots::CANVAS)) {
             if let Some(id) = self.current_slide_id() {
                 if let Err(e) = self.ensure_scene(id) {
                     self.toasts.error(e.to_string());
@@ -1212,12 +2046,13 @@ impl StudioApp {
                 }
             }
         }
+        self.prepare_master_part(base);
         let view = frame_view!(self);
-        let StudioFonts { fonts, swash } = &mut self.fonts;
-        compositor.reset_overlays();
+        let StudioFonts { fonts, swash, .. } = &mut self.fonts;
         if show {
+            compositor.reset_overlays();
             let canvas = compositor.region_mut(SLOT_CANVAS);
-            if full {
+            if base {
                 let scene = view.scene?;
                 slideshow::paint_slideshow_base(
                     &view,
@@ -1230,19 +2065,30 @@ impl StudioApp {
             }
             slideshow::paint_slideshow_overlay(&view, fonts, swash, &mut canvas.overlay_rgba()?);
             self.ui.slideshow.as_mut()?.overlay_dirty = false;
+            self.finish_paint();
             return Some(None);
         }
 
-        let mut cursor = None;
+        let top_overlay = self.ui.active_popover.is_some()
+            || !matches!(
+                self.ui.edit_mode,
+                EditMode::Normal | EditMode::InlineText { .. }
+            );
+        let any_overlay = top_overlay
+            || layout.filmstrip_overlay.is_some()
+            || layout.right_drawer_overlay.is_some();
         // A draft does not change hit geometry. Keep the live map, including
         // the z-order of a compact filmstrip over the notes pane.
+        let keep_hits = !full
+            && (self.preserve_hits || slots == DirtySlots::NOTES)
+            && any_overlay == self.had_overlay;
         let mut scratch = HitMap::new();
-        let hits = if full { &mut self.hits } else { &mut scratch };
         for slot in 0..SLOT_KITTY_BASES.len() {
             let region = compositor.region_mut(slot);
-            if region.rect.is_empty() || (!full && slot != SLOT_NOTES) {
+            if region.rect.is_empty() || !slots.contains(DirtySlots::from_slot(slot)) {
                 continue;
             }
+            let hits = hit_target(keep_hits, &mut scratch, &mut self.slot_hits[slot]);
             let safe_height = region.safe_height(proto);
             let mut surf = region.surface();
             if safe_height < surf.height() {
@@ -1253,29 +2099,65 @@ impl StudioApp {
                     surf.height() as i32,
                 )]);
             }
-            match slot {
-                SLOT_LEFT => filmstrip::paint_left(
-                    &view,
-                    &mut self.thumbs,
-                    &mut self.media,
-                    fonts,
-                    swash,
-                    &mut surf,
-                    hits,
-                ),
+            let cursor = match slot {
+                SLOT_LEFT => {
+                    self.pending_thumbs |= filmstrip::paint_left_budgeted(
+                        &view,
+                        &mut self.thumbs,
+                        &mut self.media,
+                        fonts,
+                        swash,
+                        &mut surf,
+                        hits,
+                        self.thumb_budget,
+                    );
+                    None
+                }
+                SLOT_CANVAS
+                    if matches!(
+                        view.ui.view_mode,
+                        ViewMode::SlideSorter | ViewMode::SlideMaster
+                    ) =>
+                {
+                    let mut ctx = DrawCtx {
+                        surf: &mut surf,
+                        palette: &view.palette,
+                        fonts,
+                        swash,
+                    };
+                    self.pending_thumbs |= selection_pane::paint_view_canvas(
+                        &view,
+                        &mut ctx,
+                        &mut self.thumbs,
+                        &mut self.media,
+                        hits,
+                        self.thumb_budget,
+                    );
+                    None
+                }
                 SLOT_CANVAS => {
                     if let Some(scene) = view.scene {
-                        cursor = canvas_edit::paint_canvas_stage(
+                        let cursor = canvas_edit::paint_canvas_stage_cached(
                             &view,
                             scene,
                             &mut self.media,
                             fonts,
                             swash,
+                            &mut self.canvas_cache,
                             &mut surf,
                             hits,
                         );
+                        let mut ctx = DrawCtx {
+                            surf: &mut surf,
+                            palette: &view.palette,
+                            fonts,
+                            swash,
+                        };
+                        review_drawer::paint_comment_pins(&view, &mut ctx, hits);
+                        cursor
                     } else {
                         surf.clear(view.palette.desk_bg);
+                        None
                     }
                 }
                 _ => {
@@ -1287,75 +2169,241 @@ impl StudioApp {
                     };
                     match slot {
                         SLOT_RIGHT_DRAWER => {
-                            paint_drawer(&view, &mut ctx, hits, layout.right_drawer)
+                            paint_drawer(&view, &mut ctx, hits, layout.right_drawer);
+                            None
                         }
-                        SLOT_TOP => chrome::paint_top(&view, &mut ctx, hits),
-                        SLOT_NOTES => {
-                            cursor = notes_pane::paint_notes(&view, &mut ctx, hits).or(cursor)
+                        SLOT_TOP => {
+                            chrome::paint_top(&view, &mut ctx, hits);
+                            None
                         }
-                        SLOT_STATUS => chrome::paint_status(&view, &mut ctx, hits),
+                        SLOT_NOTES => notes_pane::paint_notes(&view, &mut ctx, hits),
+                        SLOT_STATUS => {
+                            chrome::paint_status(&view, &mut ctx, hits);
+                            None
+                        }
+                        SLOT_FIND => chrome::paint_find_bar(&view, &mut ctx, hits),
                         _ => unreachable!(),
                     }
                 }
+            };
+            self.slot_cursors[slot] = cursor;
+        }
+        if full {
+            push_divider_hits(&layout, &mut self.divider_hits);
+        }
+        if full || slots.contains(DirtySlots::OVERLAY) || any_overlay || self.had_overlay {
+            compositor.reset_overlays();
+            if !keep_hits {
+                self.compact_left_hits.clear();
+                self.compact_right_hits.clear();
+                self.overlay_hits.clear();
+            }
+            let mut top_cursor = None;
+            if let Some(strip) = layout.filmstrip_overlay {
+                let hits = hit_target(keep_hits, &mut scratch, &mut self.compact_left_hits);
+                compositor
+                    .composite_overlay(strip, |mut surf| {
+                        self.pending_thumbs |= filmstrip::paint_filmstrip_overlay_budgeted(
+                            &view,
+                            &mut self.thumbs,
+                            &mut self.media,
+                            fonts,
+                            swash,
+                            &mut surf,
+                            hits,
+                            self.thumb_budget,
+                        );
+                    })
+                    .then_some(())?;
+            }
+            if let Some(rect) = layout.right_drawer_overlay {
+                let hits = hit_target(keep_hits, &mut scratch, &mut self.compact_right_hits);
+                compositor
+                    .composite_overlay(rect, |mut surf| {
+                        let mut slot = chrome::Slot {
+                            area: rect,
+                            surf: &mut surf,
+                            fonts,
+                            swash,
+                            hits,
+                        };
+                        slot.tile(&view, rect, |bar| {
+                            paint_drawer(&view, bar.ctx, bar.hits, rect)
+                        });
+                    })
+                    .then_some(())?;
+            }
+            if !keep_hits {
+                self.hits.clear();
+                for map in self.slot_hits.iter().chain([
+                    &self.divider_hits,
+                    &self.compact_left_hits,
+                    &self.compact_right_hits,
+                ]) {
+                    for &(rect, hit) in map.entries() {
+                        self.hits.push(rect, hit);
+                    }
+                }
+            }
+            if top_overlay {
+                let base_hits = &self.hits;
+                let ov_rect =
+                    chrome::overlay_bounds(&view, area, base_hits, Some(fonts)).unwrap_or(area);
+                if !ov_rect.is_empty() {
+                    let hits = hit_target(keep_hits, &mut scratch, &mut self.overlay_hits);
+                    let media = &mut self.media;
+                    compositor
+                        .composite_overlay(ov_rect, |mut surf| {
+                            let mut slot = chrome::Slot {
+                                area: ov_rect,
+                                surf: &mut surf,
+                                fonts,
+                                swash,
+                                hits,
+                            };
+                            slot.tile(&view, ov_rect, |bar| {
+                                top_cursor = match &view.ui.edit_mode {
+                                    EditMode::Export(state) => export_dialog::paint_with_media(
+                                        &view, state, media, bar.ctx, bar.hits,
+                                    ),
+                                    EditMode::ThemePicker => theme_prefs::paint_theme_picker_pixel(
+                                        &view, area, bar.ctx, bar.hits,
+                                    ),
+                                    EditMode::Dialog(state) => dialogs::paint_dialog_pixel(
+                                        bar.ctx,
+                                        area,
+                                        view.cell_px,
+                                        &view.palette,
+                                        state,
+                                        view.editor,
+                                        bar.hits,
+                                    ),
+                                    _ => chrome::paint_modal_overlay_in(
+                                        &view,
+                                        area,
+                                        ov_rect,
+                                        Some(base_hits),
+                                        bar.ctx,
+                                        bar.hits,
+                                    ),
+                                };
+                            });
+                        })
+                        .then_some(())?;
+                }
+            }
+            self.overlay_cursor = top_cursor;
+            if !keep_hits {
+                for &(rect, hit) in self.overlay_hits.entries() {
+                    self.hits.push(rect, hit);
+                }
+            }
+        } else if !keep_hits {
+            self.hits.clear();
+            for map in self.slot_hits.iter().chain([
+                &self.divider_hits,
+                &self.compact_left_hits,
+                &self.compact_right_hits,
+                &self.overlay_hits,
+            ]) {
+                for &(rect, hit) in map.entries() {
+                    self.hits.push(rect, hit);
+                }
             }
         }
-        if let Some(strip) = layout.filmstrip_overlay {
-            compositor
-                .composite_overlay(strip, |mut surf| {
-                    filmstrip::paint_filmstrip_overlay(
-                        &view,
-                        &mut self.thumbs,
-                        &mut self.media,
-                        fonts,
-                        swash,
-                        &mut surf,
-                        hits,
-                    );
-                })
-                .then_some(())?;
-        }
-        if let Some(rect) = layout.right_drawer_overlay {
-            compositor
-                .composite_overlay(rect, |mut surf| {
-                    let mut slot = chrome::Slot {
-                        area: rect,
-                        surf: &mut surf,
-                        fonts,
-                        swash,
-                        hits,
-                    };
-                    slot.tile(&view, rect, |bar| {
-                        paint_drawer(&view, bar.ctx, bar.hits, rect)
-                    });
-                })
-                .then_some(())?;
-        }
-        if self.ui.active_popover.is_some()
-            || !matches!(
-                self.ui.edit_mode,
-                EditMode::Normal | EditMode::InlineText { .. }
-            )
-        {
-            compositor
-                .composite_overlay(area, |mut surf| {
-                    let mut slot = chrome::Slot {
-                        area,
-                        surf: &mut surf,
-                        fonts,
-                        swash,
-                        hits,
-                    };
-                    slot.tile(&view, area, |bar| {
-                        cursor = if let EditMode::Export(state) = &view.ui.edit_mode {
-                            export_dialog::paint(&view, state, bar.ctx, bar.hits)
-                        } else {
-                            chrome::paint_modal_overlay(&view, bar.ctx, bar.hits)
-                        };
-                    });
-                })
-                .then_some(())?;
-        }
+        self.had_overlay = any_overlay;
+        let cursor = if top_overlay {
+            self.overlay_cursor
+        } else {
+            self.slot_cursors[SLOT_FIND]
+                .or(self.slot_cursors[SLOT_NOTES])
+                .or(self.slot_cursors[SLOT_CANVAS])
+        };
+        self.finish_paint();
         Some(cursor)
+    }
+
+    /// Reset the per-frame dirty state; a frame with skipped thumbnails asks for another.
+    fn finish_paint(&mut self) {
+        self.dirty_slots_recorded = false;
+        self.preserve_hits = false;
+        self.batch_hits_dirty = false;
+        self.dirty_slots = if !self.pending_thumbs {
+            DirtySlots::NONE
+        } else if self.layout.filmstrip_overlay.is_some() {
+            DirtySlots::OVERLAY
+        } else {
+            DirtySlots::LEFT
+        };
+    }
+
+    /// Load `p:embeddedFontLst` once per session/font-part epoch after OS fonts load.
+    pub(super) fn ensure_embedded_fonts(&mut self) {
+        let key = (self.session_id, self.font_part_epoch);
+        if !self.fonts.is_system_loaded() || self.fonts.embedded_for == Some(key) {
+            return;
+        }
+        self.fonts.embedded_for = Some(key);
+        let deck = self.session.deck();
+        if deck.embedded_fonts().unwrap_or_default().is_empty() {
+            return;
+        }
+        let loaded = load_embedded_fonts(deck, self.fonts.fonts.db_mut())
+            .into_iter()
+            .any(|r| matches!(r.status, EmbeddedFontStatus::Loaded(_)));
+        if loaded {
+            self.fonts.embedded_loaded = true;
+            self.fonts.bump_font_gen();
+            self.canvas_cache.clear();
+            self.thumbs.clear();
+            self.clear_scene();
+        }
+    }
+
+    fn unused_placeholder(
+        &self,
+        slide_id: u32,
+        matches_kind: impl Fn(&str) -> bool,
+    ) -> Option<PlaceholderGuide> {
+        let deck = self.session.deck();
+        let (_, inherit) = deck.shapes_with_inheritance(slide_id).ok()?;
+        let layout = deck
+            .layouts()
+            .iter()
+            .find(|l| Some(&l.part_path) == inherit.layout_part.as_ref())?;
+        let slot = layout.placeholders.iter().find(|s| {
+            matches_kind(&s.placeholder.kind)
+                && !inherit
+                    .placeholders
+                    .iter()
+                    .any(|p| p.layout.as_ref() == Some(&s.placeholder))
+        })?;
+        let t = slot.effective_xfrm.or(slot.raw_xfrm)?;
+        Some(PlaceholderGuide {
+            kind: slot.placeholder.kind.clone(),
+            idx: slot.placeholder.idx,
+            rect_pt: [t.off_x, t.off_y, t.ext_cx, t.ext_cy].map(|v| v as f32 / 12700.),
+        })
+    }
+
+    /// Pixel painting needs the OS fonts. A scene shaped without them is rebuilt.
+    pub(super) fn ensure_system_fonts(&mut self) {
+        if self.fonts.ensure_system_loaded() {
+            self.ko_font_checked = false;
+            self.clear_scene();
+        }
+    }
+
+    /// Warn once when no installed font can shape Hangul.
+    fn check_korean_font(&mut self) {
+        if !self.ui.ko || self.ko_font_checked || !self.fonts.is_system_loaded() {
+            return;
+        }
+        self.ko_font_checked = true;
+        if !shapes_hangul(&mut self.fonts.fonts) {
+            self.toasts
+                .warn("No Korean font found — install fonts-noto-cjk or press F6 for Text View");
+        }
     }
 
     /// Capture the exact presented pixels, including region-spanning overlays.
@@ -1389,10 +2437,17 @@ impl StudioApp {
 
     pub fn draw_text(&mut self, frame: &mut ratatui::Frame<'_>) -> Result<()> {
         self.hits.clear();
+        // The text view rebuilt the hit map, so the next pixel frame repaints every slot.
+        self.last_paint_key = None;
+        self.pending_thumbs = false;
         let show = self.ui.slideshow.is_some();
         self.prepare_layout(frame.area(), (1, 2));
-        if let Some(id) = self.current_slide_id() {
-            self.ensure_scene(id)?;
+        self.prepare_active_slide();
+        self.prepare_master_part(false);
+        if show {
+            if let Some(id) = self.current_slide_id() {
+                self.ensure_scene(id)?;
+            }
         }
         let view = frame_view!(self);
         if show && self.text_ui {
@@ -1412,6 +2467,23 @@ impl StudioApp {
             );
         } else {
             text_ui::draw_text_ui_scrolled(frame, &view, &mut self.hits, self.ui.help_scroll);
+            // Above the base view only. A modal or popover keeps its own hits on top.
+            if self.ui.active_popover.is_none()
+                && matches!(
+                    self.ui.edit_mode,
+                    EditMode::Normal | EditMode::InlineText { .. }
+                )
+            {
+                push_divider_hits(&self.layout, &mut self.hits);
+                let styles = &view.styles;
+                let mut g = dialogs::Cells {
+                    buf: frame.buffer_mut(),
+                    styles,
+                };
+                if let Some(pos) = paint_find_bar(&mut g, &view, &mut self.hits) {
+                    frame.set_cursor_position(pos);
+                }
+            }
         }
         if self.no_color {
             // Slide content can supply its own RGB fills independently of the theme.
@@ -1420,6 +2492,7 @@ impl StudioApp {
                 cell.bg = ratatui::style::Color::Reset;
             }
         }
+        self.finish_paint();
         Ok(())
     }
 }
@@ -1430,13 +2503,22 @@ fn paint_drawer(
     hits: &mut HitMap<StudioHit>,
     area: Rect,
 ) {
-    if view
-        .right_drawer
-        .is_some_and(|d| d.kind == DrawerKind::Format)
-    {
-        format_drawer::paint_pixel(view, ctx, hits);
-    } else {
-        review_drawer::paint(view, ctx, hits, area);
+    match view.right_drawer.map(|d| d.kind) {
+        Some(DrawerKind::Format) => format_drawer::paint_pixel(view, ctx, hits),
+        Some(DrawerKind::Selection) => selection_pane::paint_drawer(view, ctx, hits),
+        Some(DrawerKind::Transitions) => theme_prefs::paint_transitions_drawer(view, ctx, hits),
+        Some(DrawerKind::Animations) => theme_prefs::paint_animations_drawer(view, ctx, hits),
+        _ => review_drawer::paint(view, ctx, hits, area),
+    }
+}
+
+/// The text UI renderer of a drawer added in Milestone 2, if `kind` is one.
+type TextDrawer = fn(&mut ratatui::Frame<'_>, Rect, &StudioFrameView<'_>, &mut HitMap<StudioHit>);
+pub(super) fn text_drawer(kind: DrawerKind) -> Option<TextDrawer> {
+    match kind {
+        DrawerKind::Selection => Some(selection_pane::render_text),
+        DrawerKind::Transitions | DrawerKind::Animations => Some(theme_prefs::render_text_drawer),
+        _ => None,
     }
 }
 
@@ -1454,9 +2536,11 @@ impl Display {
         if app.no_color || protocol == ProtocolArg::Halfblock {
             app.text_ui = true;
             app.protocol = TerminalImageProtocol::Halfblock;
+            app.f6_locked = true;
             return;
         }
         if app.text_ui {
+            app.f6_locked = false;
             // The first F6 will probe the requested graphics protocol.
             app.protocol = match protocol {
                 ProtocolArg::Sixel => TerminalImageProtocol::Sixel,
@@ -1469,10 +2553,14 @@ impl Display {
             probe_terminal_graphics_caps_with_passthrough(protocol.to_preference());
         self.caps = caps;
         self.compositor.set_tmux_passthrough(passthrough);
+        app.f6_locked = caps.protocol == TerminalImageProtocol::Halfblock;
+        app.text_ui = app.f6_locked;
         app.protocol = caps.protocol;
-        app.text_ui = caps.protocol == TerminalImageProtocol::Halfblock;
         if app.text_ui {
             app.toasts.warn("No graphics reply. Using text view.");
+        } else {
+            app.ensure_system_fonts();
+            app.check_korean_font();
         }
     }
 
@@ -1491,14 +2579,28 @@ impl Display {
         damage: InputOutcome,
         out: &mut impl Write,
     ) -> Result<()> {
-        if area.is_empty() {
+        let slots = match damage {
+            InputOutcome::Base if app.dirty_slots.is_empty() => DirtySlots::ALL,
+            InputOutcome::Base | InputOutcome::Ignored => app.dirty_slots,
+            InputOutcome::NotesOnly => DirtySlots::NOTES,
+            InputOutcome::Overlay => DirtySlots::OVERLAY,
+        };
+        if area.is_empty() || slots.is_empty() {
+            app.dirty_slots = DirtySlots::NONE;
             return Ok(());
         }
         let proto = self.caps.protocol;
         if !app.text_ui && proto != TerminalImageProtocol::Halfblock {
-            if let Some(cursor) =
-                app.paint(&mut self.compositor, proto, self.caps.cell_px, area, damage)
-            {
+            let cell = self.caps.cell_px;
+            if let Some(cursor) = app.paint_internal(
+                &mut self.compositor,
+                proto,
+                cell,
+                area,
+                slots,
+                Some(3),
+                false,
+            ) {
                 self.compositor.emit(out, proto, &mut self.tracker, &[])?;
                 if let Some((x, y)) = cursor {
                     write!(out, "\x1b[{};{}H\x1b[?25h", y + 1, x + 1)?;
@@ -1529,9 +2631,102 @@ impl Display {
                 .as_mut()
                 .unwrap()
                 .try_draw(|frame| app.draw_text(frame).map_err(io::Error::other))?;
+        } else {
+            app.dirty_slots = DirtySlots::NONE;
         }
         Ok(())
     }
+}
+
+/// Draw one synchronized frame. Returns the damage left over and the next HUD tick.
+fn draw_frame(
+    app: &mut StudioApp,
+    display: &mut Display,
+    out: &mut impl Write,
+    area: Rect,
+    damage: InputOutcome,
+    pacer: &mut FramePacer,
+) -> Result<(InputOutcome, Option<Instant>)> {
+    let sync = SyncGuard::begin()?;
+    display.draw(app, area, damage, out)?;
+    out.flush()?;
+    sync.finish()?;
+    pacer.mark_rendered(Instant::now());
+    let damage = if app.dirty_slots.is_empty() {
+        InputOutcome::Ignored
+    } else {
+        InputOutcome::Base
+    };
+    let hud_due = app
+        .ui
+        .slideshow
+        .as_ref()
+        .filter(|s| s.presenter_hud)
+        .map(|s| s.started_at + Duration::from_secs(s.started_at.elapsed().as_secs() + 1));
+    Ok((damage, hud_due))
+}
+
+/// What decides hit geometry besides the layout, compared around each event.
+fn hit_shape(app: &StudioApp) -> impl PartialEq {
+    (
+        app.text_ui,
+        app.ui.active_popover,
+        std::mem::discriminant(&app.ui.edit_mode),
+        app.right_drawer.as_ref().map(|d| (d.kind, d.width)),
+        app.ui.find.rows(),
+        app.ui.slideshow.is_some(),
+        app.ui.compact_filmstrip_open,
+        app.ui.active_tab,
+        app.ui.view_mode,
+    )
+}
+
+/// When the loop must wake without input; None sleeps until the next event.
+pub(super) fn next_ui_deadline(
+    now: Instant,
+    app: &StudioApp,
+    frame: Option<Instant>,
+    resize_probe_due: Option<Instant>,
+) -> Option<Instant> {
+    let ms = Duration::from_millis;
+    // A Files drawer index running in the background is polled often.
+    let indexing = app.ui.files_indexing.then(|| now + ms(100));
+    let auditing = audit_drawer::is_pending(app).then(|| now + ms(50));
+    let show = app.ui.slideshow.as_ref();
+    let transition = show
+        .filter(|s| {
+            let dur = ms(s.transition_dur_ms.into());
+            s.transition_started
+                .is_some_and(|t| now.saturating_duration_since(t) < dur)
+        })
+        .map(|_| now + ms(16));
+    let advance = show
+        .filter(|s| !(s.blackout || s.whiteout || s.grid_open || s.help_open || s.timer_paused))
+        .and_then(|s| Some(s.slide_entered_at + ms(s.advance_ms?.into())));
+    // The presenter clock turns over on whole seconds of shown time.
+    let clock = show
+        .filter(|s| s.presenter_hud && !s.timer_paused)
+        .map(|s| {
+            let since = s.timer_resumed_at.unwrap_or(s.started_at);
+            let elapsed =
+                s.timer_accum_ms + now.saturating_duration_since(since).as_millis() as u64;
+            now + ms(1000 - elapsed % 1000)
+        });
+    [
+        frame,
+        resize_probe_due,
+        app.toasts.next_expiry(),
+        app.next_stamp_poll(),
+        indexing,
+        auditing,
+        transition,
+        show.and_then(|s| s.anim_due),
+        advance,
+        clock,
+    ]
+    .into_iter()
+    .flatten()
+    .min()
 }
 
 pub fn run_studio(
@@ -1562,9 +2757,13 @@ pub(crate) fn run_scoped(
         Some(path) => DeckSession::open(path)?,
         None => DeckSession::blank()?,
     };
-    let mut app = StudioApp::new(session, flags.ko, flags.text_ui);
+    // A text view scans the OS fonts only once it shapes a slide.
+    let mut app = StudioApp::new_with_fonts(session, flags.ko, flags.text_ui, StudioFonts::empty());
     app.scope = scope;
     app.read_only = read_only;
+    // Saved preferences stay out of `new`, so headless sessions ignore them.
+    theme_prefs::apply_to_app(&mut app, &theme_prefs::load());
+    app.ui.ko |= flags.ko;
     let mut guard = TerminalGuard::enter_with_options(TerminalOptions {
         mouse: false,
         focus_change: true,
@@ -1573,90 +2772,186 @@ pub(crate) fn run_scoped(
     })?;
     let mut display = Display::default();
     display.probe(&mut app, flags.protocol);
-    if app.ui.ko && !app.text_ui {
-        let fonts = &mut app.fonts.fonts;
-        let faces: Vec<_> = fonts.db().faces().map(|f| (f.id, f.weight)).collect();
-        if !faces.into_iter().any(|(id, w)| {
-            fonts
-                .get_font(id, w)
-                .is_some_and(|f| f.as_swash().charmap().map('가') != 0)
-        }) {
-            app.toasts
-                .warn("No Korean font found — install fonts-noto-cjk or press F6 for Text View");
+    let mut mouse_on = app.ui.mouse_capture;
+    guard.set_mouse_capture(mouse_on)?;
+    let (events, reader) = EventReader::spawn_channel()?;
+    let mut out = io::BufWriter::with_capacity(256 * 1024, io::stdout());
+    struct AuditGuard;
+    impl Drop for AuditGuard {
+        fn drop(&mut self) {
+            audit_drawer::set_async_mode(false);
+            audit_drawer::shutdown();
+            slideshow::clear_frames();
         }
     }
-    guard.set_mouse_capture(true)?;
-    let (events, reader) = EventReader::spawn_channel()?;
-    let mut out = io::BufWriter::new(io::stdout());
+    audit_drawer::set_async_mode(true);
+    let _audit_guard = AuditGuard;
     let result = (|| -> Result<()> {
         let (w, h) = terminal::size()?;
         let mut area = Rect::new(0, 0, w, h);
         let mut pacer = FramePacer::default();
         let mut damage = InputOutcome::Base;
         let mut hud_due = None;
+        let mut backlog = TermEventBacklog::new();
+        // A resize refreshes the cell size once the terminal settles.
+        let mut resize_probe_due: Option<Instant> = None;
+        // Later pointer events must hit the geometry an earlier event changed.
+        let mut force_draw_for_hits = false;
         while !app.quit {
             let now = Instant::now();
-            if app.toasts.tick(now) && app.ui.slideshow.is_none() {
+            if app.ui.mouse_capture != mouse_on {
+                mouse_on = app.ui.mouse_capture;
+                guard.set_mouse_capture(mouse_on)?;
+            }
+            if app.ui.slideshow.is_some() {
+                match slideshow::tick(&mut app, now) {
+                    slideshow::SlideshowOutcome::RedrawOverlay => {
+                        app.dirty_slots |= DirtySlots::OVERLAY;
+                        damage = damage.max(InputOutcome::Overlay);
+                    }
+                    slideshow::SlideshowOutcome::RedrawBase
+                    | slideshow::SlideshowOutcome::Exited => {
+                        app.mark_dirty(DirtySlots::ALL);
+                        damage = InputOutcome::Base;
+                    }
+                    _ => {}
+                }
+            }
+            let live = app.ui.slideshow.is_none();
+            if app.toasts.tick(now) && live {
+                app.mark_dirty(DirtySlots::STATUS);
+                damage = InputOutcome::Base;
+            }
+            if app.poll_external_change(now) && live {
+                app.mark_dirty(DirtySlots::TOP | DirtySlots::STATUS);
+                damage = InputOutcome::Base;
+            }
+            if review_drawer::poll_index_result(&mut app) && live {
+                app.mark_dirty(DirtySlots::RIGHT_DRAWER | DirtySlots::STATUS);
+                damage = InputOutcome::Base;
+            }
+            if app
+                .right_drawer
+                .as_ref()
+                .is_some_and(|d| d.kind == DrawerKind::Audit)
+            {
+                audit_drawer::request_async(&mut app);
+            }
+            if audit_drawer::poll_result(&app) && live {
+                app.mark_dirty(DirtySlots::RIGHT_DRAWER | DirtySlots::STATUS);
                 damage = InputOutcome::Base;
             }
             if hud_due.is_some_and(|due| now >= due) {
+                app.dirty_slots |= DirtySlots::OVERLAY;
                 damage = damage.max(InputOutcome::Overlay);
                 hud_due = None;
             }
-            let frame = if damage != InputOutcome::Ignored {
-                pacer.next_render_deadline(now)
-            } else {
-                None
-            };
-            if damage != InputOutcome::Ignored && frame.is_none() {
-                let sync = SyncGuard::begin()?;
-                display.draw(&mut app, area, damage, &mut out)?;
-                out.flush()?;
-                sync.finish()?;
-                pacer.mark_rendered(now);
-                damage = InputOutcome::Ignored;
-                hud_due = app
-                    .ui
-                    .slideshow
-                    .as_ref()
-                    .filter(|s| s.presenter_hud)
-                    .map(|s| {
-                        s.started_at + Duration::from_secs(s.started_at.elapsed().as_secs() + 1)
-                    });
-            }
-            let deadline = [frame, hud_due, app.toasts.next_expiry()]
-                .into_iter()
-                .flatten()
-                .min();
-            let ev = match deadline {
-                None => reader.recv()?,
-                Some(at) => match reader.recv_timeout(at.saturating_duration_since(Instant::now()))
-                {
-                    Ok(ev) => ev,
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(e) => return Err(e.into()),
-                },
-            };
-            let was_text = app.text_ui;
-            if let Event::Resize(w, h) = ev {
-                area = Rect::new(0, 0, w, h);
-                display.clear(&mut out)?;
-                if !was_text {
-                    refresh_cell_px_paused(Some(&events), &guard, || {
-                        refresh_cell_pixel_size_with_passthrough(
-                            &mut display.caps,
-                            display.compositor.tmux_passthrough(),
-                        )
-                    });
+            if resize_probe_due.take_if(|due| now >= *due).is_some() && !app.text_ui {
+                let before = display.caps.cell_px;
+                refresh_cell_px_paused(Some(&events), &guard, || {
+                    refresh_cell_pixel_size_with_passthrough(
+                        &mut display.caps,
+                        display.compositor.tmux_passthrough(),
+                    )
+                });
+                if display.caps.cell_px != before {
+                    display.clear(&mut out)?;
+                    app.mark_dirty(DirtySlots::ALL);
+                    damage = InputOutcome::Base;
                 }
             }
-            damage = damage.max(input::handle_event(&mut app, ev, area));
-            if was_text != app.text_ui {
-                display.clear(&mut out)?;
-                if !app.text_ui {
-                    refresh_cell_px_paused(Some(&events), &guard, || {
-                        display.probe(&mut app, flags.protocol)
-                    });
+            let needs_draw = damage != InputOutcome::Ignored || !app.dirty_slots.is_empty();
+            if needs_draw && (force_draw_for_hits || pacer.next_render_deadline(now).is_none()) {
+                (damage, hud_due) =
+                    draw_frame(&mut app, &mut display, &mut out, area, damage, &mut pacer)?;
+                force_draw_for_hits = false;
+            }
+            if backlog.is_empty() {
+                let now = Instant::now();
+                let frame = if damage != InputOutcome::Ignored || !app.dirty_slots.is_empty() {
+                    pacer.next_render_deadline(now)
+                } else {
+                    None
+                };
+                let deadline = next_ui_deadline(now, &app, frame, resize_probe_due)
+                    .into_iter()
+                    .chain(hud_due)
+                    .min();
+                let ev = match deadline {
+                    None => reader.recv()?,
+                    Some(at) => {
+                        match reader.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                            Ok(ev) => ev,
+                            Err(RecvTimeoutError::Timeout) => continue,
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                };
+                backlog.push_interactive(ev, app.is_drag_active());
+            }
+            let started = Instant::now();
+            for _ in 0..BATCH_EVENT_CAP {
+                let Ok(ev) = reader.try_recv() else { break };
+                backlog.push_interactive(ev, app.is_drag_active());
+                if started.elapsed() >= BATCH_TIME_CAP {
+                    break;
+                }
+            }
+            let batch = backlog.drain_batch_interactive(
+                BATCH_EVENT_CAP,
+                BATCH_TIME_CAP,
+                app.is_drag_active(),
+            );
+            for (i, ev) in batch.iter().enumerate() {
+                if let Event::Resize(w, h) = *ev {
+                    area = Rect::new(0, 0, w, h);
+                    display.clear(&mut out)?;
+                    resize_probe_due =
+                        (!app.text_ui).then(|| Instant::now() + Duration::from_millis(100));
+                }
+                let was_text = app.text_ui;
+                let shape = hit_shape(&app);
+                app.dirty_slots_recorded = false;
+                let outcome = input::handle_event(&mut app, ev.clone(), area);
+                if outcome != InputOutcome::Ignored {
+                    damage = damage.max(outcome);
+                    if !app.dirty_slots_recorded {
+                        match outcome {
+                            InputOutcome::Base => app.mark_dirty(DirtySlots::ALL),
+                            InputOutcome::NotesOnly => {
+                                app.mark_dirty_preserve_hits(DirtySlots::NOTES)
+                            }
+                            InputOutcome::Overlay => app.dirty_slots |= DirtySlots::OVERLAY,
+                            InputOutcome::Ignored => {}
+                        }
+                    }
+                }
+                if was_text != app.text_ui {
+                    display.clear(&mut out)?;
+                    resize_probe_due = None;
+                    if !app.text_ui {
+                        refresh_cell_px_paused(Some(&events), &guard, || {
+                            display.probe(&mut app, flags.protocol)
+                        });
+                    }
+                    app.mark_dirty(DirtySlots::ALL);
+                    damage = InputOutcome::Base;
+                }
+                let hits_changed = event_invalidates_hitmap(ev)
+                    || matches!(ev, Event::Mouse(m) if matches!(m.kind, MouseEventKind::Up(_)))
+                    || shape != hit_shape(&app);
+                if hits_changed {
+                    force_draw_for_hits = true;
+                    let more_mouse = batch[i + 1..].iter().any(|e| matches!(e, Event::Mouse(_)));
+                    let needs_draw = damage != InputOutcome::Ignored || !app.dirty_slots.is_empty();
+                    if !app.quit && more_mouse && needs_draw {
+                        (damage, hud_due) =
+                            draw_frame(&mut app, &mut display, &mut out, area, damage, &mut pacer)?;
+                        force_draw_for_hits = false;
+                    }
+                }
+                if app.quit {
+                    break;
                 }
             }
         }
@@ -1667,6 +2962,871 @@ pub(crate) fn run_scoped(
     guard.restore()?;
     cleanup?;
     result
+}
+
+const STAMP_POLL: Duration = Duration::from_secs(1);
+
+impl StudioApp {
+    /// Shift+Space: the Hangul IME only, never the UI language.
+    pub fn toggle_ime(&mut self) {
+        self.editor.flush();
+        self.ui.ime_hangul = !self.ui.ime_hangul;
+        self.editor.hangul = self.ui.ime_hangul;
+    }
+
+    /// Track the open file for the changed-on-disk badge and the recent list.
+    fn watch_source(&mut self) {
+        let path = self.session.path().map(Path::to_path_buf);
+        self.stamp_tracker = path.as_deref().map(FileStampTracker::from_path);
+        self.external_changed = false;
+        self.last_stamp_poll = Instant::now();
+        if let Some(path) = path {
+            self.recent.push(path);
+        }
+    }
+
+    /// Refresh the changed-on-disk badge at most once per [`STAMP_POLL`].
+    /// Returns true when the badge flipped. Saves never consult it.
+    pub(super) fn poll_external_change(&mut self, now: Instant) -> bool {
+        if now.saturating_duration_since(self.last_stamp_poll) < STAMP_POLL {
+            return false;
+        }
+        self.last_stamp_poll = now;
+        let changed = match (&self.stamp_tracker, self.session.path()) {
+            (Some(tracker), Some(path)) => tracker.changed(path),
+            _ => false,
+        };
+        std::mem::replace(&mut self.external_changed, changed) != changed
+    }
+
+    fn next_stamp_poll(&self) -> Option<Instant> {
+        self.stamp_tracker
+            .is_some()
+            .then_some(self.last_stamp_poll + STAMP_POLL)
+    }
+
+    fn reload_deck(&mut self) -> Result<()> {
+        let index = self.current_slide_index();
+        self.session.reload()?;
+        self.reset_session_caches();
+        self.deck_changed(Some(0));
+        let last = self.session.deck().slides().len().saturating_sub(1);
+        self.select_slide_by_index(index.min(last));
+        self.watch_source();
+        self.toasts.success(if self.ui.ko {
+            "다시 불러왔습니다"
+        } else {
+            "Reloaded from disk"
+        });
+        Ok(())
+    }
+
+    /// Derive the contextual ribbon tabs from the selection. A contextual tab
+    /// that no longer applies falls back to Home.
+    pub fn sync_focus_context(&mut self) {
+        let slide_id = self.ui.selected_slide_id;
+        let key = self.active_slide_key(slide_id);
+        let context = self.ui.selected_shape_id.and_then(|id| {
+            match self.active_slide.as_ref().filter(|c| c.key == key) {
+                Some(c) => shape_focus(&c.shapes, id),
+                None => shape_focus(&self.session.deck().shapes(slide_id).ok()?, id),
+            }
+        });
+        let context = match self.ui.view_mode {
+            ViewMode::SlideMaster => FocusContext::SlideMaster,
+            _ => context.unwrap_or(FocusContext::None),
+        };
+        self.ui.focus_context = context;
+        if self.ui.active_tab.is_contextual() && !context.tabs().contains(&self.ui.active_tab) {
+            self.ui.active_tab = RibbonTabId::Home;
+        }
+    }
+
+    fn active_slide_key(&self, slide_id: u32) -> (u64, u64, u64, u32) {
+        let revision = self.session.deck().package().revision();
+        (self.session_id, self.deck_epoch, revision, slide_id)
+    }
+
+    /// Parse the active slide's shapes, notes and comments once per revision.
+    pub(super) fn prepare_active_slide(&mut self) {
+        let Some(slide_id) = self.current_slide_id() else {
+            self.active_slide = None;
+            return;
+        };
+        let key = self.active_slide_key(slide_id);
+        let ids: Vec<u32> = canvas_edit::selection(self).into_iter().collect();
+        if let Some(c) = self.active_slide.as_mut().filter(|c| c.key == key) {
+            if c.sel_key != ids {
+                c.text_states = text_states_for(&c.shapes, &ids);
+                c.sel_key = ids;
+            }
+            return;
+        }
+        let deck = self.session.deck();
+        let shapes = deck.shapes(slide_id).unwrap_or_default();
+        let notes = deck
+            .notes(slide_id)
+            .ok()
+            .flatten()
+            .map_or_else(String::new, |n| plain(&n.body));
+        let comments = deck.comments(slide_id).unwrap_or_default();
+        let animations = deck.slide_animations(slide_id).unwrap_or_default();
+        let hidden_shapes = deck
+            .slides()
+            .iter()
+            .find(|s| s.slide_id == slide_id)
+            .map(|s| crate::render::hidden_shape_ids(deck, &s.part_path))
+            .unwrap_or_default();
+        self.active_slide = Some(ActiveSlideCache {
+            key,
+            text_states: text_states_for(&shapes, &ids),
+            shapes,
+            notes,
+            comments,
+            sel_key: ids,
+            animations,
+            hidden_shapes,
+        });
+    }
+
+    /// A pointer drag is under way, so moves must not be coalesced away.
+    pub(super) fn is_drag_active(&self) -> bool {
+        self.zoom_drag
+            || self.ui.filmstrip_drag.is_some()
+            || self.ui.drawer_drag.is_some()
+            || self.ui.notes_drag.is_some()
+            || self.manip.drag.is_some()
+            || self.ui.drag_reorder.as_ref().is_some_and(|d| d.is_active())
+    }
+
+    pub(super) fn open_dialog(&mut self, state: DialogState) {
+        self.drawer_focus = false;
+        self.ui.active_popover = None;
+        self.editor = Editor::new(self.ui.ime_hangul);
+        self.editor.caret = state.focused_len();
+        self.ui.edit_mode = EditMode::Dialog(Box::new(state));
+    }
+
+    /// Close or submit the open dialog. A failed submit reopens the form with the error.
+    pub(super) fn finish_dialog(&mut self, outcome: DialogOutcome) {
+        match outcome {
+            DialogOutcome::Cancel => {
+                self.pending_save = None;
+                self.pending_edits = None;
+                self.cancel_inline_edit();
+            }
+            DialogOutcome::Submit { secondary } => {
+                let EditMode::Dialog(state) =
+                    std::mem::replace(&mut self.ui.edit_mode, EditMode::Normal)
+                else {
+                    return;
+                };
+                let mut retry = state.clone();
+                if let Err(e) = self.submit_dialog(*state, secondary) {
+                    let msg = sanitize_terminal_inline(&e.to_string()).into_owned();
+                    if matches!(self.ui.edit_mode, EditMode::Normal) {
+                        retry.error = Some(msg);
+                        self.ui.edit_mode = EditMode::Dialog(retry);
+                    } else {
+                        self.toasts.error(msg);
+                    }
+                }
+            }
+            DialogOutcome::Ignored | DialogOutcome::Redraw => {}
+        }
+    }
+
+    fn submit_dialog(&mut self, state: DialogState, secondary: bool) -> Result<()> {
+        use DialogKind::*;
+        let label = state.title.clone();
+        let label = Some(label.as_str());
+        let slide_id = self.current_slide_id().context("No slide selected");
+        let text = |id: &str| Some(state.text(id).trim().to_owned()).filter(|s| !s.is_empty());
+        match state.kind {
+            SignatureMacroConsent if state.payload_tag == "unprotect" => {
+                let (edits, label) = self.pending_edits.take().context("Nothing to apply")?;
+                let opts = EditOptions {
+                    force_unprotect: true,
+                    ..Default::default()
+                };
+                let changed = self
+                    .session
+                    .apply_edits_labeled(&edits, &opts, label.as_deref())?;
+                self.edited(changed, None);
+            }
+            SaveOverwriteConsent | SignatureMacroConsent => {
+                let (path, mut opts) = self
+                    .pending_save
+                    .take()
+                    .unwrap_or((state.target_path.clone(), SaveOptions::default()));
+                match state.payload_tag.as_str() {
+                    "overwrite" => opts.allow_overwrite_target.clone_from(&path),
+                    "macros" => opts.allow_macro_loss = true,
+                    // A signed original stays intact: save a copy elsewhere.
+                    _ => {
+                        self.begin_input(EditMode::SaveAs, String::new());
+                        return Ok(());
+                    }
+                }
+                self.save_to(path, opts)?;
+            }
+            ShapeGeometry => {
+                let slide_id = slide_id?;
+                let shape_id = state.target_id.context("Select a shape")?;
+                let shape = selected_shape(self.session.deck().shapes(slide_id)?, shape_id)
+                    .context("Missing shape")?;
+                let mut xfrm = canvas_edit::transform(&shape).context("Missing shape bounds")?;
+                let emu = |id: &str, old: i64| {
+                    state
+                        .number(id)
+                        .map_or(old, |pt| (pt * 12700.).round() as i64)
+                };
+                xfrm.off_x = emu("x", xfrm.off_x);
+                xfrm.off_y = emu("y", xfrm.off_y);
+                xfrm.ext_cx = emu("w", xfrm.ext_cx).max(1);
+                xfrm.ext_cy = emu("h", xfrm.ext_cy).max(1);
+                if let Some(deg) = state.number("rot") {
+                    xfrm.rot_60k = (deg.rem_euclid(360.) * 60_000.).round() as i32 % 21_600_000;
+                }
+                let edit = PptxEdit::MoveResizeRotateShape {
+                    slide_id,
+                    shape_id,
+                    xfrm,
+                };
+                canvas_edit::apply(self, &[edit], [shape_id].into())?;
+            }
+            SlideSize => {
+                let inch = |id: &str| state.number(id).map(|v| (v * 914_400.).round() as i64);
+                let size = match state.selected("preset") {
+                    0 => bitefoundry_pptx::SlideSize {
+                        cx_emu: 12_192_000,
+                        cy_emu: 6_858_000,
+                        kind: None,
+                    },
+                    1 => bitefoundry_pptx::SlideSize {
+                        cx_emu: 9_144_000,
+                        cy_emu: 6_858_000,
+                        kind: Some("screen4x3".into()),
+                    },
+                    _ => bitefoundry_pptx::SlideSize {
+                        cx_emu: inch("w").context("Width")?,
+                        cy_emu: inch("h").context("Height")?,
+                        kind: None,
+                    },
+                };
+                self.apply_labeled_edits(&[PptxEdit::SetSlideSize(size)], label, None)?;
+            }
+            HeaderFooter => {
+                let spec = HeaderFooterSpec {
+                    sld_num: state.checked("number"),
+                    dt: state.checked("date"),
+                    ftr: state.checked("footer"),
+                    dt_text: text("date_text"),
+                    ftr_text: text("footer_text"),
+                    ..Default::default()
+                };
+                let slide_id = if secondary { None } else { Some(slide_id?) };
+                self.apply_labeled_edits(
+                    &[PptxEdit::SetHeaderFooter { slide_id, spec }],
+                    label,
+                    None,
+                )?;
+            }
+            DocProperties => {
+                let old = self.session.deck().core_properties()?.unwrap_or_default();
+                // Only changed fields, so an untouched empty field stays absent.
+                let pick = |id: &str, old: &Option<String>| {
+                    let value = state.text(id).trim();
+                    (value != old.as_deref().unwrap_or_default()).then(|| value.to_owned())
+                };
+                let props = CoreProperties {
+                    title: pick("title", &old.title),
+                    subject: pick("subject", &old.subject),
+                    creator: pick("creator", &old.creator),
+                    keywords: pick("keywords", &old.keywords),
+                    category: pick("category", &old.category),
+                    description: pick("description", &old.description),
+                    ..Default::default()
+                };
+                if props != CoreProperties::default() {
+                    self.apply_labeled_edits(&[PptxEdit::SetCoreProperties(props)], label, None)?;
+                }
+            }
+            Sanitize => {
+                let edit = PptxEdit::Sanitize {
+                    doc_props: state.checked("doc_props"),
+                    thumbnail: state.checked("thumbnail"),
+                    comments: state.checked("comments"),
+                    notes: state.checked("notes"),
+                    hidden_slides: state.checked("hidden_slides"),
+                };
+                self.apply_labeled_edits(&[edit], label, None)?;
+            }
+            SectionAdd | SectionRename | ShapeRename | MasterRename => {
+                selection_pane::submit_dialog(self, &state)?
+            }
+            MergeDeck | DiffDeck | SplitDeck | Preferences | ThemeVariant | AnimationEdit
+            | CustomShows => theme_prefs::submit_dialog(self, &state)?,
+            _ => popovers::apply_dialog(self, state, secondary)?,
+        }
+        Ok(())
+    }
+
+    fn build_dialog(&self, action: ActionId) -> Result<DialogState> {
+        use ActionId::*;
+        let ko = self.ui.ko;
+        let t = |en: &'static str, kr: &'static str| if ko { kr } else { en };
+        let title = action.label(ko);
+        let deck = self.session.deck();
+        let field = DialogField::checkbox;
+        let mut d = match action {
+            DocProperties => {
+                let p = deck.core_properties()?.unwrap_or_default();
+                let v = |s: &Option<String>| s.clone().unwrap_or_default();
+                DialogState::new(
+                    DialogKind::DocProperties,
+                    ko,
+                    title,
+                    vec![
+                        DialogField::text("title", t("Title", "제목"), v(&p.title)),
+                        DialogField::text("subject", t("Subject", "주제"), v(&p.subject)),
+                        DialogField::text("creator", t("Author", "작성자"), v(&p.creator)),
+                        DialogField::text("keywords", t("Keywords", "키워드"), v(&p.keywords)),
+                        DialogField::text("category", t("Category", "범주"), v(&p.category)),
+                        DialogField::multiline(
+                            "description",
+                            t("Comments", "설명"),
+                            v(&p.description),
+                        ),
+                    ],
+                )
+            }
+            SanitizeDeck => {
+                let mut d = DialogState::new(
+                    DialogKind::Sanitize,
+                    ko,
+                    title,
+                    vec![
+                        field("doc_props", t("Document properties", "문서 속성"), true),
+                        field("thumbnail", t("Thumbnail", "미리 보기 그림"), true),
+                        field("comments", t("Comments", "댓글"), true),
+                        field("notes", t("Speaker notes", "발표자 노트"), false),
+                        field("hidden_slides", t("Hidden slides", "숨긴 슬라이드"), false),
+                    ],
+                );
+                d.confirm_label = t("Remove", "제거").into();
+                d
+            }
+            SlideSize => {
+                let size = &deck.summary().slide_size;
+                let inch = |emu: i64| emu as f64 / 914_400.;
+                let preset = match (size.cx_emu, size.cy_emu) {
+                    (12_192_000, 6_858_000) => 0,
+                    (9_144_000, 6_858_000) => 1,
+                    _ => 2,
+                };
+                let range = (Some(1.), Some(56.));
+                DialogState::new(
+                    DialogKind::SlideSize,
+                    ko,
+                    title,
+                    vec![
+                        DialogField::choice(
+                            "preset",
+                            t("Size", "크기"),
+                            &[
+                                t("Widescreen 16:9", "와이드스크린 16:9"),
+                                t("Standard 4:3", "표준 4:3"),
+                                t("Custom", "사용자 지정"),
+                            ],
+                            preset,
+                        ),
+                        DialogField::number(
+                            "w",
+                            t("Width", "너비"),
+                            inch(size.cx_emu),
+                            range,
+                            0.1,
+                            "in",
+                        ),
+                        DialogField::number(
+                            "h",
+                            t("Height", "높이"),
+                            inch(size.cy_emu),
+                            range,
+                            0.1,
+                            "in",
+                        ),
+                    ],
+                )
+            }
+            HeaderFooter => {
+                let mut d = DialogState::new(
+                    DialogKind::HeaderFooter,
+                    ko,
+                    title,
+                    vec![
+                        field("number", t("Slide number", "슬라이드 번호"), true),
+                        field("date", t("Date", "날짜"), false),
+                        DialogField::text("date_text", t("Date text", "날짜 텍스트"), ""),
+                        field("footer", t("Footer", "바닥글"), false),
+                        DialogField::text("footer_text", t("Footer text", "바닥글 텍스트"), ""),
+                    ],
+                );
+                d.confirm_label = t("Apply", "적용").into();
+                d.secondary_label = Some(t("Apply to all", "모두 적용").into());
+                d
+            }
+            EditSizePos => {
+                let shape_id = self
+                    .ui
+                    .selected_shape_id
+                    .context(t("Select a shape", "도형을 선택하세요"))?;
+                let shape = selected_shape(deck.shapes(self.ui.selected_slide_id)?, shape_id)
+                    .context("Missing shape")?;
+                let x = canvas_edit::transform(&shape).context("Missing shape bounds")?;
+                let pt = |emu: i64| emu as f64 / 12700.;
+                let any = (None, None);
+                let size = (Some(0.01), None);
+                let mut d = DialogState::new(
+                    DialogKind::ShapeGeometry,
+                    ko,
+                    title,
+                    vec![
+                        DialogField::number("x", "X", pt(x.off_x), any, 1., "pt"),
+                        DialogField::number("y", "Y", pt(x.off_y), any, 1., "pt"),
+                        DialogField::number("w", t("Width", "너비"), pt(x.ext_cx), size, 1., "pt"),
+                        DialogField::number("h", t("Height", "높이"), pt(x.ext_cy), size, 1., "pt"),
+                        DialogField::number(
+                            "rot",
+                            t("Rotation", "회전"),
+                            f64::from(x.rot_60k) / 60_000.,
+                            (Some(0.), Some(360.)),
+                            15.,
+                            "°",
+                        ),
+                    ],
+                );
+                d.target_id = Some(shape_id);
+                d
+            }
+            _ => anyhow::bail!("No dialog for {action:?}"),
+        };
+        d.ko = ko;
+        Ok(d)
+    }
+
+    /// Folder for file pickers and indexing: the last used one, else the deck's.
+    fn browse_dir(&self) -> PathBuf {
+        self.ui
+            .files_dir
+            .clone()
+            .or_else(|| {
+                self.session
+                    .path()
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf)
+            })
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default()
+    }
+
+    /// Save in place (`None`) or to `path`. An overwrite, macro loss or signed
+    /// original stops at a question instead of failing.
+    fn save_to(&mut self, path: Option<PathBuf>, opts: SaveOptions) -> Result<()> {
+        anyhow::ensure!(!self.read_only, "writes disabled by --read-only");
+        let result = match &path {
+            Some(p) => self.session.save_as(p, opts.clone()),
+            None => self.session.save(opts.clone()),
+        };
+        let ko = self.ui.ko;
+        let t = |en: &'static str, kr: &'static str| if ko { kr } else { en };
+        let (kind, tag, [title, message, confirm]) = match result {
+            Ok(()) => {
+                self.saved();
+                return Ok(());
+            }
+            Err(OpsError::Conflict(m)) if m == "output already exists" && path.is_some() => (
+                DialogKind::SaveOverwriteConsent,
+                "overwrite",
+                [
+                    t("Replace file?", "파일 바꾸기"),
+                    t(
+                        "{name} already exists. Replace it?",
+                        "{name} 파일이 이미 있습니다. 바꿀까요?",
+                    ),
+                    t("Replace", "바꾸기"),
+                ],
+            ),
+            Err(OpsError::Forbidden(m)) if m == PptxError::MacroLossRequiresConsent.to_string() => {
+                (
+                    DialogKind::SignatureMacroConsent,
+                    "macros",
+                    [
+                        t("Macros will be removed", "매크로 제거"),
+                        t(
+                            "A .pptx file cannot keep this deck's macros. Save without them?",
+                            "pptx 파일에는 매크로를 저장할 수 없습니다. 매크로 없이 저장할까요?",
+                        ),
+                        t("Save without macros", "매크로 없이 저장"),
+                    ],
+                )
+            }
+            Err(OpsError::Forbidden(m)) if m == PptxError::SignedOriginalOverwrite.to_string() => (
+                DialogKind::SignatureMacroConsent,
+                "signed",
+                [
+                    t("Digitally signed", "디지털 서명됨"),
+                    t(
+                        "Saving over the signed original would break its signature. Save a copy?",
+                        "서명된 원본에 저장하면 서명이 깨집니다. 사본으로 저장할까요?",
+                    ),
+                    t("Save a copy", "사본으로 저장"),
+                ],
+            ),
+            Err(e) => return Err(e.into()),
+        };
+        let name = path
+            .as_deref()
+            .or(self.session.path())
+            .and_then(Path::file_name)
+            .map(|n| sanitize_terminal_inline(&n.to_string_lossy()).into_owned())
+            .unwrap_or_default();
+        let message = message.replace("{name}", &name);
+        let mut dialog = DialogState::confirm(kind, ko, title, message, confirm);
+        dialog.payload_tag = tag.into();
+        dialog.target_path.clone_from(&path);
+        self.pending_save = Some((path, opts));
+        self.open_dialog(dialog);
+        Ok(())
+    }
+
+    /// Index the Files drawer's folder for search. Under --read-only the index is never opened.
+    pub(super) fn index_files(&mut self) {
+        let ko = self.ui.ko;
+        if self.read_only {
+            self.toasts.info(if ko {
+                "읽기 전용 모드에서는 색인하지 않습니다"
+            } else {
+                "Read-only: indexing is off"
+            });
+            return;
+        }
+        let root = self.browse_dir();
+        let result = crate::index::open_index_rw(&crate::index::default_db_path())
+            .and_then(|mut db| crate::index::index_root(&mut db, &root));
+        match result {
+            Ok(stats) => {
+                self.toasts.success(if ko {
+                    format!("색인: 추가 {} · 갱신 {}", stats.added, stats.updated)
+                } else {
+                    format!("Indexed: {} added · {} updated", stats.added, stats.updated)
+                });
+                review_drawer::populate_files(self);
+            }
+            Err(e) => self.toasts.error(e.to_string()),
+        }
+    }
+
+    /// Recompute the find matches in shape text and notes. ASCII case folding
+    /// keeps byte offsets valid for the source text.
+    pub(super) fn find_refresh(&mut self) {
+        if self.ui.find.query.is_empty() {
+            self.ui.find.matches.clear();
+            self.ui.find.current = 0;
+            return;
+        }
+        let deck = self.session.deck();
+        let key = (self.session_id, self.deck_epoch, deck.package().revision());
+        if self.find_corpus.as_ref().is_none_or(|c| c.key != key) {
+            let mut entries = vec![];
+            for slide in deck.slides() {
+                let shapes = deck.shapes(slide.slide_id).unwrap_or_default();
+                let texts = shapes.into_iter().filter_map(|s| match s.kind {
+                    ShapeKind::Shape { text: Some(t), .. } => {
+                        Some((Some(s.id), "shape", plain(&t)))
+                    }
+                    _ => None,
+                });
+                let notes = deck.notes(slide.slide_id).ok().flatten();
+                let notes = notes.map(|n| (None, "notes", plain(&n.body)));
+                for (shape_id, kind, text) in texts.chain(notes) {
+                    let lower = text.to_ascii_lowercase();
+                    entries.push((slide.slide_id, slide.index, shape_id, kind, text, lower));
+                }
+            }
+            self.find_corpus = Some(FindCorpus { key, entries });
+        }
+        let find = &self.ui.find;
+        let needle = if find.case_sensitive {
+            find.query.clone()
+        } else {
+            find.query.to_ascii_lowercase()
+        };
+        let mut matches = vec![];
+        let entries = self.find_corpus.as_ref().map_or(&[][..], |c| &c.entries);
+        for (slide_id, slide_index, shape_id, kind, text, lower) in entries {
+            let hay = if find.case_sensitive { text } else { lower };
+            for (start, _) in hay.match_indices(&needle) {
+                let end = start + needle.len();
+                let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+                if find.whole_word
+                    && (word(text[..start].chars().next_back()) || word(text[end..].chars().next()))
+                {
+                    continue;
+                }
+                let from = text[..start]
+                    .char_indices()
+                    .rev()
+                    .nth(19)
+                    .map_or(0, |(i, _)| i);
+                let to = text[end..]
+                    .char_indices()
+                    .nth(20)
+                    .map_or(text.len(), |(i, _)| end + i);
+                matches.push(FindMatch {
+                    slide_id: *slide_id,
+                    slide_index: *slide_index,
+                    shape_id: *shape_id,
+                    source_kind: (*kind).into(),
+                    start_byte: start,
+                    end_byte: end,
+                    snippet: text[from..to].replace('\n', " "),
+                });
+            }
+        }
+        let find = &mut self.ui.find;
+        find.current = find.current.min(matches.len().saturating_sub(1));
+        find.matches = matches;
+    }
+
+    /// Move to the match `delta` steps away and show it. Zero shows the current one.
+    pub(super) fn find_step(&mut self, delta: isize) {
+        let n = self.ui.find.matches.len();
+        if n == 0 {
+            return;
+        }
+        let current = (self.ui.find.current as isize + delta).rem_euclid(n as isize) as usize;
+        self.ui.find.current = current;
+        let m = self.ui.find.matches[current].clone();
+        if self.current_slide_id() != Some(m.slide_id) {
+            self.select_slide(m.slide_id);
+        }
+        if let Some(id) = m.shape_id {
+            canvas_edit::select(self, [id]);
+        }
+    }
+
+    pub(super) fn find_replace_all(&mut self) -> Result<()> {
+        let find = &self.ui.find;
+        anyhow::ensure!(!find.query.is_empty(), "Enter text to find");
+        let edit = PptxEdit::ReplaceText {
+            find: find.query.clone(),
+            replace: find.replace.clone(),
+        };
+        let label = ActionId::ReplaceText.label(self.ui.ko);
+        if self.apply_labeled_edits(&[edit], Some(label), None)? {
+            self.toasts.success(label);
+        }
+        self.find_refresh();
+        Ok(())
+    }
+
+    /// One row per find bar line: the label, the text, and whether it has focus.
+    fn find_rows(find: &FindReplaceState, ko: bool) -> Vec<(String, &str, bool)> {
+        let mut rows = vec![(
+            ActionId::FindText.label(ko).to_owned(),
+            find.query.as_str(),
+            find.focused && !find.focus_replace,
+        )];
+        if find.replace_open {
+            rows.push((
+                ActionId::ReplaceText.label(ko).into(),
+                &find.replace,
+                find.focused && find.focus_replace,
+            ));
+        }
+        rows
+    }
+}
+
+/// The map a repainted layer records into: scratch while the live hit map is kept.
+fn hit_target<'a>(
+    keep: bool,
+    scratch: &'a mut HitMap<StudioHit>,
+    layer: &'a mut HitMap<StudioHit>,
+) -> &'a mut HitMap<StudioHit> {
+    let map = if keep { scratch } else { layer };
+    map.clear();
+    map
+}
+
+/// Divider columns sit over the pane edges, so they win the hit test there.
+fn push_divider_hits(layout: &StudioLayout, hits: &mut HitMap<StudioHit>) {
+    if let Some(x) = layout.filmstrip_divider_x {
+        let left = layout.left;
+        hits.push(
+            Rect::new(x, left.y, 1, left.height),
+            StudioHit::FilmstripDivider,
+        );
+    }
+    if let Some(x) = layout.right_drawer_divider_x {
+        let drawer = layout.right_drawer;
+        hits.push(
+            Rect::new(x, drawer.y, 1, drawer.height),
+            StudioHit::RightDrawerDivider,
+        );
+    }
+}
+
+/// The find bar on either backend: a labeled input per row and a close box.
+/// Returns the caret cell.
+fn paint_find_bar(
+    g: &mut impl dialogs::Surface,
+    view: &StudioFrameView<'_>,
+    hits: &mut HitMap<StudioHit>,
+) -> Option<(u16, u16)> {
+    use dialogs::Role;
+    let area = view.layout.find_bar;
+    g.fill(area, Role::Bar);
+    let rows = StudioApp::find_rows(&view.ui.find, view.ui.ko);
+    let mut cursor = None;
+    for (i, (mut row, (label, value, focused))) in area.rows().zip(rows).enumerate() {
+        let input = if i == 0 {
+            StudioHit::FindInput
+        } else {
+            StudioHit::ReplaceInput
+        };
+        hits.push(row, input);
+        let lead = dialogs::take_left(&mut row, label.width() as u16 + 2);
+        let margin = ratatui::layout::Margin::new(1, 0);
+        g.text(
+            lead.inner(margin),
+            &label,
+            Role::Label {
+                focused,
+                error: false,
+            },
+        );
+        if i == 0 {
+            let take = |row: &mut Rect, label: &str| -> Option<Rect> {
+                let w = label.width() as u16;
+                (row.width > w + 6).then(|| {
+                    row.width -= w;
+                    Rect::new(row.right(), row.y, w, 1)
+                })
+            };
+            let label_role = |active| Role::Label {
+                focused: active,
+                error: false,
+            };
+            if let Some(close) = take(&mut row, " × ") {
+                g.text(close, " × ", label_role(false));
+                hits.push(close, StudioHit::FindClose);
+            }
+            for (text, hit, active) in [
+                (" ▼ ", StudioHit::FindNext, false),
+                (" ▲ ", StudioHit::FindPrev, false),
+                (" \\b ", StudioHit::FindToggleWord, view.ui.find.whole_word),
+                (
+                    " Aa ",
+                    StudioHit::FindToggleCase,
+                    view.ui.find.case_sensitive,
+                ),
+            ] {
+                if let Some(btn) = take(&mut row, text) {
+                    g.text(btn, text, label_role(active));
+                    hits.push(btn, hit);
+                }
+            }
+            if !view.ui.find.query.is_empty() {
+                let total = view.ui.find.matches.len();
+                let cur = if total == 0 {
+                    0
+                } else {
+                    view.ui.find.current.min(total - 1) + 1
+                };
+                let count = format!(" {cur}/{total} ");
+                if let Some(r) = take(&mut row, &count) {
+                    g.text(r, &count, label_role(false));
+                }
+            }
+        } else {
+            let (one, all) = if view.ui.ko {
+                (" 바꾸기 ", " 모두 ")
+            } else {
+                (" Replace ", " All ")
+            };
+            for (text, hit) in [
+                (all, StudioHit::FindReplaceAll),
+                (one, StudioHit::FindReplaceOne),
+            ] {
+                let w = text.width() as u16;
+                if row.width > w + 6 {
+                    row.width -= w;
+                    let btn = Rect::new(row.right(), row.y, w, 1);
+                    g.text(
+                        btn,
+                        text,
+                        Role::Label {
+                            focused: false,
+                            error: false,
+                        },
+                    );
+                    hits.push(btn, hit);
+                }
+            }
+        }
+        g.fill(row, Role::Value { focused });
+        cursor =
+            dialogs::edit_line(g, view.editor, row.inner(margin), value, "", focused).or(cursor);
+    }
+    cursor
+}
+
+/// Bold, italic and underline across the text runs of the shapes in `ids`.
+fn text_states_for(shapes: &[ShapeNode], ids: &[u32]) -> [TriState; 3] {
+    if ids.is_empty() {
+        return Default::default();
+    }
+    let styles: Vec<&TextStyle> = shapes
+        .iter()
+        .filter(|s| ids.contains(&s.id))
+        .filter_map(|s| match &s.kind {
+            ShapeKind::Shape { text: Some(t), .. } => Some(t),
+            _ => None,
+        })
+        .flat_map(|t| &t.paragraphs)
+        .flat_map(|p| &p.runs)
+        .map(|r| &r.style)
+        .collect();
+    [
+        TriState::from_values(styles.iter().map(|s| s.bold == Some(true))),
+        TriState::from_values(styles.iter().map(|s| s.italic == Some(true))),
+        TriState::from_values(
+            styles
+                .iter()
+                .map(|s| s.underline.as_deref().is_some_and(|u| u != "none")),
+        ),
+    ]
+}
+
+/// The contextual ribbon for shape `id`, searched through groups like [`selected_shape`].
+fn shape_focus(shapes: &[ShapeNode], id: u32) -> Option<FocusContext> {
+    shapes.iter().find_map(|s| {
+        if s.id == id {
+            Some(match &s.kind {
+                ShapeKind::GraphicFrame(GraphicFrameKind::Table(_)) => FocusContext::Table,
+                ShapeKind::GraphicFrame(GraphicFrameKind::Chart(_)) => FocusContext::Chart,
+                ShapeKind::Picture { .. } => FocusContext::Picture,
+                _ => FocusContext::Shape,
+            })
+        } else if let ShapeKind::Group { children, .. } = &s.kind {
+            shape_focus(children, id)
+        } else {
+            None
+        }
+    })
 }
 
 fn selected_shape(shapes: Vec<ShapeNode>, id: u32) -> Option<ShapeNode> {
@@ -1759,6 +3919,8 @@ fn add_shape(slide_id: u32, xfrm: Transform2D, action: ActionId, text: TextBody)
         raw_xfrm: Some(xfrm),
         effective_xfrm: None,
         xml_span: Default::default(),
+        style: None,
+        locks: Default::default(),
         kind: ShapeKind::Shape {
             geom: Some(ShapeGeom::Preset {
                 name: preset.into(),
@@ -1770,7 +3932,7 @@ fn add_shape(slide_id: u32, xfrm: Transform2D, action: ActionId, text: TextBody)
                 accent()
             },
             line: None,
-            shadow: None,
+            effects: Default::default(),
             text: Some(Box::new(text)),
         },
     };
@@ -1803,33 +3965,10 @@ impl StudioApp {
                     bytes,
                     xfrm,
                     alt_desc: None,
-                }
-            }
-            InsertChart => {
-                let series = vec![ChartSeriesData {
-                    name: if self.ui.ko { "매출" } else { "Sales" }.into(),
-                    categories: ["Q1", "Q2", "Q3", "Q4"].map(String::from).into(),
-                    values: [3., 5., 4., 7.].map(Some).into(),
-                    x_values: vec![],
-                    color: None,
-                }];
-                let workbook_bytes = Some(crate::ops::chart_workbook(
-                    deck,
-                    None,
-                    ChartKind::Col,
-                    &series,
-                )?);
-                PptxEdit::UpsertChart {
-                    slide_id,
-                    shape_id: None,
-                    xfrm: Some(xfrm),
-                    payload: ChartEditPayload {
-                        kind: Some(ChartKind::Col),
-                        grouping: Some(ChartGrouping::Clustered),
-                        series: Some(series),
-                        workbook_bytes,
-                        ..Default::default()
-                    },
+                    svg_bytes: None,
+                    alt_title: None,
+                    crop: None,
+                    effects: Default::default(),
                 }
             }
             InsertConnector => {
@@ -1875,31 +4014,9 @@ impl StudioApp {
                         ..Default::default()
                     };
                 }
-                PptxEdit::AddConnector {
-                    slide_id,
-                    shape: Box::new(ShapeNode {
-                        id: 0,
-                        name: action.label(self.ui.ko).into(),
-                        alt_title: None,
-                        alt_desc: None,
-                        placeholder: None,
-                        raw_xfrm: Some(line),
-                        effective_xfrm: None,
-                        xml_span: Default::default(),
-                        kind: ShapeKind::Connector {
-                            geom: None,
-                            line: Some(Box::new(LineSpec {
-                                fill: accent(),
-                                width_emu: Some(25400),
-                                ..Default::default()
-                            })),
-                            start_cxn,
-                            end_cxn,
-                        },
-                    }),
-                }
+                let name = action.label(self.ui.ko).into();
+                add_connector(slide_id, name, line, None, (start_cxn, end_cxn))
             }
-            InsertTable => insert_table(slide_id, xfrm),
             InsertTextBox => add_shape(slide_id, xfrm, action, text_body("", false)),
             _ => add_shape(slide_id, xfrm, action, canvas_edit::rounded_text()),
         };
@@ -1917,34 +4034,179 @@ impl StudioApp {
         }
         Ok(())
     }
+
+    /// Insert shape gallery preset `preset` at a free spot and select it.
+    /// Line presets become connectors.
+    fn insert_preset(&mut self, preset: &'static str) -> Result<()> {
+        let item = popovers::SHAPE_GALLERY.iter().find(|i| i.preset == preset);
+        let name = item.map_or(preset, |i| if self.ui.ko { i.label_ko } else { i.label_en });
+        let deck = self.session.deck();
+        let slide_id = self.current_slide_id().context("No slide selected")?;
+        let size = &deck.summary().slide_size;
+        let bounds = placement(size, ActionId::InsertRect);
+        let xfrm = canvas_edit::free_placement(
+            &deck.shapes(slide_id)?,
+            size,
+            bounds.ext_cx,
+            bounds.ext_cy,
+        );
+        let geom = Some(ShapeGeom::Preset {
+            name: preset.into(),
+            av_lst: vec![],
+        });
+        let edit = if item.is_some_and(|i| i.is_connector) {
+            add_connector(slide_id, name.into(), xfrm, geom, (None, None))
+        } else {
+            let mut edit = add_shape(
+                slide_id,
+                xfrm,
+                ActionId::InsertRect,
+                canvas_edit::rounded_text(),
+            );
+            if let PptxEdit::AddShape { shape, .. } = &mut edit {
+                shape.name = name.into();
+                if let ShapeKind::Shape { geom: g, .. } = &mut shape.kind {
+                    *g = geom;
+                }
+            }
+            edit
+        };
+        self.apply_deck_edits(&[edit], None)?;
+        let id = self
+            .session
+            .deck()
+            .shapes(slide_id)?
+            .last()
+            .context("Missing inserted shape")?
+            .id;
+        canvas_edit::select(self, [id]);
+        Ok(())
+    }
+
+    /// Table Layout commands on the cell or cell range being edited: rows and
+    /// columns go in after it or are deleted, merges cover the range.
+    fn table_command(&mut self, action: ActionId) -> Result<()> {
+        use bitefoundry_pptx::tables;
+        use ActionId::*;
+        let (cell, range) = (self.ui.table_cell, self.ui.table_selection);
+        if self.manip.text_draft.is_some() {
+            canvas_edit::finish_text(self, true)?;
+        }
+        let slide_id = self.ui.selected_slide_id;
+        let id = self
+            .ui
+            .selected_shape_id
+            .or(cell.map(|c| c.0))
+            .context("Select a table")?;
+        let shape = selected_shape(self.session.deck().shapes(slide_id)?, id);
+        let Some(ShapeKind::GraphicFrame(GraphicFrameKind::Table(mut table))) =
+            shape.map(|s| s.kind)
+        else {
+            anyhow::bail!("Select a table")
+        };
+        let (a, b) = match (range, cell) {
+            (Some((t, a, b)), _) if t == id => (a, b),
+            (_, Some((t, r, c))) if t == id => ((r, c), (r, c)),
+            _ => ((0, 0), (0, 0)),
+        };
+        let (r0, r1) = (a.0.min(b.0), a.0.max(b.0));
+        let (c0, c1) = (a.1.min(b.1), a.1.max(b.1));
+        let height = table.rows.get(r1).map_or(370_840, |r| r.height_emu);
+        let width = table.cols_emu.get(c1).copied().unwrap_or(914_400);
+        match action {
+            TableInsertRow => tables::insert_row(&mut table, r1 + 1, height)?,
+            TableInsertCol => tables::insert_col(&mut table, c1 + 1, width)?,
+            TableDeleteRow => {
+                anyhow::ensure!(r1 - r0 + 1 < table.rows.len(), "A table keeps one row");
+                for r in (r0..=r1).rev() {
+                    tables::delete_row(&mut table, r)?;
+                }
+            }
+            TableDeleteCol => {
+                anyhow::ensure!(
+                    c1 - c0 + 1 < table.cols_emu.len(),
+                    "A table keeps one column"
+                );
+                for c in (c0..=c1).rev() {
+                    tables::delete_col(&mut table, c)?;
+                }
+            }
+            TableMergeCells => tables::merge_cells(&mut table, r0, c0, r1 - r0 + 1, c1 - c0 + 1)?,
+            _ => tables::unmerge_cells(&mut table, r0, c0)?,
+        }
+        let last = (table.rows.len() - 1, table.cols_emu.len() - 1);
+        let edit = PptxEdit::SetTable {
+            slide_id,
+            shape_id: Some(id),
+            xfrm: None,
+            table,
+        };
+        canvas_edit::apply(self, &[edit], [id].into())?;
+        self.ui.table_selection = None;
+        self.ui.table_cell = cell.map(|(t, r, c)| (t, r.min(last.0), c.min(last.1)));
+        Ok(())
+    }
 }
 
-fn insert_table(slide_id: u32, xfrm: Transform2D) -> PptxEdit {
-    let rows = (0..3)
-        .map(|row| {
-            let fill = solid(match row {
-                0 => [181, 206, 244],
-                1 => [230, 238, 248],
-                _ => [211, 225, 244],
-            });
-            let cell = TableCell {
-                grid_span: 1,
-                row_span: 1,
-                h_merge: false,
-                v_merge: false,
-                text: text_body("", false),
-                fill,
-                borders: Default::default(),
-            };
-            TableRow {
-                height_emu: xfrm.ext_cy / 3,
-                cells: vec![cell; 3],
-            }
+/// A connector end glued to (shape id, connection site).
+type Glue = Option<(u32, u32)>;
+
+/// A connector named `name` over `line`, glued to the given shape sites.
+fn add_connector(
+    slide_id: u32,
+    name: String,
+    line: Transform2D,
+    geom: Option<ShapeGeom>,
+    (start_cxn, end_cxn): (Glue, Glue),
+) -> PptxEdit {
+    PptxEdit::AddConnector {
+        slide_id,
+        shape: Box::new(ShapeNode {
+            id: 0,
+            name,
+            alt_title: None,
+            alt_desc: None,
+            placeholder: None,
+            raw_xfrm: Some(line),
+            effective_xfrm: None,
+            xml_span: Default::default(),
+            style: None,
+            locks: Default::default(),
+            kind: ShapeKind::Connector {
+                geom,
+                line: Some(Box::new(LineSpec {
+                    fill: accent(),
+                    width_emu: Some(25400),
+                    ..Default::default()
+                })),
+                start_cxn,
+                end_cxn,
+            },
+        }),
+    }
+}
+
+fn insert_table(slide_id: u32, xfrm: Transform2D, (rows, cols): (usize, usize)) -> PptxEdit {
+    let (n, cols) = (rows.max(1), cols.max(1));
+    let cell = TableCell {
+        grid_span: 1,
+        row_span: 1,
+        h_merge: false,
+        v_merge: false,
+        text: text_body("", false),
+        fill: FillSpec::Inherit,
+        borders: Default::default(),
+        ..Default::default()
+    };
+    let rows = (0..n)
+        .map(|_| TableRow {
+            height_emu: xfrm.ext_cy / n as i64,
+            cells: vec![cell.clone(); cols],
         })
         .collect();
     let table = TableData {
         rows,
-        cols_emu: vec![xfrm.ext_cx / 3; 3],
+        cols_emu: vec![xfrm.ext_cx / cols as i64; cols],
         first_row: true,
         ..Default::default()
     };
@@ -2226,13 +4488,7 @@ mod tests {
             app.draft.push('!');
             app.commit_inline_edit();
         }
-        for action in [
-            InsertTextBox,
-            InsertRect,
-            InsertRoundRect,
-            InsertEllipse,
-            InsertTable,
-        ] {
+        for action in [InsertTextBox, InsertRect, InsertRoundRect, InsertEllipse] {
             app.perform_action(action);
             if action == InsertTextBox {
                 app.draft = "caption".into();
@@ -2244,6 +4500,7 @@ mod tests {
                 app.toasts.current()
             );
         }
+        popovers::table_grid_insert(&mut app, 3, 3)?;
         assert_eq!(app.session.deck().shapes(id)?.len(), 7);
         assert_eq!(app.session.deck().tables(id)?[0].1.rows.len(), 3);
         let layout = app.frame_view().active_layout_name;
@@ -2310,11 +4567,15 @@ mod tests {
         let existing = dir.path().join("existing.pptx");
         std::fs::write(&existing, b"original")?;
         app.draft = existing.display().to_string();
+        // An existing target asks first and stays untouched until confirmed.
         assert!(!app.commit_active_edit());
         assert_eq!(std::fs::read(&existing)?, b"original");
-        assert_eq!(app.draft, existing.display().to_string());
-        assert!(matches!(app.ui.edit_mode, EditMode::SaveAs));
-        app.cancel_inline_edit();
+        assert!(matches!(
+            &app.ui.edit_mode,
+            EditMode::Dialog(d) if d.kind == dialogs::DialogKind::SaveOverwriteConsent
+        ));
+        app.finish_dialog(DialogOutcome::Cancel);
+        assert_eq!(std::fs::read(&existing)?, b"original");
         app.perform_action(Quit);
         assert!(!app.quit);
         app.confirm_action(true);
@@ -2329,6 +4590,11 @@ mod tests {
         let mut app = StudioApp::blank(true, true)?;
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24))?;
         terminal.draw(|frame| app.draw_text(frame).unwrap())?;
+        let view = app.frame_view();
+        // Normal text view defers building SlideScene (and scanning OS fonts) until needed.
+        assert!(view.scene.is_none());
+        assert!(!app.fonts.is_system_loaded());
+        app.ensure_scene(app.ui.selected_slide_id)?;
         let view = app.frame_view();
         assert_eq!(view.scene.unwrap().slide_id, app.ui.selected_slide_id);
         assert!(!view.can_undo && !view.can_redo);
@@ -2402,12 +4668,13 @@ mod tests {
         let mut app = StudioApp::blank(false, false)?;
         app.perform_action(ToggleLang);
         app.perform_action(ToggleTheme);
-        assert!(app.editor.hangul && app.frame_view().styles.tokens().is_light);
+        // F8 switches the UI language only. Shift+Space owns the IME.
+        assert!(app.ui.ko && !app.editor.hangul && app.frame_view().styles.tokens().is_light);
         app.perform_action(OpenPalette);
         let EditMode::Palette(palette) = &app.ui.edit_mode else {
             panic!("palette expected")
         };
-        assert_eq!(palette.entries.len(), 86);
+        assert_eq!(palette.entries.len(), 175);
         assert_eq!(palette.entries.len(), actions::ACTIONS.len());
         for (index, a) in actions::ACTIONS.iter().enumerate() {
             assert_eq!(a.id as usize, index);
@@ -2438,6 +4705,444 @@ mod tests {
         app.exit_slideshow();
         app.perform_action(OpenHelp);
         assert!(matches!(app.ui.edit_mode, EditMode::Help));
+        Ok(())
+    }
+
+    #[test]
+    fn fonts_load_lazily_and_f6_lock_follows_the_probe() -> Result<()> {
+        let mut fonts = StudioFonts::empty();
+        assert!(!fonts.is_system_loaded() && fonts.font_gen() == 0);
+        assert!(fonts.ensure_system_loaded());
+        assert!(fonts.is_system_loaded() && fonts.font_gen() == 1);
+        assert!(!fonts.ensure_system_loaded() && fonts.font_gen() == 1);
+        let mut app =
+            StudioApp::new_with_fonts(DeckSession::blank()?, true, false, StudioFonts::empty());
+        Display::default().probe(&mut app, ProtocolArg::Halfblock);
+        app.check_korean_font();
+        assert!(app.text_ui && app.f6_locked && !app.fonts.is_system_loaded());
+        assert!(app.toasts.current().is_none());
+        app.perform_action(ToggleTextUi);
+        assert!(app.text_ui);
+        let mut app = StudioApp::blank(false, true)?;
+        assert!(!app.fonts.is_system_loaded() && !app.f6_locked);
+        app.perform_action(ToggleTextUi);
+        assert!(!app.text_ui);
+        Ok(())
+    }
+
+    #[test]
+    fn slide_epochs_bump_only_the_edited_slide() -> Result<()> {
+        let mut app = StudioApp::blank(false, true)?;
+        app.perform_action(NewSlide);
+        let [a, b] = [0, 1].map(|i| app.session.deck().slides()[i].slide_id);
+        let (base, media, font) = (app.slide_epoch_base, app.media_epoch, app.font_part_epoch);
+        let hide = PptxEdit::SetSlideHidden {
+            slide_id: a,
+            hidden: true,
+        };
+        app.apply_deck_edits(&[hide], None)?;
+        let edited = app.frame_view().slide_epoch(a);
+        assert!(edited > base);
+        assert_eq!(app.frame_view().slide_epoch(b), base);
+        assert_eq!(
+            (app.slide_epoch_base, app.media_epoch, app.font_part_epoch),
+            (base, media, font)
+        );
+        app.perform_action(Undo);
+        let undone = app.frame_view().slide_epoch(a);
+        assert!(undone > edited && app.media_epoch == media);
+        app.perform_action(NewSlide);
+        assert!(app.slide_epoch_base > undone && app.media_epoch > media);
+        assert!(app.font_part_epoch > font, "presentation.xml changed");
+        assert_eq!(app.frame_view().slide_epoch(a), app.slide_epoch_base);
+        Ok(())
+    }
+
+    #[test]
+    fn reload_resets_session_caches() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let path = d.path().join("r.pptx");
+        DeckSession::blank()?.save_as(&path, SaveOptions::default())?;
+        let mut app = StudioApp::new(DeckSession::open(&path)?, false, true);
+        app.prepare_active_slide();
+        app.ui.find.query = "x".into();
+        app.find_refresh();
+        app.canvas_cache.pixmap = tiny_skia::Pixmap::new(1, 1);
+        let (session, media, base) = (app.session_id, app.media_epoch, app.slide_epoch_base);
+        assert!(app.active_slide.is_some() && app.find_corpus.is_some());
+        app.reload_deck()?;
+        assert!(app.session_id != session && app.media_epoch != media);
+        assert!(app.slide_epoch_base > base && app.canvas_cache.pixmap.is_none());
+        assert!(app.active_slide.is_none() && app.find_corpus.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn partial_paint_keeps_other_slots_hits_and_caret() -> Result<()> {
+        fn paint(
+            app: &mut StudioApp,
+            c: &mut StudioCompositor,
+            slots: DirtySlots,
+        ) -> Option<Option<(u16, u16)>> {
+            let kitty = TerminalImageProtocol::Kitty;
+            app.paint_internal(
+                c,
+                kitty,
+                (7, 14),
+                Rect::new(0, 0, 110, 32),
+                slots,
+                None,
+                false,
+            )
+        }
+        let mut app = StudioApp::blank(false, false)?;
+        let mut c = StudioCompositor::default();
+        app.perform_action(EditNotes);
+        let caret = paint(&mut app, &mut c, DirtySlots::ALL).unwrap();
+        assert!(caret.is_some());
+        let hits = app.hits.entries().to_vec();
+        // A fresh canvas paint would overwrite this sentinel.
+        c.region_mut(SLOT_CANVAS).base_rgba[..4].copy_from_slice(&[1, 2, 3, 255]);
+        assert_eq!(paint(&mut app, &mut c, DirtySlots::TOP), Some(caret));
+        assert_eq!(&c.region(SLOT_CANVAS).base_rgba[..4], &[1, 2, 3, 255]);
+        assert_eq!(app.hits.entries(), hits.as_slice());
+        assert_eq!(paint(&mut app, &mut c, DirtySlots::LEFT), Some(caret));
+        app.hits.clear();
+        app.preserve_hits = true;
+        paint(&mut app, &mut c, DirtySlots::TOP);
+        assert_eq!(app.hits.len(), 0, "kept, not rebuilt");
+        paint(&mut app, &mut c, DirtySlots::TOP);
+        assert_eq!(app.hits.entries(), hits.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn find_corpus_is_reused_until_the_deck_changes() -> Result<()> {
+        fn find(app: &mut StudioApp, query: &str) -> usize {
+            app.ui.find.query = query.into();
+            app.find_refresh();
+            app.ui.find.matches.len()
+        }
+        let mut app = StudioApp::blank(false, true)?;
+        app.perform_action(NewSlide);
+        app.perform_action(EditTitle);
+        app.draft = "Alpha beta".into();
+        app.commit_inline_edit();
+        assert_eq!(find(&mut app, "ALPHA"), 1);
+        let corpus = app.find_corpus.as_ref().unwrap().entries.as_ptr();
+        assert_eq!(find(&mut app, "beta"), 1);
+        assert_eq!(app.ui.find.matches[0].snippet, "Alpha beta");
+        assert_eq!(app.find_corpus.as_ref().unwrap().entries.as_ptr(), corpus);
+        app.ui.find.case_sensitive = true;
+        assert_eq!(find(&mut app, "ALPHA"), 0);
+        app.ui.find.current = 3;
+        assert_eq!((find(&mut app, ""), app.ui.find.current), (0, 0));
+        app.perform_action(Undo);
+        assert!(app.find_corpus.is_none());
+        app.ui.find.case_sensitive = false;
+        assert_eq!(find(&mut app, "alpha"), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn text_ui_draw_and_edit_never_scan_system_fonts() -> Result<()> {
+        use ratatui::backend::TestBackend;
+        let mut app = StudioApp::blank(false, true)?;
+        assert!(!app.fonts.is_system_loaded());
+        let mut term = Terminal::new(TestBackend::new(100, 30))?;
+        term.draw(|f| app.draw_text(f).unwrap())?;
+        assert!(!app.fonts.is_system_loaded());
+        app.perform_action(EditTitle);
+        app.draft = "Zero scan".into();
+        app.commit_inline_edit();
+        term.draw(|f| app.draw_text(f).unwrap())?;
+        assert!(!app.fonts.is_system_loaded());
+        assert_eq!(
+            app.session.deck().slides()[0].title.as_deref(),
+            Some("Zero scan")
+        );
+        app.render_pixel_rgba(Rect::new(0, 0, 100, 30), (8, 16))
+            .unwrap();
+        assert!(app.fonts.is_system_loaded());
+        Ok(())
+    }
+
+    #[test]
+    fn sequential_damage_matches_full_paint_without_ghosting() -> Result<()> {
+        use ratatui::crossterm::event::{
+            KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        let mut app = StudioApp::blank(false, false)?;
+        for _ in 0..4 {
+            app.perform_action(NewSlide);
+        }
+        app.select_slide_by_index(0);
+        let mut display = Display::default();
+        display.caps.protocol = TerminalImageProtocol::Kitty;
+        display.caps.cell_px = (8, 16);
+        let area = Rect::new(0, 0, 120, 36);
+        let mut out = Vec::new();
+        let snapshot = |comp: &StudioCompositor| -> Vec<u8> {
+            let (w, h) = (usize::from(area.width) * 8, usize::from(area.height) * 16);
+            let mut img = vec![0; w * h * 4];
+            for s in 0..SLOT_KITTY_BASES.len() {
+                let r = comp.region(s);
+                if r.rect.is_empty() {
+                    continue;
+                }
+                let (x, y, bw) = (
+                    usize::from(r.rect.x) * 8 * 4,
+                    usize::from(r.rect.y) * 16,
+                    usize::from(r.rect.width) * 8 * 4,
+                );
+                for (i, row) in r.present_rgba().chunks_exact(bw).enumerate() {
+                    img[(i + y) * w * 4 + x..(i + y) * w * 4 + x + bw].copy_from_slice(row);
+                }
+            }
+            img
+        };
+        let assert_matches_full = |app: &mut StudioApp, comp: &StudioCompositor, label: &str| {
+            let actual = snapshot(comp);
+            let mut fresh = StudioCompositor::default();
+            app.paint_pixel_regions(&mut fresh, TerminalImageProtocol::Kitty, (8, 16), area)
+                .unwrap();
+            assert_eq!(actual, snapshot(&fresh), "pixel mismatch at {label}");
+        };
+        let step = |app: &mut StudioApp, d: &mut Display, ev: Event, out: &mut Vec<u8>| {
+            app.dirty_slots_recorded = false;
+            let outcome = input::handle_event(app, ev, area);
+            if outcome != InputOutcome::Ignored && !app.dirty_slots_recorded {
+                app.mark_dirty(DirtySlots::ALL);
+            }
+            d.draw(app, area, outcome, out).unwrap();
+            out.clear();
+        };
+        // First draw renders at most 3 thumbnails and queues LEFT for the remainder.
+        display.draw(&mut app, area, InputOutcome::Base, &mut out)?;
+        out.clear();
+        while !app.dirty_slots.is_empty() {
+            let slots = app.dirty_slots;
+            assert_eq!(slots, DirtySlots::LEFT);
+            display.draw(&mut app, area, InputOutcome::Base, &mut out)?;
+            out.clear();
+        }
+        assert_matches_full(&mut app, &display.compositor, "thumbs_done");
+        // Hover ribbon A -> B -> canvas stage (no ghosting on TOP or STATUS).
+        let a = app
+            .hits
+            .find_rect(|h| *h == StudioHit::Action(NewSlide))
+            .unwrap();
+        let b = app
+            .hits
+            .find_rect(|h| *h == StudioHit::Action(Save))
+            .unwrap();
+        let mv = |x, y| {
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: x,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        step(&mut app, &mut display, mv(a.x, a.y), &mut out);
+        assert_matches_full(&mut app, &display.compositor, "hover_a");
+        step(&mut app, &mut display, mv(b.x, b.y), &mut out);
+        assert_matches_full(&mut app, &display.compositor, "hover_b");
+        let canvas = app.layout.canvas;
+        step(
+            &mut app,
+            &mut display,
+            mv(canvas.x + 2, canvas.y + 2),
+            &mut out,
+        );
+        assert_matches_full(&mut app, &display.compositor, "hover_away");
+        // Plain click release on empty canvas must not bump scene_gen.
+        let gen_before = app.scene_gen;
+        step(
+            &mut app,
+            &mut display,
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: canvas.x + 1,
+                row: canvas.y + 1,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &mut out,
+        );
+        step(
+            &mut app,
+            &mut display,
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: canvas.x + 1,
+                row: canvas.y + 1,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &mut out,
+        );
+        assert_eq!(app.scene_gen, gen_before);
+        // Non-dim ShapeGallery popover open -> Down -> Esc.
+        app.perform_action(ShapeGallery);
+        app.mark_dirty(DirtySlots::ALL);
+        display.draw(&mut app, area, InputOutcome::Base, &mut out)?;
+        assert_matches_full(&mut app, &display.compositor, "popover_open");
+        step(
+            &mut app,
+            &mut display,
+            Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            &mut out,
+        );
+        assert_matches_full(&mut app, &display.compositor, "popover_move");
+        step(
+            &mut app,
+            &mut display,
+            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            &mut out,
+        );
+        assert_matches_full(&mut app, &display.compositor, "popover_close");
+        // Dimmed Export modal open -> type -> Esc.
+        app.perform_action(ExportPdf);
+        app.mark_dirty(DirtySlots::ALL);
+        display.draw(&mut app, area, InputOutcome::Base, &mut out)?;
+        assert_matches_full(&mut app, &display.compositor, "export_open");
+        step(
+            &mut app,
+            &mut display,
+            Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+            &mut out,
+        );
+        assert_matches_full(&mut app, &display.compositor, "export_type");
+        step(
+            &mut app,
+            &mut display,
+            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            &mut out,
+        );
+        assert_matches_full(&mut app, &display.compositor, "export_close");
+        // 400% zoom + pan matches full paint and Esc bumps scene_gen.
+        app.ui.zoom_fit = false;
+        app.ui.zoom = 4.0;
+        app.ui.pan_pt = [120.0, 80.0];
+        app.mark_dirty(DirtySlots::CANVAS | DirtySlots::STATUS);
+        display.draw(&mut app, area, InputOutcome::Base, &mut out)?;
+        assert_matches_full(&mut app, &display.compositor, "zoom_400_pan");
+        let g = app.scene_gen;
+        app.cancel_inline_edit();
+        assert_ne!(app.scene_gen, g);
+        Ok(())
+    }
+
+    #[test]
+    fn overflow_popover_hits_match_menu_items() -> Result<()> {
+        let mut app = StudioApp::blank(false, false)?;
+        let area = Rect::new(0, 0, 80, 28);
+        let mut c = StudioCompositor::default();
+        app.paint_pixel_regions(&mut c, TerminalImageProtocol::Kitty, (8, 16), area)
+            .unwrap();
+        let expected =
+            chrome::popover_items(&app.frame_view(), &app.hits, Some(&app.fonts.fonts)).len();
+        assert_eq!(expected, 0);
+        app.toggle_menu(RibbonPopover::Overflow);
+        app.paint_pixel_regions(&mut c, TerminalImageProtocol::Kitty, (8, 16), area)
+            .unwrap();
+        let dispatched = app.menu_items().len();
+        let rendered = app
+            .hits
+            .entries()
+            .iter()
+            .filter(|(_, h)| matches!(h, StudioHit::PopoverItem(_)))
+            .count();
+        assert!(dispatched > 0, "narrow ribbon should have overflow items");
+        assert_eq!(rendered, dispatched);
+        Ok(())
+    }
+
+    #[test]
+    fn ui_deadline_sleeps_when_idle_and_wakes_for_slideshow_timers() -> Result<()> {
+        fn show(app: &mut StudioApp) -> &mut SlideshowState {
+            app.ui.slideshow.as_mut().unwrap()
+        }
+        let ms = Duration::from_millis;
+        let at = |app: &StudioApp, now: Instant| next_ui_deadline(now, app, None, None);
+        let mut app = StudioApp::blank(false, true)?;
+        let now = Instant::now();
+        assert_eq!(at(&app, now), None);
+        let frame = Some(now + ms(5));
+        assert_eq!(next_ui_deadline(now, &app, frame, None), frame);
+        app.start_slideshow(false);
+        assert_eq!(at(&app, now), None);
+        // A transition repaints about 60 times a second until it ends.
+        show(&mut app).transition_started = Some(now);
+        show(&mut app).transition_dur_ms = 500;
+        assert_eq!(at(&app, now), Some(now + ms(16)));
+        assert_eq!(at(&app, now + ms(600)), None);
+        show(&mut app).transition_started = None;
+        show(&mut app).anim_due = Some(now + ms(300));
+        assert_eq!(at(&app, now), Some(now + ms(300)));
+        show(&mut app).anim_due = None;
+        // Automatic advance waits out a blank screen, a paused timer and the grid.
+        show(&mut app).slide_entered_at = now;
+        show(&mut app).advance_ms = Some(2000);
+        assert_eq!(at(&app, now), Some(now + ms(2000)));
+        show(&mut app).blackout = true;
+        assert_eq!(at(&app, now), None);
+        show(&mut app).blackout = false;
+        show(&mut app).timer_paused = true;
+        assert_eq!(at(&app, now), None);
+        show(&mut app).timer_paused = false;
+        show(&mut app).grid_open = true;
+        assert_eq!(at(&app, now), None);
+        show(&mut app).grid_open = false;
+        show(&mut app).advance_ms = None;
+        // The presenter clock wakes on its next whole second.
+        let s = show(&mut app);
+        s.presenter_hud = true;
+        s.timer_accum_ms = 250;
+        s.timer_resumed_at = Some(now);
+        assert_eq!(at(&app, now), Some(now + ms(750)));
+        show(&mut app).timer_paused = true;
+        assert_eq!(at(&app, now), None);
+        Ok(())
+    }
+
+    #[test]
+    fn shape_attribute_patches_hide_rename_undo_and_respect_read_only() -> Result<()> {
+        let mut app = StudioApp::blank(false, false)?;
+        app.perform_action(InsertRect);
+        let id = app.ui.selected_shape_id.context("inserted shape")?;
+        let (slide_id, part) = {
+            let s = &app.session.deck().slides()[0];
+            (s.slide_id, s.part_path.clone())
+        };
+        let name = |app: &StudioApp| -> Result<String> {
+            let shapes = app.session.deck().shapes(slide_id)?;
+            Ok(shapes
+                .into_iter()
+                .find(|s| s.id == id)
+                .context("shape")?
+                .name)
+        };
+        let hidden = |app: &StudioApp| crate::render::hidden_shape_ids(app.session.deck(), &part);
+        let before = name(&app)?;
+        let hide = [("hidden", Some("1")), ("name", Some("Hidden box"))];
+        assert!(app
+            .patch_shape_attrs(&part, id + 100, &hide, "Hide")
+            .is_err());
+        assert!(app.patch_shape_attrs(&part, id, &hide, "Hide")?);
+        assert_eq!(hidden(&app), BTreeSet::from([id]));
+        assert_eq!(name(&app)?, "Hidden box");
+        assert_eq!(app.session.undo_label(), Some("Hide"));
+        assert!(app.dirty);
+        app.perform_action(Undo);
+        assert!(hidden(&app).is_empty());
+        assert_eq!(name(&app)?, before);
+        app.perform_action(Redo);
+        assert!(app.patch_shape_attrs(&part, id, &[("hidden", None)], "Show")?);
+        assert!(hidden(&app).is_empty());
+        assert_eq!(name(&app)?, "Hidden box");
+        app.read_only = true;
+        assert!(app.patch_shape_attrs(&part, id, &hide, "Hide").is_err());
+        assert!(hidden(&app).is_empty());
         Ok(())
     }
 }

@@ -488,26 +488,30 @@ pub fn quick_open(
         let Some(m) = matcher.match_one(&file_name, 0) else {
             continue;
         };
-        let Some(path) = authorized(&scope, &row.get::<_, String>(0)?) else {
+        let raw: String = row.get(0)?;
+        files.push((m.score, raw, file_name, (row.get(2)?, row.get(3)?)));
+    }
+    // Stable, so equal scores keep path order. Only files that may be shown touch the disk.
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
+    let mut hits = vec![];
+    for (_, raw, file_name, indexed) in files {
+        if hits.len() == limit {
+            break;
+        }
+        let Some(path) = authorized(&scope, &raw) else {
             continue;
         };
-        if stamp(&path) != Some((row.get(2)?, row.get(3)?)) {
-            continue;
-        }
-        files.push((
-            m.score,
-            SearchHit {
+        if stamp(&path) == Some(indexed) {
+            hits.push(SearchHit {
                 path,
                 file_name,
                 slide_id: None,
                 slide_index: None,
                 match_kind: SearchMatchKind::FileName,
                 snippet: String::new(),
-            },
-        ));
+            });
+        }
     }
-    files.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-    let mut hits: Vec<_> = files.into_iter().take(limit).map(|(_, hit)| hit).collect();
     if limit > 0 {
         let content = search_page(
             db,
@@ -545,4 +549,34 @@ fn fixture_name_is_searchable_with_bundled_fts_and_fuzzy_matching() -> anyhow::R
     )?;
     assert!(found);
     Ok(())
+}
+
+#[cfg(test)]
+mod quick_open_tests {
+    use super::*;
+
+    #[test]
+    fn quick_open_skips_an_unauthorized_best_match() -> anyhow::Result<()> {
+        let (inside, outside) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let root = inside.path().canonicalize()?;
+        let db = Connection::open_in_memory()?;
+        init(&db)?;
+        for path in [outside.path().join("plan.pptx"), root.join("p_l_a_n.pptx")] {
+            fs::write(&path, b"x")?;
+            let path = path.canonicalize()?;
+            let (modified, len) = stamp(&path).unwrap();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            db.execute(
+                "INSERT INTO files(path,file_name,modified_ms,len) VALUES (?,?,?,?)",
+                rusqlite::params![path.to_string_lossy(), name, modified, len],
+            )?;
+        }
+        let mut matcher = frizbee::Matcher::new("plan", &Default::default());
+        let mut score = |name| matcher.match_one(name, 0).unwrap().score;
+        assert!(score("plan.pptx") > score("p_l_a_n.pptx"));
+        let hits = quick_open(&db, &root, "plan", 1)?;
+        let names: Vec<_> = hits.iter().map(|h| h.file_name.as_str()).collect();
+        assert_eq!(names, ["p_l_a_n.pptx"]);
+        Ok(())
+    }
 }

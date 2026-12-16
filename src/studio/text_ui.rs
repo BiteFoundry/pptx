@@ -1,14 +1,18 @@
 //! Cell projection of the shared Studio state. All hits use terminal coordinates.
 use super::{actions, ActionId, EditMode, RibbonTabId, StudioFrameView, StudioHit};
 use super::{
-    chrome::{columns, rows},
-    RibbonPopover,
+    chrome::{columns, rows, trailing},
+    geom::{DrawTool, ResizeHandle},
+    DrawerKind, RibbonPopover, ViewMode,
 };
 use crate::{
     audit::plain,
     render::{SceneOp, SlideScene},
 };
-use bitefoundry_pptx::{BulletSpec, FillSpec, GraphicFrameKind, ShapeKind, ShapeNode, TableData};
+use bitefoundry_pptx::{
+    BulletSpec, ColorSpec, FillSpec, GraphicFrameKind, Inheritance, PlaceholderRef, ShapeKind,
+    ShapeNode, TableData, TextStyle, Transform2D,
+};
 use bitefoundry_runtime::{sanitize_terminal_inline as inline, sanitize_terminal_text};
 use bitefoundry_tui_chrome::{
     apply_backdrop_scrim, centered_modal_rect, draw_elevated_card, fill_surface,
@@ -24,6 +28,7 @@ use ratatui::{
     widgets::{Block, Paragraph, Widget, Wrap},
     Frame,
 };
+use std::borrow::Cow;
 use unicode_width::UnicodeWidthStr;
 use StudioHit::*;
 
@@ -38,7 +43,12 @@ pub(super) fn paint_row(buf: &mut Buffer, row: Rect, label: &str, style: Style) 
 }
 
 // Divide a short row among all controls, giving spare cells back to longer labels.
-fn buttons(buf: &mut Buffer, hits: &mut Hits, row: Rect, items: &[(&str, Style, StudioHit)]) {
+pub(super) fn buttons(
+    buf: &mut Buffer,
+    hits: &mut Hits,
+    row: Rect,
+    items: &[(&str, Style, StudioHit)],
+) {
     if row.is_empty() {
         return;
     }
@@ -77,45 +87,125 @@ fn top(buf: &mut Buffer, view: &StudioFrameView<'_>, hits: &mut Hits) {
     };
     let mut quick = row;
     let play = if ko { "F5 재생" } else { "F5 Play" };
-    let controls = [
-        ActionId::Undo,
-        ActionId::Redo,
-        ActionId::Save,
-        ActionId::PlayFromStart,
-    ]
-    .map(|a| {
-        if a == ActionId::PlayFromStart {
-            (play, s.brand_pill_style(false), Action(a))
+    // Undo and Redo name what they would change when the row has room.
+    let history = |id: ActionId, can: bool, what: Option<&str>| {
+        let style = if can {
+            s.primary_style()
         } else {
-            (a.label(ko), s.primary_style(), Action(a))
-        }
-    });
+            s.muted_style()
+        };
+        let label = match what.filter(|_| can && row.width >= 110) {
+            Some(what) => format!("{} · {}", id.label(ko), truncate_width(&inline(what), 16)),
+            None => id.label(ko).into(),
+        };
+        (label, style)
+    };
+    let (undo, undo_style) = history(ActionId::Undo, view.can_undo, view.undo_label);
+    let (redo, redo_style) = history(ActionId::Redo, view.can_redo, view.redo_label);
+    let controls = [
+        (undo.as_str(), undo_style, Action(ActionId::Undo)),
+        (redo.as_str(), redo_style, Action(ActionId::Redo)),
+        (
+            ActionId::Save.label(ko),
+            s.primary_style(),
+            Action(ActionId::Save),
+        ),
+        (
+            play,
+            s.brand_pill_style(false),
+            Action(ActionId::PlayFromStart),
+        ),
+    ];
     let reserve = controls.iter().map(|a| a.0.width() + 2).sum::<usize>();
     quick.width = (reserve as u16).min(row.width.saturating_sub(12));
     quick.x = row.right() - quick.width;
+    let mut left = Rect::new(row.x, row.y, row.width - quick.width, 1);
+    for (on, en, ko_label, style, hit) in [
+        (
+            view.external_changed,
+            "CHANGED · F10",
+            "외부 변경 · F10",
+            s.warn_pill_style(),
+            Some(StatusBadgeReload),
+        ),
+        (
+            view.has_macros,
+            "MACROS",
+            "매크로",
+            s.warn_pill_style(),
+            None,
+        ),
+        (
+            view.is_protected,
+            "PROTECTED",
+            "보호됨",
+            s.tag_pill_style(),
+            None,
+        ),
+        (view.is_signed, "SIGNED", "서명됨", s.tag_pill_style(), None),
+        (
+            view.read_only,
+            "READ-ONLY",
+            "읽기 전용",
+            s.tag_pill_style(),
+            None,
+        ),
+    ] {
+        let label = format!(" {} ", if ko { ko_label } else { en });
+        let w = label.width() as u16;
+        if !on || left.width < w + 14 {
+            continue;
+        }
+        let r = trailing(&mut left, w);
+        paint_row(buf, r, &label, style);
+        if let Some(hit) = hit {
+            hits.push(r, hit);
+        }
+        trailing(&mut left, 1);
+    }
+    if view.dirty && left.width >= 3 {
+        let r = trailing(&mut left, 3);
+        buf.set_stringn(r.x, r.y, " * ", 3, s.warn_pill_style());
+    }
     let title = format!(" PPTX  {}", view.deck_title);
-    let width = (row.width - quick.width).saturating_sub(if view.dirty { 3 } else { 0 });
     buf.set_stringn(
-        row.x,
-        row.y,
-        truncate_width(&title, width as usize),
-        width as usize,
+        left.x,
+        left.y,
+        truncate_width(&title, left.width as usize),
+        left.width as usize,
         s.title(true),
     );
-    if view.dirty {
-        buf.set_stringn(row.x + width, row.y, " * ", 3, s.warn_pill_style());
-    }
     buttons(buf, hits, quick, &controls);
     let mut ribbon = area.rows().skip(view.layout.title_rows as usize);
     let Some(tabs) = ribbon.next() else { return };
-    let tabs_data = RibbonTabId::ALL.map(|tab| {
-        let style = if tab == view.ui.active_tab {
-            s.nav_selection()
-        } else {
-            s.secondary_style()
-        };
-        (tab.label(ko), style, RibbonTab(tab))
-    });
+    let tab_items: Vec<_> = RibbonTabId::visible(view.ui.focus_context)
+        .map(|tab| {
+            let tip = tab.keytip();
+            let text = if view.ui.keytips_open {
+                Cow::Owned(format!("[{tip}]{}", tab.label(ko)))
+            } else {
+                Cow::Borrowed(tab.label(ko))
+            };
+            let prefixed = view
+                .ui
+                .keytip_prefix
+                .is_some_and(|ch| view.ui.keytips_open && tip.starts_with(ch));
+            let style = if prefixed {
+                s.brand_pill_style(false)
+            } else if tab == view.ui.active_tab {
+                s.nav_selection()
+            } else if tab.is_contextual() {
+                s.accent_bold_style()
+            } else {
+                s.secondary_style()
+            };
+            (text, style, RibbonTab(tab))
+        })
+        .collect();
+    let tabs_data: Vec<_> = tab_items
+        .iter()
+        .map(|(text, style, hit)| (text.as_ref(), *style, *hit))
+        .collect();
     buttons(buf, hits, tabs, &tabs_data);
     if let Some(mut row) = ribbon.next() {
         buf.set_style(row, s.surface_bar_style());
@@ -139,7 +229,7 @@ fn top(buf: &mut Buffer, view: &StudioFrameView<'_>, hits: &mut Hits) {
                 buf,
                 hits,
                 columns(&mut row, w),
-                &[(label, s.primary_style(), Action(id))],
+                &[(label, ribbon_style(view, id), Action(id))],
             );
         }
         if overflow {
@@ -155,50 +245,118 @@ fn top(buf: &mut Buffer, view: &StudioFrameView<'_>, hits: &mut Hits) {
     }
 }
 
+/// Pressed toggles stand out; Undo and Redo dim when there is nothing to change.
+fn ribbon_style(view: &StudioFrameView<'_>, id: ActionId) -> Style {
+    use ActionId::*;
+    let (s, ui) = (&view.styles, view.ui);
+    let on = match id {
+        ToggleBold => view.bold_state.is_on(),
+        ToggleItalic => view.italic_state.is_on(),
+        ToggleUnderline => view.underline_state.is_on(),
+        ToggleRulers => ui.show_rulers,
+        ToggleGridlines => ui.show_gridlines,
+        ToggleGuides => ui.show_guides,
+        DrawPen => ui.draw_tool == DrawTool::Pen,
+        DrawHighlighter => ui.draw_tool == DrawTool::Highlighter,
+        DrawEraser => ui.draw_tool == DrawTool::Eraser,
+        ViewNormal => ui.view_mode == ViewMode::Normal,
+        ViewSlideSorter => ui.view_mode == ViewMode::SlideSorter,
+        ViewSlideMaster => ui.view_mode == ViewMode::SlideMaster,
+        ViewFocus => ui.view_mode == ViewMode::Focus,
+        ToggleMouseCapture => ui.mouse_capture,
+        Undo if !view.can_undo => return s.muted_style(),
+        Redo if !view.can_redo => return s.muted_style(),
+        _ => super::chrome::pane_active(view, id),
+    };
+    if on {
+        s.nav_selection()
+    } else {
+        s.primary_style()
+    }
+}
+
+fn untitled(title: Option<&str>, ko: bool) -> &str {
+    title.filter(|t| !t.trim().is_empty()).unwrap_or(if ko {
+        "(제목 없음)"
+    } else {
+        "(Untitled)"
+    })
+}
+
 fn outline(buf: &mut Buffer, view: &StudioFrameView<'_>, hits: &mut Hits, area: Rect) {
     let s = &view.styles;
+    let ko = view.ui.ko;
     buf.set_style(area, s.sidebar_style());
     let mut rows = area.rows();
     let Some(header) = rows.next() else { return };
-    let label = if !view.ui.filmstrip_open {
-        " »"
-    } else if view.ui.ko {
-        " « 슬라이드"
-    } else {
-        " « Slides"
+    let master = view.ui.view_mode == ViewMode::SlideMaster;
+    let label = match (view.ui.filmstrip_open, master, ko) {
+        (false, ..) => " »",
+        (true, true, true) => " « 마스터",
+        (true, true, false) => " « Master",
+        (true, false, true) => " « 슬라이드",
+        (true, false, false) => " « Slides",
     };
     paint_row(buf, header, label, s.title(false));
     hits.push(header, FilmstripToggle);
     if !view.ui.filmstrip_open {
         return;
     }
+    if view.ui.view_mode == ViewMode::SlideMaster {
+        let parts = super::filmstrip::master_parts(view.deck)
+            .into_iter()
+            .enumerate();
+        for (row, (i, entry)) in rows.zip(parts.skip(view.ui.master_scroll)) {
+            let style = if view.ui.master_part.as_deref() == Some(entry.part.as_str()) {
+                s.nav_selection()
+            } else if entry.layout {
+                s.primary_style()
+            } else {
+                s.accent_bold_style()
+            };
+            let name = if entry.layout {
+                inline(layout_label(&entry.name, ko)).into_owned()
+            } else {
+                inline(&entry.name).into_owned()
+            };
+            let label = format!("{}{name}", if entry.layout { "   " } else { " " });
+            paint_row(buf, row, &truncate_width(&label, row.width.into()), style);
+            hits.push(row, MasterPart(i));
+        }
+        return;
+    }
+    let sections = view.deck.sections();
+    let mut collapsed = false;
     for slide in view.deck.slides().iter().skip(view.ui.filmstrip_scroll) {
-        if let Some(section) = view
-            .deck
-            .sections()
-            .iter()
-            .find(|sec| sec.slide_ids.first() == Some(&slide.slide_id))
+        if let Some((i, section)) = (sections.iter().enumerate())
+            .find(|(_, sec)| sec.slide_ids.first() == Some(&slide.slide_id))
         {
             let Some(row) = rows.next() else { break };
+            collapsed = view.ui.collapsed_sections.contains(&section.id);
+            let arrow = if collapsed { "▸" } else { "▾" };
+            let label = format!(" {arrow} {}", inline(&section.name));
             paint_row(
                 buf,
                 row,
-                &format!(" ▾ {}", inline(&section.name)),
+                &truncate_width(&label, row.width.into()),
                 s.accent_bold_style(),
             );
+            hits.push(row, SectionHeader(i));
+            hits.push(
+                Rect {
+                    width: row.width.min(3),
+                    ..row
+                },
+                SectionToggle(i),
+            );
+        }
+        if collapsed {
+            continue;
         }
         let Some(row) = rows.next() else { break };
-        let title = slide
-            .title
-            .as_deref()
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or(if view.ui.ko {
-                "(제목 없음)"
-            } else {
-                "(Untitled)"
-            });
+        let title = untitled(slide.title.as_deref(), ko);
         let hidden = if slide.hidden {
-            if view.ui.ko {
+            if ko {
                 "[숨김] "
             } else {
                 "[H] "
@@ -206,7 +364,9 @@ fn outline(buf: &mut Buffer, view: &StudioFrameView<'_>, hits: &mut Hits, area: 
         } else {
             ""
         };
-        let style = if slide.index == view.active_slide_index {
+        let style = if slide.index == view.active_slide_index
+            || view.ui.selected_slide_ids.contains(&slide.slide_id)
+        {
             s.nav_selection()
         } else if slide.hidden {
             s.muted_style()
@@ -219,33 +379,60 @@ fn outline(buf: &mut Buffer, view: &StudioFrameView<'_>, hits: &mut Hits, area: 
     }
 }
 
+/// Each cell a row shows, as its first column and the columns it spans.
+fn spans(cells: &[bitefoundry_pptx::TableCell], cols: usize) -> Vec<(usize, usize)> {
+    let mut out = vec![];
+    let mut c = 0;
+    while c < cols {
+        let span = cells
+            .get(c)
+            .map_or(1, |cell| cell.grid_span.max(1) as usize);
+        let span = span.min(cols - c);
+        out.push((c, span));
+        c += span;
+    }
+    out
+}
+
 fn table_preview(table: &TableData, width: usize, ko: bool) -> Vec<String> {
     let cols = table.cols_emu.len().min(width.saturating_sub(1) / 3);
     if cols == 0 {
         return vec![if ko { "표" } else { "Table" }.into()];
     }
     let cell = ((width - 1) / cols - 1).min(20);
-    let rule = |left: char, mid: char, right: char| {
-        let part = "─".repeat(cell);
-        format!("{left}{}{right}", vec![part; cols].join(&mid.to_string()))
-    };
-    let mut lines = vec![rule('┌', '┬', '┐')];
+    // A merged cell takes the borders between the columns it spans.
+    let wide = |span: usize| cell * span + span - 1;
+    let rule =
+        |cells: Option<&[bitefoundry_pptx::TableCell]>, left: char, mid: char, right: char| {
+            let parts: Vec<_> = spans(cells.unwrap_or_default(), cols)
+                .iter()
+                .map(|&(_, n)| "─".repeat(wide(n)))
+                .collect();
+            format!("{left}{}{right}", parts.join(&mid.to_string()))
+        };
+    let first = table.rows.first().map(|r| r.cells.as_slice());
+    let mut lines = vec![rule(first, '┌', '┬', '┐')];
     for row in &table.rows {
         let mut line = String::from("│");
-        for i in 0..cols {
-            let value = row.cells.get(i).map(|c| plain(&c.text)).unwrap_or_default();
-            let value = truncate_width(&inline(&value), cell);
+        for (c, n) in spans(&row.cells, cols) {
+            // The first cell of a vertical merge holds the text.
+            let value = (row.cells.get(c))
+                .filter(|cell| !cell.v_merge && !cell.h_merge)
+                .map(|cell| plain(&cell.text))
+                .unwrap_or_default();
+            let value = truncate_width(&inline(&value), wide(n));
             line.push_str(&value);
-            line.push_str(&" ".repeat(cell - value.width()));
+            line.push_str(&" ".repeat(wide(n) - value.width()));
             line.push('│');
         }
         lines.push(line);
     }
-    lines.push(rule('└', '┴', '┘'));
+    let last = table.rows.last().map(|r| r.cells.as_slice());
+    lines.push(rule(last, '└', '┴', '┘'));
     lines
 }
 
-fn shape_rows(
+pub(super) fn shape_rows(
     shapes: &[ShapeNode],
     width: usize,
     depth: usize,
@@ -312,6 +499,7 @@ fn shape_rows(
                 "{} · {name}",
                 if ko { "연결선" } else { "Connector" }
             )),
+            ShapeKind::Ink { .. } => push(format!("{} · {name}", if ko { "잉크" } else { "Ink" })),
             ShapeKind::Group { children, .. } => {
                 push(format!("{} · {name}", if ko { "그룹" } else { "Group" }));
                 shape_rows(children, width, depth + 1, ko, rows);
@@ -362,9 +550,11 @@ pub(super) fn stage(area: Rect, w: f32, h: f32, cell: (u16, u16)) -> Rect {
     )
 }
 
-fn project(inner: Rect, scene: &SlideScene, [x, y, w, h]: [f32; 4]) -> Rect {
-    let col = |n: f32| (inner.width as f32 * n / scene.width_pt).round() as u16;
-    let row = |n: f32| (inner.height as f32 * n / scene.height_pt).round() as u16;
+/// Project a transform onto `inner`, a page `page_pt` points in size.
+fn project(inner: Rect, page_pt: (f32, f32), t: Transform2D) -> Rect {
+    let [x, y, w, h] = [t.off_x, t.off_y, t.ext_cx, t.ext_cy].map(|v| v as f32 / 12700.);
+    let col = |n: f32| (inner.width as f32 * n / page_pt.0).round() as u16;
+    let row = |n: f32| (inner.height as f32 * n / page_pt.1).round() as u16;
     Rect::new(
         inner.x.saturating_add(col(x)),
         inner.y.saturating_add(row(y)),
@@ -372,6 +562,45 @@ fn project(inner: Rect, scene: &SlideScene, [x, y, w, h]: [f32; 4]) -> Rect {
         row(h).max(1),
     )
     .intersection(inner)
+}
+
+const DASHED: border::Set = border::Set {
+    horizontal_top: "╌",
+    horizontal_bottom: "╌",
+    vertical_left: "╎",
+    vertical_right: "╎",
+    ..border::PLAIN
+};
+
+/// Unused layout placeholder at `index` in the exact order `slide_card` registers `Placeholder(i)`.
+pub(super) fn deck_placeholder_guide(
+    deck: &bitefoundry_pptx::PptxDeck,
+    slide_id: u32,
+    index: usize,
+) -> Option<crate::render::PlaceholderGuide> {
+    let resolved = deck.slide_resolved(slide_id).ok()?;
+    let inherit = &resolved.slide;
+    let layout = deck
+        .layouts()
+        .iter()
+        .find(|l| Some(&l.part_path) == inherit.layout_part.as_ref())?;
+    let slot = layout
+        .placeholders
+        .iter()
+        .filter(|s| {
+            !inherit
+                .placeholders
+                .iter()
+                .any(|p| p.layout.as_ref() == Some(&s.placeholder))
+        })
+        .filter_map(|s| Some((s, s.effective_xfrm.or(s.raw_xfrm)?)))
+        .nth(index)?;
+    let (s, t) = slot;
+    Some(crate::render::PlaceholderGuide {
+        kind: s.placeholder.kind.clone(),
+        idx: s.placeholder.idx,
+        rect_pt: [t.off_x, t.off_y, t.ext_cx, t.ext_cy].map(|v| v as f32 / 12700.),
+    })
 }
 
 pub(super) fn slide_card(
@@ -387,6 +616,7 @@ pub(super) fn slide_card(
     let ko = view.ui.ko;
     let show = view.ui.slideshow.is_some();
     let size = &view.deck.summary().slide_size;
+    let page = (size.cx_emu as f32 / 12700., size.cy_emu as f32 / 12700.);
     let card = stage(area, size.cx_emu as f32, size.cy_emu as f32, view.cell_px);
     if card.is_empty() {
         return;
@@ -417,9 +647,27 @@ pub(super) fn slide_card(
     if inner.is_empty() {
         return;
     }
-    if let Some(scene) = scene.filter(|_| !show) {
-        for (i, g) in scene.placeholder_guides.iter().enumerate() {
-            let label = match (ko, g.kind.as_str()) {
+    // Unused layout placeholders, listed as `SlideScene::build` lists its guides.
+    let layout = inherit.and_then(|i| {
+        let mut layouts = view.deck.layouts().iter();
+        Some((
+            i,
+            layouts.find(|l| Some(&l.part_path) == i.layout_part.as_ref())?,
+        ))
+    });
+    let unused = layout.into_iter().flat_map(|(i, l)| {
+        let used = |slot: &PlaceholderRef| {
+            i.placeholders
+                .iter()
+                .any(|p| p.layout.as_ref() == Some(slot))
+        };
+        l.placeholders.iter().filter(move |s| !used(&s.placeholder))
+    });
+    let guides =
+        unused.filter_map(|s| Some((&s.placeholder.kind, s.effective_xfrm.or(s.raw_xfrm)?)));
+    if !show {
+        for (i, (kind, t)) in guides.enumerate() {
+            let label = match (ko, kind.as_str()) {
                 (true, "title" | "ctrTitle") => "제목을 입력하십시오",
                 (true, "subTitle") => "부제목을 입력하십시오",
                 (false, "title" | "ctrTitle") => "Click to add title",
@@ -427,19 +675,13 @@ pub(super) fn slide_card(
                 (true, _) => "텍스트를 입력하십시오",
                 _ => "Click to add text",
             };
-            let rect = project(inner, scene, g.rect_pt);
+            let rect = project(inner, page, t);
             if rect.is_empty() {
                 continue;
             }
             let style = Style::default().fg(Color::Rgb(104, 112, 128));
             Block::bordered()
-                .border_set(border::Set {
-                    horizontal_top: "╌",
-                    horizontal_bottom: "╌",
-                    vertical_left: "╎",
-                    vertical_right: "╎",
-                    ..border::PLAIN
-                })
+                .border_set(DASHED)
                 .border_style(style)
                 .render(rect, buf);
             let mid =
@@ -452,7 +694,11 @@ pub(super) fn slide_card(
             hits.push(rect, Placeholder(i));
         }
     }
-    let shapes = match view.deck.shapes(slide.slide_id) {
+    let fetched = view.active_shapes.map_or_else(
+        || view.deck.shapes(slide.slide_id).map(Cow::Owned),
+        |shapes| Ok(Cow::Borrowed(shapes)),
+    );
+    let shapes = match fetched {
         Ok(shapes) => shapes,
         Err(e) => {
             return paint_row(
@@ -463,17 +709,30 @@ pub(super) fn slide_card(
             )
         }
     };
+    let mut hidden = view.active_hidden_shapes.clone();
+    if show {
+        hidden.extend(super::slideshow::build_hidden(view));
+    }
+    let badges = !show
+        && (view.ui.active_tab == RibbonTabId::Animations
+            || view
+                .right_drawer
+                .is_some_and(|d| d.kind == DrawerKind::Animations));
+    let primary = (view.ui.selected_shape_id).or(view.manip.selected_ids.first().copied());
+    let mut handles = None;
     let mut flow = inner;
     for (index, shape) in shapes.iter().enumerate() {
-        let bounds = scene.zip(shape.effective_xfrm.or(shape.raw_xfrm));
-        let mut rect = match bounds {
-            Some((scene, t)) => project(
-                inner,
-                scene,
-                [t.off_x, t.off_y, t.ext_cx, t.ext_cy].map(|v| v as f32 / 12700.),
-            ),
-            _ => flow,
-        };
+        if hidden.contains(&shape.id) {
+            continue;
+        }
+        let bounds = view
+            .manip
+            .previews
+            .get(&shape.id)
+            .copied()
+            .or(shape.effective_xfrm)
+            .or(shape.raw_xfrm);
+        let mut rect = bounds.map_or(flow, |t| project(inner, page, t));
         if rect.is_empty() {
             continue;
         }
@@ -490,18 +749,21 @@ pub(super) fn slide_card(
                 style = style.bg(rgb(color))
             }
         }
-        if let Some(run) = scene.and_then(|s| {
-            s.ops.iter().rev().find_map(|op| match op {
-                SceneOp::DrawText { shape_id, runs, .. } if *shape_id == shape.id => runs.first(),
+        let look = match scene {
+            Some(s) => s.ops.iter().rev().find_map(|op| match op {
+                SceneOp::DrawText { shape_id, runs, .. } if *shape_id == shape.id => {
+                    runs.first().map(|r| (r.color, r.bold, r.italic))
+                }
                 _ => None,
-            })
-        }) {
-            let [r, g, b, _] = run.color;
+            }),
+            None => inherit.and_then(|i| run_look(i, shape)),
+        };
+        if let Some(([r, g, b, _], bold, italic)) = look {
             style = style.fg(Color::Rgb(r, g, b));
-            if run.italic {
+            if italic {
                 style = style.add_modifier(Modifier::ITALIC)
             }
-            if run.bold {
+            if bold {
                 style = style.add_modifier(Modifier::BOLD)
             }
         }
@@ -530,8 +792,13 @@ pub(super) fn slide_card(
         ) {
             rect.height = rect.height.max(height).min(inner.bottom() - rect.y);
         }
-        if !show && view.ui.selected_shape_id == Some(shape.id) {
+        let selected = view.ui.selected_shape_id == Some(shape.id)
+            || view.manip.selected_ids.contains(&shape.id);
+        if !show && selected {
             style = view.styles.nav_selection().add_modifier(Modifier::BOLD)
+        }
+        if !show && primary == Some(shape.id) && rect.width >= 3 && rect.height >= 2 {
+            handles = Some((shape.id, rect));
         }
         fill_surface(buf, rect, style);
         if !show {
@@ -549,13 +816,14 @@ pub(super) fn slide_card(
                         .take(rect.height.saturating_sub(1) as usize)
                         .enumerate()
                     {
-                        for (c, cell) in row.cells.iter().take(cols).enumerate() {
-                            if !cell.h_merge && !cell.v_merge {
+                        for (c, n) in spans(&row.cells, cols) {
+                            let cell = row.cells.get(c);
+                            if cell.is_some_and(|cell| !cell.h_merge && !cell.v_merge) {
                                 hits.push(
                                     Rect::new(
                                         rect.x + 1 + c as u16 * stride,
                                         rect.y + 1 + r as u16,
-                                        stride - 1,
+                                        stride * n as u16 - 1,
                                         1,
                                     ),
                                     TableCell(shape.id, r, c),
@@ -566,13 +834,218 @@ pub(super) fn slide_card(
                 }
             }
         }
-        for (row, (id, line)) in rect.rows().zip(lines) {
+        let anim_badge = view
+            .active_animations
+            .iter()
+            .position(|a| a.target_shape_id == shape.id)
+            .filter(|_| badges)
+            .map(|n| format!("[{}]", n + 1));
+        let indent = match &anim_badge {
+            Some(tag) if rect.y == inner.y && rect.x < inner.x + tag.width() as u16 => {
+                tag.width() as u16 + 1
+            }
+            _ => 0,
+        };
+        for (idx, (mut row, (id, line))) in rect.rows().zip(lines).enumerate() {
+            if idx == 0 && indent > 0 && row.width > indent {
+                row.x += indent;
+                row.width -= indent;
+            }
             paint_row(buf, row, &line, style);
             if !show && id != shape.id {
                 hits.push(row, CanvasShape(id))
             }
         }
+        if let Some(tag) = anim_badge {
+            let w = tag.width() as u16;
+            let pill = view.styles.brand_pill_style(false);
+            let at = if rect.y > inner.y {
+                Rect::new(rect.x, rect.y - 1, w.min(inner.right() - rect.x), 1)
+            } else if rect.x >= inner.x + w {
+                Rect::new(rect.x - w, rect.y, w, 1)
+            } else {
+                Rect::new(rect.x, rect.y, w.min(rect.width), 1)
+            };
+            paint_row(buf, at, &tag, pill);
+        }
     }
+    // Resize corners and the rotate knob of the primary selection.
+    if let Some((id, r)) = handles {
+        // Just outside the shape where the card has room, so its text stays readable.
+        let style = view.styles.brand_pill_style(false);
+        let (left, top) = (
+            r.x.saturating_sub(1).max(inner.x),
+            r.y.saturating_sub(1).max(inner.y),
+        );
+        let (right, bottom) = (
+            r.right().min(inner.right() - 1),
+            r.bottom().min(inner.bottom() - 1),
+        );
+        for (x, y, handle) in [
+            (left, top, ResizeHandle::NW),
+            (right, top, ResizeHandle::NE),
+            (left, bottom, ResizeHandle::SW),
+            (right, bottom, ResizeHandle::SE),
+        ] {
+            buf[(x, y)].set_symbol("▪").set_style(style);
+            hits.push(Rect::new(x, y, 1, 1), TextShapeHandle(id, handle));
+        }
+        let knob = (r.x + r.width / 2, top);
+        buf[knob].set_symbol("↻").set_style(style);
+        hits.push(Rect::new(knob.0, knob.1, 1, 1), TextShapeRotate(id));
+    }
+}
+
+/// The slide sorter: a card per slide, each section under its header.
+fn sorter(buf: &mut Buffer, view: &StudioFrameView<'_>, hits: &mut Hits, area: Rect) {
+    let s = &view.styles;
+    let ko = view.ui.ko;
+    if area.width < 4 || area.height < 3 {
+        return;
+    }
+    let cols = (area.width / 22).max(1);
+    let (cw, ch) = (area.width / cols, area.height.min(4));
+    let sections = view.deck.sections();
+    let (mut x, mut y) = (area.x, area.y);
+    for slide in view.deck.slides().iter().skip(view.ui.sorter_scroll) {
+        if let Some((i, section)) = (sections.iter().enumerate())
+            .find(|(_, sec)| sec.slide_ids.first() == Some(&slide.slide_id))
+        {
+            if x != area.x {
+                (x, y) = (area.x, y + ch);
+            }
+            if y >= area.bottom() {
+                break;
+            }
+            let row = Rect::new(area.x, y, area.width, 1);
+            let label = format!(" ▾ {}", inline(&section.name));
+            let label = truncate_width(&label, row.width.into());
+            paint_row(buf, row, &label, s.accent_bold_style());
+            hits.push(row, SorterSection(i));
+            y += 1;
+        }
+        if x + cw > area.right() {
+            (x, y) = (area.x, y + ch);
+        }
+        if y + ch > area.bottom() {
+            break;
+        }
+        let card = Rect::new(x, y, cw.saturating_sub(1).max(1), ch);
+        let selected = slide.index == view.active_slide_index
+            || view.ui.selected_slide_ids.contains(&slide.slide_id);
+        let hidden = match (slide.hidden, ko) {
+            (false, _) => "",
+            (true, true) => " [숨김]",
+            (true, false) => " [H]",
+        };
+        Block::bordered()
+            .title(format!(" {}{hidden} ", slide.index + 1))
+            .border_style(if selected {
+                s.nav_selection()
+            } else {
+                s.secondary_style()
+            })
+            .render(card, buf);
+        let inner = card.inner(Margin::new(1, 1));
+        let title = inline(untitled(slide.title.as_deref(), ko));
+        let look = if slide.hidden {
+            s.muted_style()
+        } else {
+            s.primary_style()
+        };
+        let row = Rect {
+            height: inner.height.min(1),
+            ..inner
+        };
+        paint_row(buf, row, &truncate_width(&title, row.width.into()), look);
+        hits.push(card, SorterSlide(slide.slide_id));
+        x += cw;
+    }
+}
+
+/// The master view's canvas: the part's name over its shapes, dashed.
+fn master_canvas(buf: &mut Buffer, view: &StudioFrameView<'_>, hits: &mut Hits, area: Rect) {
+    let s = &view.styles;
+    let size = &view.deck.summary().slide_size;
+    let page = (size.cx_emu as f32 / 12700., size.cy_emu as f32 / 12700.);
+    let card = stage(area, size.cx_emu as f32, size.cy_emu as f32, view.cell_px);
+    if card.is_empty() {
+        return;
+    }
+    let parts = super::filmstrip::master_parts(view.deck);
+    let name = (parts.iter())
+        .find(|p| view.ui.master_part.as_deref() == Some(p.part.as_str()))
+        .or(parts.first())
+        .map_or_else(String::new, |p| {
+            if p.layout {
+                inline(layout_label(&p.name, view.ui.ko)).into_owned()
+            } else {
+                inline(&p.name).into_owned()
+            }
+        });
+    let paper = Style::default()
+        .bg(Color::Rgb(250, 249, 246))
+        .fg(Color::Rgb(39, 45, 60));
+    fill_surface(buf, card, paper);
+    Block::bordered()
+        .title(format!(" {name} "))
+        .border_style(Style::default().fg(Color::Rgb(149, 155, 167)))
+        .render(card, buf);
+    let inner = card.inner(Margin::new(1, 1));
+    for shape in view.master_shapes.unwrap_or_default() {
+        let Some(t) = shape.effective_xfrm.or(shape.raw_xfrm) else {
+            continue;
+        };
+        let rect = project(inner, page, t);
+        if rect.is_empty() {
+            continue;
+        }
+        let selected = view.ui.selected_shape_id == Some(shape.id)
+            || view.manip.selected_ids.contains(&shape.id);
+        let look = if selected {
+            s.nav_selection()
+        } else {
+            Style::default().fg(Color::Rgb(104, 112, 128))
+        };
+        Block::bordered()
+            .border_set(DASHED)
+            .border_style(look)
+            .title(inline(&shape.name).into_owned())
+            .render(rect, buf);
+        hits.push(rect, CanvasShape(shape.id));
+    }
+}
+
+/// The first text run's color, bold and italic as `SlideScene` text resolves
+/// them from the run, its paragraph and the placeholder or default levels.
+fn run_look(inherit: &Inheritance, shape: &ShapeNode) -> Option<([u8; 4], bool, bool)> {
+    let ShapeKind::Shape {
+        text: Some(body), ..
+    } = &shape.kind
+    else {
+        return None;
+    };
+    let (para, run) = (body.paragraphs.iter())
+        .find_map(|p| Some((p, p.runs.iter().find(|r| !r.text.is_empty())?)))?;
+    let own = inherit.placeholders.iter().find(|p| p.shape_id == shape.id);
+    let levels = &own.map_or(&inherit.default_style, |p| &p.styles).levels;
+    let styles = [
+        &run.style,
+        &para.style,
+        &levels[usize::from(para.level).min(8)],
+    ];
+    let flag =
+        |f: fn(&TextStyle) -> Option<bool>| styles.iter().find_map(|s| f(s)).unwrap_or(false);
+    let fill = styles.iter().find_map(|s| match &s.fill {
+        Some(FillSpec::Solid(c)) => Some(c.clone()),
+        _ => None,
+    });
+    let spec = fill.unwrap_or(ColorSpec::Scheme("tx1".into(), vec![]));
+    let c = inherit
+        .theme
+        .resolve(&spec, &inherit.color_map, None)
+        .unwrap_or_default();
+    Some(([c.r, c.g, c.b, 255], flag(|s| s.bold), flag(|s| s.italic)))
 }
 
 pub(super) fn layout_label(name: &str, ko: bool) -> &str {
@@ -623,10 +1096,7 @@ fn status(buf: &mut Buffer, view: &StudioFrameView<'_>, hits: &mut Hits) {
             StatusPlay,
         ),
         (
-            match (
-                ko,
-                view.protocol == bitefoundry_media::TerminalImageProtocol::Halfblock,
-            ) {
+            match (ko, view.f6_locked) {
                 (true, true) => "텍스트 보기",
                 (false, true) => "Text View",
                 (true, false) => "텍스트 보기 · F6 픽셀",
@@ -634,6 +1104,15 @@ fn status(buf: &mut Buffer, view: &StudioFrameView<'_>, hits: &mut Hits) {
             },
             normal,
             Action(ActionId::ToggleTextUi),
+        ),
+        (
+            if view.ui.ime_hangul { "한" } else { "A" },
+            if view.ui.ime_hangul {
+                s.brand_pill_style(false)
+            } else {
+                s.keycap_style()
+            },
+            Action(ActionId::ToggleIme),
         ),
         (
             if ko { "한국어" } else { "EN" },
@@ -645,6 +1124,67 @@ fn status(buf: &mut Buffer, view: &StudioFrameView<'_>, hits: &mut Hits) {
     let label = format!(" {} ", slide_label(view));
     let w = label.width() as u16;
     paint_row(buf, columns(&mut row, w), &label, normal);
+    // View modes, zoom and mouse capture at the right end when they fit beside the rest.
+    let on = |yes: bool| {
+        if yes {
+            s.nav_selection()
+        } else {
+            s.keycap_style()
+        }
+    };
+    let zoom = format!("{:.0}%", view.ui.zoom * 100.);
+    let mouse = match (ko, view.ui.mouse_capture) {
+        (true, true) => "마우스:켬",
+        (true, false) => "마우스:끔",
+        (false, true) => "Mouse:ON",
+        (false, false) => "Mouse:OFF",
+    };
+    let mut extra: Vec<(&str, Style, Option<StudioHit>)> = [
+        (ViewMode::Normal, "▭"),
+        (ViewMode::SlideSorter, "▦"),
+        (ViewMode::SlideMaster, "▤"),
+        (ViewMode::Focus, "◻"),
+    ]
+    .map(|(mode, glyph)| {
+        (
+            glyph,
+            on(view.ui.view_mode == mode),
+            Some(StatusViewMode(mode)),
+        )
+    })
+    .into();
+    extra.extend([
+        ("−", s.keycap_style(), Some(StatusZoomOut)),
+        (zoom.as_str(), normal, None),
+        ("+", s.keycap_style(), Some(StatusZoomIn)),
+        (
+            if ko { "맞춤" } else { "Fit" },
+            on(view.ui.zoom_fit),
+            Some(StatusZoomFit),
+        ),
+        (mouse, on(view.ui.mouse_capture), Some(StatusMouseCapture)),
+    ]);
+    let width = |label: &str| label.width() as u16 + 2;
+    let extra_width = |label: &str| {
+        let w = label.width() as u16;
+        if w == 1 {
+            2
+        } else {
+            w + 2
+        }
+    };
+    let need: u16 = controls.iter().map(|c| width(c.0)).sum();
+    let more: u16 = extra.iter().map(|e| extra_width(e.0)).sum();
+    if row.width >= need + more {
+        let mut right = trailing(&mut row, more);
+        for (label, style, hit) in extra {
+            let r = columns(&mut right, extra_width(label));
+            paint_row(buf, r, &format!(" {label}"), style);
+            if let Some(hit) = hit {
+                hits.push(r, hit);
+            }
+        }
+    }
     if let Some((message, level)) = &view.toast {
         let style = match level {
             ToastLevel::Error => s.error_style(),
@@ -670,6 +1210,9 @@ fn status(buf: &mut Buffer, view: &StudioFrameView<'_>, hits: &mut Hits) {
 
 // The shared editor owns composition. A draw-only copy of its caret keeps this view immutable.
 fn input(frame: &mut Frame<'_>, view: &StudioFrameView<'_>, field: Rect, multiline: bool) {
+    if multiline {
+        return edit_box(frame, view, field);
+    }
     let draft = sanitize_terminal_text(match &view.ui.edit_mode {
         EditMode::Export(state) => &state.output_path,
         _ => view.draft,
@@ -689,22 +1232,163 @@ fn input(frame: &mut Frame<'_>, view: &StudioFrameView<'_>, field: Rect, multili
     }
 }
 
+thread_local! {
+    static EDIT_SCROLL: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
+}
+
+struct WrappedEdit {
+    glyphs: Vec<(u16, u16, usize, char, u16)>,
+    row_ends: Vec<usize>,
+    last_row: u16,
+    cursor: (u16, u16),
+}
+
+fn wrap_edit_box(draft: &str, width: u16, caret: usize) -> WrappedEdit {
+    use unicode_width::UnicodeWidthChar;
+    let width = width.max(1);
+    let mut glyphs = vec![];
+    let mut row_ends = vec![];
+    let (mut row, mut col, mut cursor) = (0u16, 0u16, None);
+    for (at, c) in draft.char_indices() {
+        if c == '\n' {
+            if at == caret {
+                cursor = Some((row, col));
+            }
+            row_ends.push(at);
+            (row, col) = (row + 1, 0);
+            continue;
+        }
+        // Control characters have no width and are not drawn.
+        let w = c.width().unwrap_or(0) as u16;
+        if col + w > width && col > 0 {
+            row_ends.push(at);
+            (row, col) = (row + 1, 0);
+        }
+        if at == caret {
+            cursor = Some((row, col));
+        }
+        if w > 0 {
+            glyphs.push((row, col, at, c, w));
+        }
+        col += w;
+    }
+    row_ends.push(draft.len());
+    let (crow, ccol) = cursor.unwrap_or((row, col));
+    WrappedEdit {
+        glyphs,
+        row_ends,
+        last_row: row,
+        cursor: (crow, ccol.min(width - 1)),
+    }
+}
+
+/// Byte offset in `draft` for a terminal cell click/drag inside `edit_box`, scrolling
+/// when the pointer drags above or below `field`.
+pub(super) fn edit_box_offset(draft: &str, field: Rect, col: u16, row_y: u16) -> usize {
+    if field.is_empty() {
+        return draft.len();
+    }
+    let wrapped = wrap_edit_box(draft, field.width, draft.len());
+    let (glyphs, row_ends, last_row) = (wrapped.glyphs, wrapped.row_ends, wrapped.last_row);
+    let max_top = (last_row + 1).saturating_sub(field.height);
+    let target_row = EDIT_SCROLL.with(|cell| {
+        let top = cell.get().min(max_top);
+        if row_y < field.y {
+            let next = top.saturating_sub(field.y - row_y);
+            cell.set(next);
+            next
+        } else if row_y >= field.bottom() {
+            let next = (top + (row_y - field.bottom()) + 1).min(max_top);
+            cell.set(next);
+            (next + field.height - 1).min(last_row)
+        } else {
+            (top + (row_y - field.y)).min(last_row)
+        }
+    });
+    let target_col = col.saturating_sub(field.x);
+    for (r, c, at, _, w) in glyphs {
+        if r == target_row && target_col < c + w {
+            return at;
+        }
+    }
+    row_ends
+        .get(usize::from(target_row))
+        .copied()
+        .unwrap_or(draft.len())
+}
+
+/// The draft wrapped to `field` with its selection, caret and composing syllable underlined.
+fn edit_box(frame: &mut Frame<'_>, view: &StudioFrameView<'_>, field: Rect) {
+    if field.is_empty() {
+        return;
+    }
+    let s = &view.styles;
+    let draft = view.draft;
+    let caret = draft.floor_char_boundary(view.editor.caret);
+    let selection = (view.manip.text_draft.as_ref())
+        .and_then(|d| d.selection)
+        .map(|(a, b)| a.min(b)..a.max(b));
+    let composing = (view.preedit.as_deref())
+        .filter(|p| draft[..caret].ends_with(p))
+        .map(|p| caret - p.len()..caret);
+    let wrapped = wrap_edit_box(draft, field.width, caret);
+    let (glyphs, last_row, (crow, ccol)) = (wrapped.glyphs, wrapped.last_row, wrapped.cursor);
+    let max_top = (last_row + 1).saturating_sub(field.height);
+    let top = EDIT_SCROLL.with(|cell| {
+        let mut t = cell.get().min(max_top);
+        if crow < t {
+            t = crow;
+        } else if crow >= t + field.height {
+            t = crow + 1 - field.height;
+        }
+        cell.set(t);
+        t
+    });
+    let buf = frame.buffer_mut();
+    fill_surface(buf, field, s.composer_style());
+    for (r, c, at, ch, w) in glyphs {
+        if r < top || r - top >= field.height {
+            continue;
+        }
+        let mut style = s.composer_style();
+        if selection.as_ref().is_some_and(|sel| sel.contains(&at)) {
+            style = s.nav_selection();
+        }
+        if composing.as_ref().is_some_and(|p| p.contains(&at)) {
+            style = style.add_modifier(Modifier::UNDERLINED);
+        }
+        let symbol = ch.encode_utf8(&mut [0; 4]).to_owned();
+        buf.set_stringn(field.x + c, field.y + r - top, symbol, w.into(), style);
+    }
+    frame.set_cursor_position((field.x + ccol, field.y + crow - top));
+}
+
 fn notes(frame: &mut Frame<'_>, view: &StudioFrameView<'_>, hits: &mut Hits, area: Rect) {
     let Some(divider) = area.rows().next() else {
         return;
     };
     let s = &view.styles;
     let label = if view.ui.ko {
-        " ▾ 발표자 노트"
+        " ▾ 발표자 노트 "
     } else {
-        " ▾ Speaker notes"
+        " ▾ Speaker notes "
     };
     let editing = matches!(
         view.ui.edit_mode,
         EditMode::InlineText { is_notes: true, .. }
     );
-    paint_row(frame.buffer_mut(), divider, label, s.title(editing));
-    hits.push(divider, Action(ActionId::EditNotes));
+    // A rule to drag the pane by, with its title to edit the notes.
+    let rule = format!("─{label}{}", "─".repeat(divider.width.into()));
+    paint_row(frame.buffer_mut(), divider, &rule, s.title(editing));
+    hits.push(divider, NotesDivider);
+    let title = (label.width() as u16 + 1).min(divider.width);
+    hits.push(
+        Rect {
+            width: title,
+            ..divider
+        },
+        Action(ActionId::EditNotes),
+    );
     if editing {
         let save = if view.ui.ko { "[저장]" } else { "[Save]" };
         let w = divider.width.min(save.width() as u16);
@@ -747,38 +1431,57 @@ fn export(
             s.keycap_style()
         }
     };
+    // Same order as the pixel dialog's format row.
     let formats = if ko {
-        ["PDF", "PNG", "마크다운", "인쇄"]
+        ["PDF", "PNG", "마크다운", "인쇄", "HTML", "SVG"]
     } else {
-        ["PDF", "PNG", "Markdown", "Print"]
+        ["PDF", "PNG", "Markdown", "Print", "HTML", "SVG"]
     };
-    let layouts = if ko {
-        ["슬라이드", "노트", "2쪽", "4쪽", "6쪽"]
+    // Show 3-up between 2-up and 4-up while keeping ExportHit::PdfLayout(5) for Handout3.
+    let layouts: [(usize, crate::export::PdfLayout, &str); 6] = if ko {
+        [
+            (0, Deck, "슬라이드"),
+            (1, Notes, "노트"),
+            (2, Handout2, "2쪽"),
+            (5, Handout3, "3쪽"),
+            (3, Handout4, "4쪽"),
+            (4, Handout6, "6쪽"),
+        ]
     } else {
-        ["Slides", "Notes", "2-up", "4-up", "6-up"]
+        [
+            (0, Deck, "Slides"),
+            (1, Notes, "Notes"),
+            (2, Handout2, "2-up"),
+            (5, Handout3, "3-up"),
+            (3, Handout4, "4-up"),
+            (4, Handout6, "6-up"),
+        ]
     };
-    let mut options = |labels: &[&str], selected: usize, id: fn(usize) -> Hit| {
-        let items = labels
+    let mut row_buttons = |items: &[(&str, bool, Hit)]| {
+        let built: Vec<_> = items
             .iter()
-            .enumerate()
-            .map(|(i, label)| (*label, active(i == selected), hit(id(i))))
-            .collect::<Vec<_>>();
-        buttons(frame.buffer_mut(), hits, rows(&mut area, 1), &items);
+            .map(|&(label, on, id)| (label, active(on), hit(id)))
+            .collect();
+        buttons(frame.buffer_mut(), hits, rows(&mut area, 1), &built);
     };
-    options(&formats, state.format_idx, Hit::Format);
-    options(
-        &layouts,
-        [Deck, Notes, Handout2, Handout4, Handout6]
-            .iter()
-            .position(|&v| v == state.layout)
-            .unwrap(),
-        Hit::PdfLayout,
-    );
-    options(
-        &["96 DPI", "150 DPI", "300 DPI"],
-        [96, 150, 300].iter().position(|&v| v == state.dpi).unwrap(),
-        Hit::Dpi,
-    );
+    let format_items: Vec<_> = formats
+        .iter()
+        .enumerate()
+        .map(|(i, &label)| (label, i == state.format_idx, Hit::Format(i)))
+        .collect();
+    row_buttons(&format_items);
+    let layout_items: Vec<_> = layouts
+        .iter()
+        .map(|&(idx, layout, label)| (label, layout == state.layout, Hit::PdfLayout(idx)))
+        .collect();
+    row_buttons(&layout_items);
+    let dpi_items = [96, 150, 300]
+        .iter()
+        .enumerate()
+        .zip(["96 DPI", "150 DPI", "300 DPI"])
+        .map(|((i, &v), label)| (label, v == state.dpi, Hit::Dpi(i)))
+        .collect::<Vec<_>>();
+    row_buttons(&dpi_items);
     let toggle = rows(&mut area, 1);
     let label = format!(
         "[{}] {}",
@@ -813,24 +1516,39 @@ fn export(
             status,
         );
     }
-    let submit = if state.format_idx == 3 {
-        ActionId::PrintDeck.label(ko)
-    } else if ko {
-        "내보내기"
-    } else {
-        "Export"
-    };
+    let cancel = (
+        if ko { "취소" } else { "Cancel" },
+        s.keycap_style(),
+        hit(Hit::Cancel),
+    );
+    if state.format_idx == 3 {
+        // Printing leads with saving the PDF, as the pixel dialog's Ctrl+S button does.
+        let save_pdf = ModalItem(super::export_dialog::SAVE_PDF);
+        let print = ActionId::PrintDeck.label(ko);
+        buttons(
+            frame.buffer_mut(),
+            hits,
+            footer,
+            &[
+                (
+                    if ko { "PDF로 저장" } else { "Save PDF" },
+                    s.brand_pill_style(false),
+                    save_pdf,
+                ),
+                (print, s.keycap_style(), hit(Hit::Submit)),
+                cancel,
+            ],
+        );
+        return;
+    }
+    let submit = if ko { "내보내기" } else { "Export" };
     buttons(
         frame.buffer_mut(),
         hits,
         footer,
         &[
             (submit, s.brand_pill_style(false), hit(Hit::Submit)),
-            (
-                if ko { "취소" } else { "Cancel" },
-                s.keycap_style(),
-                hit(Hit::Cancel),
-            ),
+            cancel,
         ],
     );
 }
@@ -856,6 +1574,28 @@ fn modal(
         hits.push(area, ModalBackdrop);
     }
     let (title, height) = match mode {
+        EditMode::ThemePicker => {
+            if let Some(state) = view.theme_picker {
+                let hovered = match view.ui.hover {
+                    Some(ThemePickerRow(i)) => Some(i),
+                    _ => None,
+                };
+                let mut state = state.clone();
+                let layout = bitefoundry_theme::draw_theme_picker_layout(
+                    frame,
+                    area,
+                    &mut state,
+                    s.tokens(),
+                    hovered,
+                );
+                hits.push(area, ThemePickerBackdrop);
+                hits.push(layout.modal_area, ModalCard);
+                for (i, row) in layout.row_rects {
+                    hits.push(row, ThemePickerRow(i));
+                }
+            }
+            return;
+        }
         EditMode::Confirm(spec) => {
             let layout = render_confirm_modal_with_layout(frame.buffer_mut(), area, spec, s);
             hits.push(layout.modal, ModalCard);
@@ -927,19 +1667,54 @@ fn modal(
         EditMode::InlineText {
             label,
             is_notes: false,
-            ..
+            shape_id,
         } if canvas.height >= 3 => {
-            let card = Rect {
-                height: 3,
-                ..canvas
-            };
+            // Over the edited shape, tall enough for the draft's lines.
+            let over = shape_id
+                .and_then(|id| hits.find_rect(|h| *h == CanvasShape(id)))
+                .or_else(|| {
+                    let [x, y, w, h] = super::canvas_edit::active_placeholder_rect()?;
+                    let size = &view.deck.summary().slide_size;
+                    let page = (size.cx_emu as f32 / 12700., size.cy_emu as f32 / 12700.);
+                    let card = stage(canvas, size.cx_emu as f32, size.cy_emu as f32, view.cell_px);
+                    let inner = card.inner(Margin::new(1, 1));
+                    let r = project(
+                        inner,
+                        page,
+                        Transform2D {
+                            off_x: (x * 12700.).round() as i64,
+                            off_y: (y * 12700.).round() as i64,
+                            ext_cx: (w * 12700.).round() as i64,
+                            ext_cy: (h * 12700.).round() as i64,
+                            ..Default::default()
+                        },
+                    );
+                    (!r.is_empty()).then_some(r)
+                })
+                .unwrap_or(Rect {
+                    height: 3.min(canvas.height.saturating_sub(2)).max(1),
+                    ..canvas
+                });
+            let lines = view.draft.split('\n').count().max(1) as u16;
+            let width = (over.width + 2).max(24).min(canvas.width);
+            let height = (over.height.max(lines) + 2).clamp(3, canvas.height.min(12));
+            let card = Rect::new(
+                over.x
+                    .saturating_sub(1)
+                    .clamp(canvas.x, canvas.right() - width),
+                over.y
+                    .saturating_sub(1)
+                    .clamp(canvas.y, canvas.bottom() - height),
+                width,
+                height,
+            );
             let hint = match (view.ui.table_cell.is_some(), ko) {
                 (_, true) if super::popovers::active(view) => " Enter 적용 · Esc 취소 ",
                 (_, false) if super::popovers::active(view) => " Enter apply · Esc cancel ",
-                (true, true) => " Tab/Shift+Tab 셀 이동 · Enter/Esc 완료 ",
-                (true, false) => " Tab/Shift+Tab move · Enter/Esc done ",
-                (false, true) => " Enter 줄바꿈 · Ctrl+Enter/Esc 완료 ",
-                (false, false) => " Enter newline · Ctrl+Enter/Esc done ",
+                (true, true) => " Tab/Shift+Tab 셀 이동 · Enter 완료 · Esc 취소 ",
+                (true, false) => " Tab/Shift+Tab move · Enter done · Esc cancel ",
+                (false, true) => " Enter 줄바꿈 · Ctrl/Alt+Enter 완료 · Esc 취소 ",
+                (false, false) => " Enter newline · Ctrl/Alt+Enter done · Esc cancel ",
             };
             fill_surface(frame.buffer_mut(), card, s.surface_bar_style());
             frame.render_widget(
@@ -951,6 +1726,13 @@ fn modal(
             );
             let field = card.inner(Margin::new(1, 1));
             hits.push(card, ModalCard);
+            if !super::popovers::active(view) && card.width > 12 {
+                let done = if ko { "[완료]" } else { "[Done]" };
+                let w = done.width() as u16;
+                let pill = Rect::new(card.right() - w - 1, card.y, w, 1);
+                paint_row(frame.buffer_mut(), pill, done, s.brand_pill_style(false));
+                hits.push(pill, NotesSave);
+            }
             hits.push(field, ModalInput);
             input(frame, view, field, true);
             return;
@@ -963,6 +1745,9 @@ fn modal(
         EditMode::Export(state) => (super::export_dialog::title(state, ko), 12),
         EditMode::Help => (ActionId::OpenHelp.label(ko), 24),
         EditMode::Normal => unreachable!(),
+        EditMode::Dialog(state) => {
+            return super::dialogs::paint_dialog_text(frame, area, s, state, view.editor, hits);
+        }
     };
     apply_backdrop_scrim(frame.buffer_mut(), area, s.tokens());
     let card = centered_modal_rect(area, 70, height);
@@ -992,11 +1777,16 @@ fn modal(
             start = help_scroll.min(shortcuts.len() - visible);
             let footer = Rect::new(inner.x, cols.bottom(), inner.width, 1);
             let label = if ko { "단축키" } else { "Shortcuts" };
+            let hint = if ko {
+                "↑/↓ 스크롤"
+            } else {
+                "↑/↓ scroll"
+            };
             paint_row(
                 frame.buffer_mut(),
                 footer,
                 &format!(
-                    " {label} {}–{} / {}",
+                    " {label} {}–{} / {} · {hint}",
                     start + 1,
                     start + visible,
                     shortcuts.len()
@@ -1052,6 +1842,16 @@ pub fn popover_items(view: &StudioFrameView<'_>, hits: &Hits) -> Vec<String> {
             Choice::Theme(i) => bitefoundry_pptx::builtin_themes()[i].0.into(),
             Choice::Font(name) => name,
             Choice::FontSize(sz) => (sz as f32 / 100.).to_string(),
+            Choice::ShapePreset(preset) => super::popovers::SHAPE_GALLERY
+                .iter()
+                .find(|i| i.preset == preset)
+                .map_or(preset, |i| if ko { i.label_ko } else { i.label_en })
+                .into(),
+            Choice::TableStyle(i) => super::popovers::table_style_presets()[i].1.into(),
+            Choice::Paste(i) => {
+                let (en, kr) = super::popovers::PASTE_SPECIAL[i];
+                if ko { kr } else { en }.into()
+            }
             Choice::Color(Some([r, g, b])) => format!("#{r:02X}{g:02X}{b:02X}"),
             Choice::Color(None) => match (view.ui.active_popover, ko) {
                 (Some(RibbonPopover::ColorPicker(super::ColorTarget::Text)), true) => "자동",
@@ -1065,20 +1865,41 @@ pub fn popover_items(view: &StudioFrameView<'_>, hits: &Hits) -> Vec<String> {
 }
 
 fn popover(frame: &mut Frame<'_>, view: &StudioFrameView<'_>, hits: &mut Hits, pop: RibbonPopover) {
+    use super::{chrome::Choice, ColorTarget};
+    use RibbonPopover as Menu;
     let items = popover_items(view, hits);
+    let choices = super::chrome::popover_items(view, hits, None);
     let area = frame.area();
-    let width =
-        (items.iter().map(|s| s.width()).max().unwrap_or(0) + 4).min(area.width.into()) as u16;
-    let height = (items.len() + 2).min(area.height.into()) as u16;
-    let (x, y) = match pop {
-        RibbonPopover::ContextMenu { x, y, .. } => (x, y),
-        RibbonPopover::Overflow => (area.right() - width, view.layout.top.bottom()),
-        RibbonPopover::FontSizePicker => (
-            hits.find_rect(|h| *h == Action(ActionId::FontSize))
-                .map_or(view.layout.canvas.x, |r| r.x),
+    let fonts = matches!(pop, Menu::FontPicker);
+    let swatches = matches!(pop, Menu::ColorPicker(_));
+    let label_w = items.iter().map(|s| s.width()).max().unwrap_or(0);
+    let width = (label_w + 4 + if swatches { 3 } else { 0 })
+        .max(if fonts { 24 } else { 0 })
+        .min(area.width.into()) as u16;
+    let height = (items.len() + 2 + usize::from(fonts)).min(area.height.into()) as u16;
+    // Under the ribbon button that opened it.
+    let below = |id| {
+        let x = hits.find_rect(|h| *h == Action(id)).map(|r| r.x);
+        (
+            x.unwrap_or(view.layout.left.right()),
             view.layout.top.bottom(),
-        ),
-        _ => (view.layout.left.right(), view.layout.top.bottom()),
+        )
+    };
+    let (x, y) = match pop {
+        Menu::ContextMenu { x, y, .. } => (x, y),
+        Menu::Overflow => (area.right() - width, view.layout.top.bottom()),
+        Menu::LayoutGallery => below(ActionId::LayoutGallery),
+        Menu::ThemeGallery => below(ActionId::ThemeGallery),
+        Menu::ShapeGallery => below(ActionId::ShapeGallery),
+        Menu::ArrangeMenu => below(ActionId::ArrangeMenu),
+        Menu::FontPicker => below(ActionId::FontFamily),
+        Menu::FontSizePicker => below(ActionId::FontSize),
+        Menu::ColorPicker(ColorTarget::Text) => below(ActionId::TextColor),
+        Menu::ColorPicker(ColorTarget::Fill) => below(ActionId::ShapeFill),
+        Menu::ColorPicker(ColorTarget::Outline) => below(ActionId::ShapeOutline),
+        Menu::TableGridPicker { .. } => below(ActionId::InsertTable),
+        Menu::TableStylePicker => below(ActionId::TableStyleGallery),
+        Menu::PasteSpecialMenu => below(ActionId::PasteSpecial),
     };
     let card = Rect::new(
         x.clamp(area.x, area.right() - width),
@@ -1093,7 +1914,18 @@ fn popover(frame: &mut Frame<'_>, view: &StudioFrameView<'_>, hits: &mut Hits, p
         Block::bordered().border_style(view.styles.accent_bold_style()),
         card,
     );
-    let inner = card.inner(Margin::new(1, 1));
+    let mut inner = card.inner(Margin::new(1, 1));
+    if fonts && !inner.is_empty() {
+        let field = rows(&mut inner, 1);
+        let filter = format!(" / {}_", inline(&view.ui.font_filter));
+        paint_row(
+            frame.buffer_mut(),
+            field,
+            &filter,
+            view.styles.composer_style(),
+        );
+        hits.push(field, PopoverSearchInput);
+    }
     let offset = selection_offset(
         view.ui.popover_selected,
         items.len(),
@@ -1101,21 +1933,26 @@ fn popover(frame: &mut Frame<'_>, view: &StudioFrameView<'_>, hits: &mut Hits, p
         0,
     );
     for (row, (i, label)) in inner.rows().zip(items.into_iter().enumerate().skip(offset)) {
-        let hit = if matches!(pop, RibbonPopover::ContextMenu { .. }) {
+        let hit = if matches!(pop, Menu::ContextMenu { .. }) {
             ContextMenuItem(i)
         } else {
             PopoverItem(i)
         };
-        paint_row(
-            frame.buffer_mut(),
-            row,
-            &format!(" {label}"),
-            if view.ui.popover_selected == i || view.ui.hover == Some(hit) {
-                view.styles.nav_selection()
-            } else {
-                view.styles.primary_style()
-            },
-        );
+        let style = if view.ui.popover_selected == i || view.ui.hover == Some(hit) {
+            view.styles.nav_selection()
+        } else {
+            view.styles.primary_style()
+        };
+        let buf = frame.buffer_mut();
+        if let Some(Choice::Color(rgb)) = choices.get(i).filter(|_| swatches) {
+            paint_row(buf, row, &format!("    {label}"), style);
+            if let Some([r, g, b]) = *rgb {
+                let swatch = Rect::new(row.x + 1, row.y, row.width.saturating_sub(1).min(2), 1);
+                buf.set_style(swatch, Style::default().bg(Color::Rgb(r, g, b)));
+            }
+        } else {
+            paint_row(buf, row, &format!(" {label}"), style);
+        }
         hits.push(row, hit);
     }
 }
@@ -1171,13 +2008,32 @@ pub fn draw_text_ui_scrolled(
     top(buf, view, hits);
     outline(buf, view, hits, layout.left);
     hits.push(layout.canvas, CanvasStage);
-    slide_card(buf, view, hits, layout.canvas, view.scene);
+    match view.ui.view_mode {
+        ViewMode::SlideSorter => sorter(buf, view, hits, layout.canvas),
+        ViewMode::SlideMaster => master_canvas(buf, view, hits, layout.canvas),
+        ViewMode::Normal | ViewMode::Focus => {
+            slide_card(buf, view, hits, layout.canvas, view.scene)
+        }
+    }
+    if view.ui.view_mode == ViewMode::Focus && !layout.canvas.is_empty() {
+        let label = if view.ui.ko {
+            "[집중 모드 끝내기 · Esc]"
+        } else {
+            "[Exit focus · Esc]"
+        };
+        let w = (label.width() as u16).min(layout.canvas.width);
+        let r = Rect::new(layout.canvas.right() - w, layout.canvas.y, w, 1);
+        paint_row(buf, r, label, view.styles.brand_pill_style(false));
+        hits.push(r, FocusExit);
+    }
     notes(frame, view, hits, layout.notes);
     if let Some(drawer) = view.right_drawer {
         let rect = layout.right_drawer_overlay.unwrap_or(layout.right_drawer);
         fill_surface(frame.buffer_mut(), rect, view.styles.canvas_style());
         if drawer.kind == super::DrawerKind::Format {
             super::format_drawer::render_text(frame, rect, view, hits);
+        } else if let Some(render) = super::text_drawer(drawer.kind) {
+            render(frame, rect, view, hits);
         } else if !rect.is_empty() {
             super::review_drawer::render_text_drawer(frame, rect, view, hits);
         }
@@ -1387,7 +2243,7 @@ mod tests {
         app.perform_action(ActionId::EditNotes);
         app.draft = "발표자 메모".into();
         app.commit_inline_edit();
-        app.perform_action(ActionId::InsertTable);
+        super::super::popovers::table_grid_insert(&mut app, 3, 3)?;
         let slide = app.ui.selected_slide_id;
         let shape = app.ui.selected_shape_id.unwrap();
         app.perform_action(ActionId::ToggleTextUi);
@@ -1576,6 +2432,180 @@ mod tests {
         assert!(state.overwrite);
         click(&mut app, ModalItem(export_hit_id(Cancel)))?;
         assert!(matches!(app.ui.edit_mode, EditMode::Normal));
+        Ok(())
+    }
+
+    #[test]
+    fn text_ui_dogfood_regressions() -> anyhow::Result<()> {
+        use super::super::export_dialog::{export_hit_id, ExportHit::PdfLayout};
+        use crate::audit::SlideAudit;
+        use bitefoundry_pptx::{CommentAnchor, PptxEdit};
+        let mut app = StudioApp::blank(false, true)?;
+        // 1. IME indicator toggles A -> 한.
+        let (text, hits) = draw(&mut app, 120, 40)?;
+        assert!(hits
+            .find_rect(|h| *h == Action(ActionId::ToggleIme))
+            .is_some());
+        assert!(!text.contains(" 한 "));
+        app.perform_action(ActionId::ToggleIme);
+        assert!(draw(&mut app, 120, 40)?.0.contains(" 한 "));
+        app.perform_action(ActionId::ToggleIme);
+
+        // 2. InsertTableGrid in Text UI opens InsertTable dialog instead of empty grid popover.
+        app.perform_action(ActionId::InsertTableGrid);
+        assert!(matches!(app.ui.edit_mode, EditMode::Dialog(_)));
+        assert!(app.ui.active_popover.is_none());
+        app.cancel_inline_edit();
+
+        // 3. Default inserted table with text has zero low_contrast audit findings.
+        super::super::popovers::table_grid_insert(&mut app, 2, 2)?;
+        let slide_id = app.ui.selected_slide_id;
+        let table_id = app.ui.selected_shape_id.unwrap();
+        let mut table = app
+            .session
+            .deck()
+            .tables(slide_id)?
+            .into_iter()
+            .find(|(id, _)| *id == table_id)
+            .unwrap()
+            .1;
+        table.rows[0].cells[0].text = super::super::text_body("Item", false);
+        table.rows[1].cells[0].text = super::super::text_body("10", false);
+        app.apply_deck_edits(
+            &[PptxEdit::SetTable {
+                slide_id,
+                shape_id: Some(table_id),
+                xfrm: None,
+                table,
+            }],
+            None,
+        )?;
+        let report = SlideAudit::run(app.session.deck())?;
+        assert!(
+            !report.findings.iter().any(|f| f.check == "low_contrast"),
+            "{:?}",
+            report.findings
+        );
+
+        // 4. Inline edit renders [Done], updates title on F8 mid-edit, and commits cleanly.
+        app.perform_action(ActionId::EditTitle);
+        assert!(draw(&mut app, 120, 40)?.0.contains("Edit title"));
+        app.perform_action(ActionId::ToggleLang);
+        let (text, hits) = draw(&mut app, 120, 40)?;
+        assert!(text.contains("제목 편집") && text.contains("[완료]"));
+        assert!(hits.find_rect(|h| *h == NotesSave).is_some());
+        app.perform_action(ActionId::ToggleLang);
+        app.cancel_inline_edit();
+
+        // 5. Review drawer separates Resolve/Delete and offers CommentEdit on comment headings.
+        app.apply_deck_edits(
+            &[PptxEdit::AddComment {
+                slide_id,
+                author: "Ada".into(),
+                text: "Check".into(),
+                anchor: CommentAnchor::Slide,
+            }],
+            None,
+        )?;
+        app.perform_action(ActionId::ToggleReviewDrawer);
+        let (text, hits) = draw(&mut app, 120, 40)?;
+        assert!(text.contains("Resolve Delete"), "{text}");
+        assert!(hits.find_rect(|h| *h == CommentEdit(0)).is_some());
+
+        // 6. Audit summary fits cleanly inside 120x40 docked drawer.
+        app.perform_action(ActionId::ToggleAuditDrawer);
+        let (text, _) = draw(&mut app, 120, 40)?;
+        assert!(text.contains("info"), "{text}");
+        app.right_drawer = None;
+
+        // 7. Export modal shows 3-up between 2-up and 4-up while keeping PdfLayout(5).
+        app.perform_action(ActionId::ExportPdf);
+        let (_, hits) = draw(&mut app, 100, 30)?;
+        let x = |i| {
+            hits.find_rect(|h| *h == ModalItem(export_hit_id(PdfLayout(i))))
+                .unwrap()
+                .x
+        };
+        assert!(x(2) < x(5) && x(5) < x(3) && x(3) < x(4));
+        app.cancel_inline_edit();
+
+        // 8. --read-only badge is visible and blocks edits immediately.
+        app.dirty = false;
+        app.read_only = true;
+        assert!(draw(&mut app, 120, 40)?.0.contains("READ-ONLY"));
+        let slides_before = app.session.deck().slides().len();
+        app.perform_action(ActionId::NewSlide);
+        assert_eq!(app.session.deck().slides().len(), slides_before);
+        assert!(!app.dirty);
+        app.perform_action(ActionId::EditTitle);
+        assert!(matches!(app.ui.edit_mode, EditMode::Normal));
+
+        // 9. CLI help lists enum values and schema validation reports accepted enum values.
+        use clap::CommandFactory;
+        let mut cmd = crate::cli::Cli::command();
+        let chart = cmd.find_subcommand_mut("chart").unwrap();
+        let help = chart.render_long_help().to_string();
+        assert!(help.contains("col | bar"), "{help}");
+        assert!(cmd
+            .find_subcommand("core-properties")
+            .unwrap()
+            .get_arguments()
+            .any(|a| a.get_id() == "category"));
+        let err = crate::api::execute(
+            &crate::ops::PathScope::default(),
+            "chart",
+            &serde_json::json!({
+                "path": "x.pptx",
+                "action": "upsert",
+                "slide_id": 256,
+                "kind": "column",
+                "series": []
+            }),
+            4000,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("expected one of:") && err.contains("col"),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn slide_card_without_a_scene_matches_the_scene() -> anyhow::Result<()> {
+        let area = Rect::new(0, 0, 120, 40);
+        for (session, new_slide) in [
+            (DeckSession::open("tests/fixtures/deck_kr.pptx")?, false),
+            (DeckSession::blank()?, true),
+        ] {
+            let mut app = StudioApp::new(session, true, true);
+            if new_slide {
+                app.perform_action(ActionId::NewSlide);
+            }
+            app.layout = StudioLayout::compute(area, &app.ui);
+            let scene = app.ensure_scene(app.ui.selected_slide_id)?.clone();
+            let view = app.frame_view();
+            let card = |scene| {
+                let (mut buf, mut hits) = (Buffer::empty(area), Hits::new());
+                slide_card(&mut buf, &view, &mut hits, view.layout.canvas, scene);
+                (buf, hits)
+            };
+            let (with, with_hits) = card(Some(&scene));
+            let (without, without_hits) = card(None);
+            assert_eq!(with_hits.entries(), without_hits.entries());
+            assert_eq!(with, without);
+            let guides = with_hits
+                .entries()
+                .iter()
+                .filter(|(_, h)| matches!(h, Placeholder(_)));
+            assert_eq!(guides.count(), scene.placeholder_guides.len());
+            let shapes = with_hits
+                .entries()
+                .iter()
+                .filter(|(_, h)| matches!(h, CanvasShape(_)));
+            assert!(shapes.count() > 0 || new_slide);
+        }
         Ok(())
     }
 }

@@ -190,6 +190,144 @@ fn layout_guides_and_decorative_blips_are_separate_from_slide_hits() {
     assert_eq!(pixel(&pixels, 101, 11), [255; 4]);
 }
 
+fn text_shape(id: u32, props: &str, style: &str, text: &str) -> String {
+    shape(id, "rect", props).replace(
+        "</p:sp>",
+        &format!(
+            "{style}<p:txBody><a:bodyPr/><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>"
+        ),
+    )
+}
+
+#[test]
+fn layout_decorations_never_take_slide_placeholder_styles() {
+    let mut fonts = FontSystem::new();
+    let blank = PptxDeck::blank().unwrap();
+    let layout = blank
+        .slide_resolved(256)
+        .unwrap()
+        .slide
+        .layout_part
+        .unwrap();
+    // Shape IDs are per part: the layout's text box shares the title's ID 2.
+    let title = text_shape(2, "", "", "Title").replace(
+        "<p:nvPr/>",
+        r#"<p:nvPr><p:ph type="ctrTitle" idx="0"/></p:nvPr>"#,
+    );
+    let deck = synthetic(&title, |w| {
+        let xml = w.read_utf8(&layout).unwrap().replace(
+            "</p:spTree>",
+            &format!("{}</p:spTree>", text_shape(2, "", "", "Footer")),
+        );
+        w.stage(&layout, xml);
+    });
+    let scene = SlideScene::build(&deck, 256, &mut fonts).unwrap();
+    // Shaping may split a word into runs.
+    let size = |text: &str| {
+        runs(&scene)
+            .find(|r| !r.text.is_empty() && text.starts_with(r.text.as_str()))
+            .unwrap()
+            .size_pt
+    };
+    assert!(
+        size("Footer") < size("Title"),
+        "{} {}",
+        size("Footer"),
+        size("Title")
+    );
+    assert_eq!(scene.shape_op_ranges.len(), 1);
+    let ops = scene.shape_op_ranges[&2].clone();
+    assert!(scene.ops[ops].iter().any(|op| matches!(
+        op,
+        SceneOp::DrawText { runs, .. } if runs.iter().any(|r| r.text.starts_with("Ti"))
+    )));
+}
+
+#[test]
+fn style_font_ref_and_flipped_text() {
+    let style = r#"<p:style><a:lnRef idx="0"><a:schemeClr val="accent1"/></a:lnRef><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></p:style>"#;
+    let xml = text_shape(2, "", style, "Light").replace("<a:xfrm>", r#"<a:xfrm flipH="1">"#);
+    let deck = synthetic(&xml, |_| {});
+    let scene = SlideScene::build(&deck, 256, &mut FontSystem::new()).unwrap();
+    let run = runs(&scene).find(|r| r.text == "Light").unwrap();
+    assert_eq!(run.color, [255; 4]);
+    let mut matrix = None;
+    let mut fill_matrix = None;
+    for op in &scene.ops {
+        match op {
+            SceneOp::PushTransform(m) => matrix = Some(*m),
+            SceneOp::FillPath { .. } if fill_matrix.is_none() => fill_matrix = matrix,
+            SceneOp::DrawText { .. } => break,
+            _ => {}
+        }
+    }
+    assert!(fill_matrix.unwrap()[0] < 0., "geometry mirrors");
+    assert!(matrix.unwrap()[0] > 0., "text stays readable");
+}
+
+#[test]
+fn patterns_shadows_gradient_lines_and_svg_pictures() {
+    let pattern = r#"<a:pattFill prst="dkVert"><a:fgClr><a:srgbClr val="FF0000"/></a:fgClr><a:bgClr><a:srgbClr val="0000FF"/></a:bgClr></a:pattFill>"#;
+    let shadow = r#"<a:solidFill><a:srgbClr val="00FF00"/></a:solidFill><a:effectLst><a:outerShdw dist="190500" dir="2700000"><a:srgbClr val="000000"/></a:outerShdw></a:effectLst>"#;
+    let line = r#"<a:noFill/><a:ln w="38100"><a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="FF0000"/></a:gs><a:gs pos="100000"><a:srgbClr val="0000FF"/></a:gs></a:gsLst><a:lin ang="0"/></a:gradFill></a:ln>"#;
+    let xml = [
+        shape(2, "rect", pattern),
+        shape(3, "rect", shadow),
+        shape(4, "rect", line),
+    ]
+    .concat();
+    let base = synthetic(&xml, |_| {});
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#ff00ff"/></svg>"##;
+    let mut fallback = tiny_skia::Pixmap::new(2, 2).unwrap();
+    fallback.fill(tiny_skia::Color::WHITE);
+    let edit = PptxEdit::AddPicture {
+        slide_id: 256,
+        bytes: fallback.encode_png().unwrap(),
+        svg_bytes: Some(svg.to_vec()),
+        xfrm: Transform2D {
+            off_x: 3 * 1270000,
+            off_y: 127000,
+            ext_cx: 1016000,
+            ext_cy: 762000,
+            ..Default::default()
+        },
+        alt_desc: None,
+        alt_title: None,
+        crop: None,
+        effects: Default::default(),
+    };
+    let deck = patch(
+        &base,
+        &base.apply_edits(&[edit], &Default::default()).unwrap().0,
+    );
+    let mut fonts = FontSystem::new();
+    let scene = SlideScene::build(&deck, 256, &mut fonts).unwrap();
+    for kind in ["PatternFill", "EffectLayer", "GradientStroke", "DrawSvg"] {
+        assert!(
+            scene
+                .ops
+                .iter()
+                .any(|op| format!("{op:?}").starts_with(kind)),
+            "{kind}"
+        );
+    }
+    let px = render(&deck, &mut fonts);
+    let p = pixel(&px, 40, 40);
+    assert!(p == [255, 0, 0, 255] || p == [0, 0, 255, 255], "{p:?}");
+    assert_eq!(pixel(&px, 185, 75), [0, 0, 0, 255]);
+    let (left, right) = (pixel(&px, 200, 40), pixel(&px, 280, 40));
+    assert!(
+        left[0] > left[2] && right[2] > right[0],
+        "{left:?} {right:?}"
+    );
+    assert_eq!(pixel(&px, 340, 40), [255, 0, 255, 255]);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("media.pdf");
+    let pdf = pptx_cli::export::export_pdf(&deck, &out, &Default::default()).unwrap();
+    assert_eq!(pdf.pages, 1);
+    assert!(std::fs::read(&out).unwrap().starts_with(b"%PDF"));
+}
+
 #[test]
 fn crlf_offsets_point_into_original_utf8() {
     let xml = shape(2, "rect", "").replace(
@@ -440,6 +578,7 @@ fn chart_families_are_vector_scenes() {
                 },
                 x_values: vec![Some(0.), Some(2.), Some(7.)],
                 color: None,
+                ..Default::default()
             })
             .collect();
         edits.push(PptxEdit::UpsertChart {
@@ -452,14 +591,14 @@ fn chart_families_are_vector_scenes() {
                 ext_cy: 220 * 12700,
                 ..Default::default()
             }),
-            payload: ChartEditPayload {
+            payload: Box::new(ChartEditPayload {
                 kind: Some(kind),
                 grouping: Some(grouping),
                 title: Some(format!("{kind:?}")),
                 workbook_bytes: Some(chart_workbook(&deck, None, kind, &series).unwrap()),
                 series: Some(series),
                 ..Default::default()
-            },
+            }),
         });
     }
     let d = patch(
@@ -480,11 +619,11 @@ fn chart_families_are_vector_scenes() {
     let xml = parts
         .read_utf8(&part)
         .unwrap()
-        .replace("lineChart", "radarChart");
+        .replace("lineChart", "surfaceChart");
     parts.stage(&part, xml);
     let unsupported = patch(&d, &parts.into_patch_and_replay(false).unwrap().0);
     let fallback = SlideScene::build(&unsupported, 256, &mut fonts).unwrap();
-    assert!(runs(&fallback).any(|r| r.text == "radarChart"));
+    assert!(runs(&fallback).any(|r| r.text == "surfaceChart"));
     assert!(!scene
         .ops
         .iter()
@@ -603,7 +742,7 @@ fn backgrounds_and_transformed_clipping() {
         SceneOp::PushTransform([0., 1., -1., 0., 140., 20.]),
         SceneOp::PushClip([0., 0., 120., 60.]),
         SceneOp::FillPath {
-            path: geom_paths::preset_geom_path("rect", &[], 180., 180.),
+            path: geom_paths::preset_geom_path("rect", &[], 180., 180.).outline(),
             fill: SceneFill::Solid([0, 255, 0, 255]),
             even_odd: false,
         },
@@ -629,11 +768,84 @@ fn backgrounds_and_transformed_clipping() {
 }
 
 #[test]
+fn empty_and_rotated_clips_do_not_leak() {
+    use bitefoundry_pixel_ui::PixelSurface;
+    let deck = PptxDeck::blank().unwrap();
+    let mut fonts = FontSystem::new();
+    let mut scene = SlideScene::build(&deck, 256, &mut fonts).unwrap();
+    let rect = geom_paths::preset_geom_path("rect", &[], 960., 540.).outline();
+    scene.ops.extend([
+        // Disjoint nested clips form an empty clip: red fill must not paint anywhere.
+        SceneOp::PushClip([10., 10., 40., 40.]),
+        SceneOp::PushClip([100., 10., 40., 40.]),
+        SceneOp::FillPath {
+            path: rect.clone(),
+            fill: SceneFill::Solid([255, 0, 0, 255]),
+            even_odd: false,
+        },
+        SceneOp::PopClip,
+        SceneOp::PopClip,
+        // 45-degree rotated 100x100 clip centered near (300, 200): center is inside,
+        // axis-aligned bounding-box corner (300 - 65, 200 - 65) is outside the diamond.
+        SceneOp::PushTransform([
+            std::f32::consts::FRAC_1_SQRT_2,
+            std::f32::consts::FRAC_1_SQRT_2,
+            -std::f32::consts::FRAC_1_SQRT_2,
+            std::f32::consts::FRAC_1_SQRT_2,
+            300.,
+            200.,
+        ]),
+        SceneOp::PushClip([-50., -50., 100., 100.]),
+        SceneOp::FillPath {
+            path: geom_paths::preset_geom_path("rect", &[], 200., 200.).outline(),
+            fill: SceneFill::Solid([0, 200, 0, 255]),
+            even_odd: false,
+        },
+        SceneOp::PopClip,
+        SceneOp::PopTransform,
+    ]);
+    let mut data = vec![0; 960 * 540 * 4];
+    render_scene_to_surface(
+        &scene,
+        &deck,
+        deck.package().revision(),
+        &mut MediaCache::new(),
+        &mut fonts,
+        &mut SwashCache::new(),
+        &mut PixelSurface::new(&mut data, 960, 540),
+        [0., 0., 960., 540.],
+    );
+    assert_ne!(pixel(&data, 20, 20), [255, 0, 0, 255]);
+    assert_ne!(pixel(&data, 120, 20), [255, 0, 0, 255]);
+    // Inside the rotated rect (x,y) = (10,10) in local coords -> ~(300, 214).
+    assert_eq!(pixel(&data, 300, 214), [0, 200, 0, 255]);
+    // Outside the rotated rect inside its AABB corner -> must not be green.
+    assert_ne!(pixel(&data, 240, 140), [0, 200, 0, 255]);
+}
+
+#[test]
 fn custom_paths_and_presets() {
     use geom_paths::*;
-    let path=custom_geom_paths(&[r#"<a:path w="10" h="20"><a:moveTo><a:pt x="1" y="2"/></a:moveTo><a:lnTo><a:pt x="3" y="4"/></a:lnTo><a:quadBezTo><a:pt x="5" y="6"/><a:pt x="7" y="8"/></a:quadBezTo><a:close/></a:path>"#.into()],100.,100.);
+    let outline = CustomPath {
+        w: Some(10),
+        h: Some(20),
+        xml_cmds: r#"<a:moveTo><a:pt x="1" y="2"/></a:moveTo><a:lnTo><a:pt x="3" y="4"/></a:lnTo><a:quadBezTo><a:pt x="5" y="6"/><a:pt x="7" y="8"/></a:quadBezTo><a:close/>"#.into(),
+        ..Default::default()
+    };
+    let shade = CustomPath {
+        fill: Some("darken".into()),
+        stroke: Some(false),
+        ..outline.clone()
+    };
+    let rect = CustomTextRect {
+        l: "l".into(),
+        t: "vc".into(),
+        r: "r".into(),
+        b: "b".into(),
+    };
+    let g = custom_geom_paths(&[outline, shade], Some(&rect), 100., 100.);
     assert_eq!(
-        path,
+        g.paths[0].cmds,
         [
             PathCmd::MoveTo(10., 10.),
             PathCmd::LineTo(30., 20.),
@@ -641,6 +853,11 @@ fn custom_paths_and_presets() {
             PathCmd::Close
         ]
     );
+    assert_eq!(
+        (g.paths[1].fill_mode, g.paths[1].stroke),
+        (PathFillMode::Darken, false)
+    );
+    assert_eq!(g.text_rect, Some([0., 50., 100., 50.]));
     for name in [
         "ellipse",
         "triangle",
@@ -660,8 +877,8 @@ fn custom_paths_and_presets() {
         "curvedConnector5",
         "wedgeRoundRectCallout",
     ] {
-        let path = preset_geom_path(name, &[], 120., 70.);
-        assert_ne!(path, preset_geom_path("rect", &[], 120., 70.));
+        let path = preset_geom_path(name, &[], 120., 70.).outline();
+        assert_ne!(path, preset_geom_path("rect", &[], 120., 70.).outline());
         assert!(to_tiny_skia_path(&path).is_some());
     }
 }

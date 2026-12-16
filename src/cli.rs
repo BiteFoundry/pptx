@@ -4,11 +4,12 @@ use crate::{
         schemas::{fields, Method, SPECS},
     },
     mcp,
-    ops::PathScope,
+    ops::{self, PathScope},
     serve,
 };
 use anyhow::{bail, Result};
 use bitefoundry_mcp::DEFAULT_MAX_OUTPUT_CHARS;
+use bitefoundry_pptx::CoreProperties;
 use clap::{Arg, ArgAction, ArgMatches, Args, Command, CommandFactory, FromArgMatches, ValueEnum};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -57,6 +58,165 @@ fn interactive(cmd: Command) -> Command {
                 .help("Presentation to open in Slide Studio"),
         ),
     )
+}
+
+const CORE_FIELDS: [&str; 7] = [
+    "title",
+    "subject",
+    "creator",
+    "keywords",
+    "description",
+    "category",
+    "content-status",
+];
+
+/// Multi-file and package commands, outside the MCP catalog.
+fn package_commands(read_only: bool) -> [Command; 5] {
+    let path = || Arg::new("path").required(true);
+    let output = || Arg::new("output-path").long("output-path");
+    let overwrite = || {
+        Arg::new("overwrite")
+            .long("overwrite")
+            .action(ArgAction::SetTrue)
+    };
+    let ids = || Arg::new("slide-ids").long("slide-ids").value_name("IDS");
+    let mut core = Command::new("core-properties")
+        .about("Read document properties, or set the ones given")
+        .arg(path())
+        .arg(output());
+    for field in CORE_FIELDS {
+        core = core.arg(Arg::new(field).long(field))
+    }
+    [
+        Command::new("merge")
+            .about("Insert slides from --source, all unless --slide-ids")
+            .hide(read_only)
+            .arg(path())
+            .arg(Arg::new("source").long("source").required(true))
+            .arg(ids())
+            .arg(
+                Arg::new("index")
+                    .long("index")
+                    .value_parser(clap::value_parser!(usize)),
+            )
+            .arg(output())
+            .arg(overwrite()),
+        Command::new("split")
+            .about("Write slide groups to --output-dir as part-001.pptx and on")
+            .hide(read_only)
+            .arg(path())
+            .arg(Arg::new("groups").long("groups").value_name("IDS;IDS"))
+            .arg(
+                Arg::new("every")
+                    .long("every")
+                    .value_parser(clap::value_parser!(usize)),
+            )
+            .arg(Arg::new("output-dir").long("output-dir").required(true))
+            .arg(overwrite()),
+        Command::new("diff")
+            .about("Compare two decks; --detail lists every change")
+            .arg(path())
+            .arg(Arg::new("other").required_unless_present("other-path"))
+            .arg(Arg::new("other-path").long("other").conflicts_with("other"))
+            .arg(Arg::new("detail").long("detail").action(ArgAction::SetTrue)),
+        core,
+        Command::new("custom-show")
+            .about("List, upsert or delete custom shows")
+            .arg(path())
+            .arg(
+                Arg::new("action")
+                    .long("action")
+                    .value_parser(["list", "upsert", "delete"])
+                    .default_value("list"),
+            )
+            .arg(
+                Arg::new("id")
+                    .long("id")
+                    .value_parser(clap::value_parser!(u32)),
+            )
+            .arg(Arg::new("name").long("name"))
+            .arg(ids())
+            .arg(output()),
+    ]
+}
+
+/// Slide IDs as `256,257` or `[256,257]`.
+fn slide_ids(raw: &str) -> Result<Vec<u32>> {
+    raw.trim_matches(|c: char| c == '[' || c == ']' || c.is_whitespace())
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| Ok(s.parse()?))
+        .collect()
+}
+
+fn run_package(scope: &PathScope, name: &str, m: &ArgMatches, ro: bool) -> Result<Value> {
+    let s = |k: &str| m.get_one::<String>(k).map(String::as_str);
+    let ids = |k: &str| slide_ids(s(k).unwrap_or_default());
+    let write = match name {
+        "core-properties" => CORE_FIELDS.iter().any(|f| s(f).is_some()),
+        "custom-show" => s("action") != Some("list"),
+        "diff" => false,
+        _ => true,
+    };
+    if ro && write {
+        bail!("writes disabled by --read-only")
+    }
+    let path = s("path").unwrap();
+    Ok(match name {
+        "merge" => ops::merge(
+            scope,
+            path,
+            s("source").unwrap(),
+            &ids("slide-ids")?,
+            m.get_one("index").copied(),
+            s("output-path"),
+            m.get_flag("overwrite"),
+        )?,
+        "split" => {
+            let groups = s("groups")
+                .map(|g| g.split(';').map(slide_ids).collect::<Result<_>>())
+                .transpose()?
+                .unwrap_or_default();
+            ops::split(
+                scope,
+                path,
+                groups,
+                m.get_one("every").copied(),
+                s("output-dir").unwrap(),
+                m.get_flag("overwrite"),
+            )?
+        }
+        "diff" => ops::diff(
+            scope,
+            path,
+            s("other").or(s("other-path")).unwrap(),
+            m.get_flag("detail"),
+        )?,
+        "core-properties" => {
+            let field = |k: &str| s(k).map(String::from);
+            let patch = CoreProperties {
+                title: field("title"),
+                subject: field("subject"),
+                creator: field("creator"),
+                keywords: field("keywords"),
+                description: field("description"),
+                category: field("category"),
+                content_status: field("content-status"),
+                ..Default::default()
+            };
+            ops::core_properties(scope, path, patch, s("output-path"))?
+        }
+        _ => ops::custom_show(
+            scope,
+            path,
+            s("action").unwrap(),
+            m.get_one("id").copied(),
+            s("name").map(String::from),
+            ids("slide-ids")?,
+            s("output-path"),
+        )?,
+    })
 }
 
 pub struct Cli;
@@ -123,14 +283,19 @@ impl CommandFactory for Cli {
                         _ => {}
                     }
                     if k == "action" {
-                        arg = arg.help(s.actions)
+                        arg = arg.help(s.actions);
+                    } else if let Some(values) = prop["enum"].as_array() {
+                        let list: Vec<&str> = values.iter().filter_map(Value::as_str).collect();
+                        if !list.is_empty() {
+                            arg = arg.help(list.join(" | "));
+                        }
                     }
                 }
                 sub = sub.arg(arg)
             }
             cmd = cmd.subcommand(sub);
         }
-        cmd
+        cmd.subcommands(package_commands(read_only))
     }
 
     fn command_for_update() -> Command {
@@ -179,6 +344,17 @@ pub async fn run(cli: ArgMatches) -> Result<()> {
         }
         Some(pair) => pair,
     };
+    if package_commands(false).iter().any(|c| c.get_name() == name) {
+        let value = run_package(&PathScope::new(root)?, name, m, ro)?;
+        let compact = value.to_string();
+        if compact.chars().count() > max {
+            bail!("raise --max-output-chars for this response")
+        }
+        let pretty = serde_json::to_string_pretty(&value)?;
+        let fits = !cli.get_flag("json") && pretty.chars().count() <= max;
+        println!("{}", if fits { pretty } else { compact });
+        return Ok(());
+    }
     let (i, s) = SPECS
         .iter()
         .enumerate()
