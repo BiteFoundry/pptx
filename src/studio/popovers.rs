@@ -10,8 +10,8 @@ use bitefoundry_pixel_ui::{DrawCtx, UiFontRole};
 use bitefoundry_pptx::{
     ChartAxisKind, ChartAxisSpec, ChartDataLabelSpec, ChartEditPayload, ChartGrouping, ChartKind,
     ChartLegendSpec, ChartSeriesData, ChartSummary, ColorSpec, ColorTransform, CropRect, FillSpec,
-    GraphicFrameKind, HyperlinkAction, PictureEffects, PptxDeck, PptxEdit, ShapeKind, ShapeNode,
-    TextBody, Transform2D,
+    GraphicFrameKind, HyperlinkAction, MediaInput, MediaKind, PictureEffects, PptxDeck, PptxEdit,
+    ShapeKind, ShapeNode, TextBody, Transform2D,
 };
 use bitefoundry_tui_mouse::HitMap;
 use ratatui::crossterm::event::{Event, KeyCode, KeyModifiers, MouseButton, MouseEventKind};
@@ -374,7 +374,7 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
 }
 
 /// The file chosen in a picker field, resolved inside the session's path scope.
-fn picked(app: &StudioApp, state: &DialogState, id: &str) -> Result<Option<PathBuf>> {
+pub(super) fn picked(app: &StudioApp, state: &DialogState, id: &str) -> Result<Option<PathBuf>> {
     state
         .file_path(id)
         .map(|p| Ok(app.scope.resolve(&p.to_string_lossy())?))
@@ -434,6 +434,7 @@ pub fn apply_dialog(app: &mut StudioApp, state: DialogState, secondary: bool) ->
         DialogKind::FormatBackground => apply_background(app, &state, secondary),
         DialogKind::FillTemplate => apply_template(app, &state),
         DialogKind::ImportMarkdown => apply_markdown(app, &state),
+        DialogKind::Custom("insert_media") => apply_media(app, &state),
         _ => anyhow::bail!("{} is not available yet", state.title),
     }
 }
@@ -1070,6 +1071,105 @@ pub fn load_picture(path: &Path) -> Result<LoadedPicture> {
         (w, h) => (f64::from(w), f64::from(h)),
     };
     Ok((raw, None, size))
+}
+
+const MEDIA_EXTS: [&str; 9] = [
+    "mp4", "m4a", "mp3", "wav", "ogg", "webm", "wmv", "wma", "mov",
+];
+const MEDIA_LIMIT: u64 = 256 * 1024 * 1024;
+/// The poster a new clip shows until it plays: a dark frame with a play mark.
+const MEDIA_POSTER: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="#1F2937"/><circle cx="160" cy="90" r="38" fill="#FFFFFF" fill-opacity="0.2"/><path d="M148 70 L148 110 L182 90 Z" fill="#FFFFFF"/></svg>"##;
+
+/// The Audio / Video form: a file in the session's path scope and its box in points.
+pub fn media_dialog(app: &StudioApp) -> DialogState {
+    let ko = app.ui.ko;
+    let t = |en, kr| tr(ko, en, kr);
+    let fields = vec![
+        DialogField::file_list(
+            "file",
+            t("Audio or video file", "오디오/비디오 파일"),
+            app.browse_dir(),
+            &MEDIA_EXTS,
+        )
+        .required(),
+        DialogField::number(
+            "width",
+            t("Width", "너비"),
+            480.,
+            (Some(8.), Some(4000.)),
+            10.,
+            "pt",
+        ),
+        DialogField::number(
+            "height",
+            t("Height", "높이"),
+            270.,
+            (Some(8.), Some(4000.)),
+            10.,
+            "pt",
+        ),
+    ];
+    DialogState::new(
+        DialogKind::Custom("insert_media"),
+        ko,
+        ActionId::InsertMedia.label(ko),
+        fields,
+    )
+}
+
+/// Embed the chosen clip, sniffed from its bytes, centered on the slide.
+fn apply_media(app: &mut StudioApp, state: &DialogState) -> Result<()> {
+    let slide_id = slide(app)?;
+    let path = picked(app, state, "file")?.context("Choose an audio or video file")?;
+    let bytes = read_bounded(&path, MEDIA_LIMIT)?;
+    let (kind, mime) = match bitefoundry_pptx::media::sniff_media(&bytes) {
+        Some(format) => (format.kind, format.mime),
+        None => {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or_default();
+            let mime = bitefoundry_pptx::media::mime_for(ext)
+                .context("Unsupported audio or video format")?;
+            match mime.starts_with("audio/") {
+                true => (MediaKind::Audio, mime),
+                false => (MediaKind::Video, mime),
+            }
+        }
+    };
+    let (poster, _) = crate::render::svg_to_png_fitted(MEDIA_POSTER.as_bytes(), 320)?;
+    let size = &app.session.deck().summary().slide_size;
+    let emu = |id: &str, default: f64, max: i64| {
+        let pt = state
+            .number(id)
+            .filter(|v| v.is_finite())
+            .unwrap_or(default);
+        ((pt.clamp(8., 4000.) * 12_700.).round() as i64).min(max)
+    };
+    let (cx, cy) = (
+        emu("width", 480., size.cx_emu),
+        emu("height", 270., size.cy_emu),
+    );
+    let xfrm = Transform2D {
+        off_x: (size.cx_emu - cx) / 2,
+        off_y: (size.cy_emu - cy) / 2,
+        ext_cx: cx,
+        ext_cy: cy,
+        ..Default::default()
+    };
+    let media = MediaInput {
+        kind,
+        bytes,
+        mime: Some(mime.into()),
+        poster,
+        name: path.file_name().map(|n| n.to_string_lossy().into_owned()),
+    };
+    let edit = PptxEdit::AddMedia {
+        slide_id,
+        xfrm,
+        media,
+    };
+    add_and_select(app, slide_id, &[edit], ActionId::InsertMedia)
 }
 
 /// Native size at 96 dpi, shrunk to fit the picture box, centered on the slide.

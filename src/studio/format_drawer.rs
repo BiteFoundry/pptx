@@ -13,8 +13,8 @@ use anyhow::{bail, ensure, Context, Result};
 use bitefoundry_pixel_ui::{DrawCtx, UiFontRole};
 use bitefoundry_pptx::{
     AutofitMode, BulletSpec, ColorSpec, ColorTransform, FillSpec, GlowSpec, GraphicFrameKind,
-    LineEndSpec, LineSpec, PptxEdit, ShadowSpec, ShapeGeom, ShapeKind, ShapeNode, TableCell,
-    TableData, TextAlign, TextAnchor, TextBody, TextSpacing, TextStyle,
+    LineEndSpec, LineSpec, MediaKind, PptxEdit, ShadowSpec, ShapeGeom, ShapeKind, ShapeNode,
+    TableCell, TableData, TextAlign, TextAnchor, TextBody, TextSpacing, TextStyle,
 };
 use bitefoundry_tui_mouse::HitMap;
 use ratatui::{
@@ -854,6 +854,8 @@ enum Command {
     Grayscale(bool),
     Legend(&'static str),
     DataLabels(bool),
+    /// Plays the audio or video of this shape in the system's player.
+    Play(u32),
     /// Starts editing the value in place.
     Edit(Field, String),
 }
@@ -965,7 +967,7 @@ fn fields(view: &StudioFrameView<'_>) -> Vec<Vec<Item>> {
             text_rows(view, &mut rows, body.map(|c| &c.text));
             table_rows(ko, &mut rows, table, body, (r, c));
         }
-        ShapeKind::Picture { effects, .. } => {
+        ShapeKind::Picture { effects, media, .. } => {
             rows.push(heading(t("Picture", "그림")));
             rows.push(vec![
                 button(
@@ -993,6 +995,24 @@ fn fields(view: &StudioFrameView<'_>) -> Vec<Vec<Item>> {
                     [step(-1), step(1)],
                 ),
             ]);
+            if let Some(m) = media {
+                let kind = match m.kind {
+                    MediaKind::Audio => t("Audio", "오디오"),
+                    MediaKind::Video => t("Video", "비디오"),
+                };
+                rows.push(heading(&format!("{} · {kind}", t("Media", "미디어"))));
+                let part = m
+                    .media_part_path
+                    .as_deref()
+                    .unwrap_or(t("Linked", "연결됨"));
+                let mime = m.mime.as_deref().unwrap_or("?");
+                rows.push(heading(&format!("{part} · {mime}")));
+                rows.push(vec![button(
+                    t("Play in OS player", "시스템 플레이어로 재생"),
+                    Command::Play(shape.id),
+                    false,
+                )]);
+            }
             alt_row(ko, &mut rows, &shape, true);
         }
         ShapeKind::GraphicFrame(GraphicFrameKind::Chart(chart)) => {
@@ -1107,6 +1127,16 @@ fn slide_rows(ko: bool, rows: &mut Vec<Vec<Item>>) {
             false,
         ),
     ]);
+    for (en, kr, action) in [
+        (
+            "Theme colors & fonts…",
+            "테마 색/글꼴…",
+            ActionId::EditThemeVariant,
+        ),
+        ("Transitions ›", "전환 ›", ActionId::ToggleTransitionsDrawer),
+    ] {
+        rows.push(vec![button(t(en, kr), Command::Action(action), false)]);
+    }
 }
 
 fn text_rows(view: &StudioFrameView<'_>, rows: &mut Vec<Vec<Item>>, body: Option<&TextBody>) {
@@ -1642,6 +1672,7 @@ fn invoke(app: &mut StudioApp, action: Command) -> Result<()> {
         Command::Grayscale(on) => picture_effects(app, |e| e.grayscale = on)?,
         Command::Legend(pos) => popovers::set_chart_options(app, Some(pos), None)?,
         Command::DataLabels(on) => popovers::set_chart_options(app, None, Some(on))?,
+        Command::Play(id) => super::theme_prefs::play_media_shape(app, id)?,
         Command::Close => app.right_drawer = None,
         _ => {}
     }
@@ -1845,12 +1876,11 @@ fn layout(
                 let w = x(col as u16 + 1) - l;
                 if w > 0 {
                     let focused = index > 0 && index == view.ui.format_focus;
-                    draw(
-                        Rect::new(l, y, w, height_now),
-                        StudioHit::FormatField(index),
-                        item,
-                        focused,
-                    );
+                    let hit = match item.action {
+                        Command::Play(id) => StudioHit::MediaPlay(id),
+                        _ => StudioHit::FormatField(index),
+                    };
+                    draw(Rect::new(l, y, w, height_now), hit, item, focused);
                 }
             }
             index += 1;
