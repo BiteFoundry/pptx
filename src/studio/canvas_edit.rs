@@ -1,8 +1,11 @@
 //! Slide-space interaction. Mouse motion only changes previews, never the package.
 use super::{
-    chrome, clipboard, input::InputOutcome, popovers, ActionId, DragKind, EditMode,
-    FormatPainterMode, InPlaceTextDraft, ResizeHandle, SnapGuide, StudioApp, StudioFrameView,
-    StudioHit,
+    chrome, clipboard,
+    geom::{DirtySlots, DrawTool, RulerUnit},
+    input::InputOutcome,
+    popovers, selection_pane, ActionId, DragKind, DrawerKind, EditMode, FormatPainterMode,
+    InPlaceTextDraft, ResizeHandle, RibbonTabId, SlideViewport, SnapGuide, StudioApp,
+    StudioFrameView, StudioHit, ViewMode,
 };
 use crate::render::{
     MediaCache, PlaceholderGuide, SceneAffine, SceneOp, ShapeHitBounds, SlideScene,
@@ -10,15 +13,18 @@ use crate::render::{
 use anyhow::{ensure, Context, Result};
 use bitefoundry_pixel_ui::{PixelSurface, UiFontRole};
 use bitefoundry_pptx::{
-    shapes::Affine2D, BulletSpec, CustomPath, FillSpec, GraphicFrameKind, Inheritance, LineSpec,
-    PlaceholderRef, PptxEdit, ShapeGeom, ShapeKind, ShapeLock, ShapeNode, SlideSize, TableData,
-    TextBody, TextParagraph, TextRun, TextStyle, Transform2D,
+    shapes::Affine2D, BulletSpec, ColorSpec, ColorTransform, CustomPath, FillSpec,
+    GraphicFrameKind, Inheritance, LineJoin, LineSpec, PlaceholderRef, PptxEdit, ShapeGeom,
+    ShapeKind, ShapeLock, ShapeNode, SlideSize, TableData, TextBody, TextParagraph, TextRun,
+    TextStyle, Transform2D,
 };
 use bitefoundry_tui_mouse::{ClickKind, HitMap};
 use cosmic_text::{FontSystem, SwashCache};
 use ratatui::{
-    crossterm::event::{Event, KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind},
-    layout::{Position, Rect},
+    crossterm::event::{
+        Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    },
+    layout::{Margin, Position, Rect},
 };
 use std::{borrow::Cow, collections::BTreeSet, rc::Rc};
 use tiny_skia::{PathBuilder, Point, Transform};
@@ -315,6 +321,12 @@ fn snap(
     delta: &mut Pt,
 ) {
     let slide = slide_bounds(app);
+    // Guides on the x axis are the vertical ones.
+    let guides = if app.ui.show_guides {
+        [app.ui.guides_v_pt.clone(), app.ui.guides_h_pt.clone()]
+    } else {
+        Default::default()
+    };
     let targets: Vec<Bounds> = std::iter::once(slide)
         .chain(
             shapes
@@ -325,7 +337,12 @@ fn snap(
         .collect();
     for (axis, d) in delta.iter_mut().enumerate() {
         let mut best = None;
-        for pos in targets.iter().flat_map(|t| t.marks(axis)) {
+        let guide_marks = guides[axis].iter().copied();
+        for pos in targets
+            .iter()
+            .flat_map(|t| t.marks(axis))
+            .chain(guide_marks)
+        {
             for mark in &marks[axis] {
                 let diff = pos - (mark + *d);
                 if diff.abs() <= 4. && best.is_none_or(|(v, _): (f32, f32)| diff.abs() < v.abs()) {
@@ -3042,6 +3059,30 @@ fn route(app: &mut StudioApp, event: &Event) -> Result<bool> {
         EditMode::Normal => {}
         _ => return Ok(false),
     }
+    if let Event::Mouse(m) = event {
+        if selection_pane::chevron_click(app, *m) {
+            return Ok(true);
+        }
+        if let (MouseEventKind::Down(MouseButton::Left), Some(StudioHit::FilmstripSlide(id))) =
+            (m.kind, app.hits.hit(m.column, m.row))
+        {
+            let ctrl = m.modifiers.contains(KeyModifiers::CONTROL);
+            let shift = m.modifiers.contains(KeyModifiers::SHIFT);
+            if ctrl || shift {
+                selection_pane::click_slide(app, id, ctrl, shift);
+                return Ok(true);
+            }
+            app.ui.selected_slide_ids.clear();
+        }
+    }
+    match app.ui.view_mode {
+        ViewMode::SlideSorter => return selection_pane::sorter_event(app, event),
+        ViewMode::SlideMaster => return master_event(app, event),
+        ViewMode::Normal | ViewMode::Focus => {}
+    }
+    if let Some(done) = extras(app, event)? {
+        return Ok(done);
+    }
     if let Event::Key(k) = event {
         MINI.set(false);
         HAND.set(k.code == Char(' ') && k.modifiers.is_empty() && !app.ui.zoom_fit);
@@ -3811,6 +3852,17 @@ fn paint_canvas_stage_inner(
         );
         paint_selection(view, scene, surf);
         paint_scrollbars(view, surf, hits);
+        paint_overlays(
+            view,
+            scene,
+            &mut chrome::Slot {
+                area,
+                surf,
+                fonts,
+                swash,
+                hits,
+            },
+        );
     }
     let cursor = view
         .manip
@@ -3857,6 +3909,929 @@ fn paint_canvas_stage_inner(
         return popovers::paint(view, &mut slot);
     }
     None
+}
+
+// ---------------------------------------------------------------- Slide master
+
+thread_local! {
+    /// The master shape a drag started on, with its frame at the press.
+    static MASTER_DRAG: std::cell::Cell<Option<(u32, Transform2D)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn master_shapes(app: &mut StudioApp) -> Vec<ShapeNode> {
+    app.prepare_master_part(false);
+    let cache = app.master_shapes_cache.as_ref();
+    cache.map(|c| c.2.clone()).unwrap_or_default()
+}
+
+fn master_event(app: &mut StudioApp, event: &Event) -> Result<bool> {
+    let Some(part) = app.ui.master_part.clone() else {
+        return Ok(false);
+    };
+    match event {
+        Event::Mouse(m) => master_mouse(app, &part, *m),
+        Event::Key(k) => master_key(app, &part, *k),
+        _ => Ok(false),
+    }
+}
+
+fn master_mouse(app: &mut StudioApp, part: &str, m: MouseEvent) -> Result<bool> {
+    use MouseButton::Left;
+    use MouseEventKind::{Down, Drag, Up};
+    let pos = Position::new(m.column, m.row);
+    let canvas = app.layout.canvas;
+    let (w_pt, h_pt) = selection_pane::slide_pt(app.session.deck());
+    let (cw, ch) = app.ui.last_cell_px;
+    let vp = selection_pane::master_viewport(canvas, (cw, ch), w_pt, h_pt);
+    let pt = vp.px_to_pt([
+        (f32::from(pos.x) + 0.5) * f32::from(cw),
+        (f32::from(pos.y) + 0.5) * f32::from(ch),
+    ]);
+    match m.kind {
+        Down(Left) => {
+            if !canvas.contains(pos) || pos.y == canvas.y || app.hits.hit(pos.x, pos.y).is_some() {
+                return Ok(false);
+            }
+            let shapes = master_shapes(app);
+            let ids = selection(app);
+            // A handle of the selected shape wins over the shapes beneath it.
+            let handle = shapes
+                .iter()
+                .filter(|s| ids.len() == 1 && ids.contains(&s.id) && !s.locks.no_resize)
+                .find_map(|s| {
+                    let x = transform(s)?;
+                    match Frame::new(&x).hit(pt, vp.scale_px_per_pt, 7.)? {
+                        kind @ DragKind::Resize(_) => Some((s.id, x, Some(kind))),
+                        _ => None,
+                    }
+                });
+            let target = handle.or_else(|| {
+                shapes
+                    .iter()
+                    .rev()
+                    .filter(|s| !s.locks.no_select)
+                    .find_map(|s| {
+                        let x = transform(s)?;
+                        let b = Frame::new(&x).bounds();
+                        let inside = (b.lo[0]..=b.hi[0]).contains(&pt[0])
+                            && (b.lo[1]..=b.hi[1]).contains(&pt[1]);
+                        // A locked shape is selected but stays put.
+                        let kind = (!s.locks.no_move).then_some(DragKind::Move);
+                        inside.then_some((s.id, x, kind))
+                    })
+            });
+            select(app, target.map(|t| t.0));
+            app.manip.previews.clear();
+            MASTER_DRAG.set(None);
+            if let Some((id, x, Some(kind))) = target.filter(|_| !app.read_only) {
+                app.manip.drag = Some(kind);
+                app.manip.anchor_pt = pt;
+                app.manip.current_pt = pt;
+                MASTER_DRAG.set(Some((id, x)));
+            }
+            Ok(true)
+        }
+        Drag(Left) | Up(Left) => {
+            let (Some(kind @ (DragKind::Move | DragKind::Resize(_))), Some((id, x))) =
+                (app.manip.drag, MASTER_DRAG.get())
+            else {
+                return Ok(false);
+            };
+            let [ax, ay] = app.manip.anchor_pt;
+            let delta = [pt[0] - ax, pt[1] - ay];
+            let next = match kind {
+                DragKind::Resize(h) => {
+                    resize(x, h, delta, m.modifiers.contains(KeyModifiers::SHIFT))
+                }
+                _ => translate(x, delta),
+            };
+            app.manip.current_pt = pt;
+            if m.kind == Up(Left) {
+                app.manip.drag = None;
+                app.manip.previews.clear();
+                MASTER_DRAG.set(None);
+                if next != x {
+                    commit_master(app, part, id, next, "Move")?;
+                }
+            } else {
+                app.manip.previews.insert(id, next);
+                app.mark_dirty_preserve_hits(DirtySlots::CANVAS);
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Write one master shape's new frame back to its part.
+fn commit_master(
+    app: &mut StudioApp,
+    part: &str,
+    id: u32,
+    xfrm: Transform2D,
+    label: &str,
+) -> Result<()> {
+    let shapes = master_shapes(app);
+    let found = flat(&shapes).into_iter().find(|s| s.id == id).cloned();
+    let mut node = found.context("Shape not found")?;
+    node.raw_xfrm = Some(xfrm);
+    node.effective_xfrm = Some(xfrm);
+    let edit = PptxEdit::UpdateMasterLayout {
+        part: part.into(),
+        name: None,
+        background: None,
+        shapes: vec![node],
+    };
+    app.apply_labeled_edits(&[edit], Some(label), None)?;
+    select(app, [id]);
+    Ok(())
+}
+
+fn master_key(app: &mut StudioApp, part: &str, k: KeyEvent) -> Result<bool> {
+    use KeyCode::*;
+    match k.code {
+        Left | Right | Up | Down
+            if !k
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            let Some(&id) = selection(app).first() else {
+                return Ok(false);
+            };
+            ensure!(!app.read_only, "writes disabled by --read-only");
+            let shapes = master_shapes(app);
+            let shape = flat(&shapes).into_iter().find(|s| s.id == id).cloned();
+            let shape = shape.context("Shape not found")?;
+            ensure!(!shape.locks.no_move, "The shape is locked");
+            let step = if k.modifiers.contains(KeyModifiers::SHIFT) {
+                1.
+            } else {
+                4.
+            };
+            let delta = match k.code {
+                Left => [-step, 0.],
+                Right => [step, 0.],
+                Up => [0., -step],
+                _ => [0., step],
+            };
+            let x = transform(&shape).unwrap_or_default();
+            commit_master(app, part, id, translate(x, delta), "Nudge")?;
+            Ok(true)
+        }
+        PageUp | PageDown => {
+            let entries = super::filmstrip::master_parts(app.session.deck());
+            let cur = entries.iter().position(|e| e.part == part).unwrap_or(0);
+            let next = if k.code == PageUp {
+                cur.saturating_sub(1)
+            } else {
+                (cur + 1).min(entries.len().saturating_sub(1))
+            };
+            selection_pane::open_master_part(app, next);
+            Ok(true)
+        }
+        Esc if !selection(app).is_empty() => {
+            select(app, Vec::new());
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Dashed placeholder outlines and the selection frame on the master canvas.
+pub(super) fn paint_master_marks(
+    view: &StudioFrameView<'_>,
+    vp: &SlideViewport,
+    origin: Pt,
+    surf: &mut PixelSurface<'_>,
+) {
+    use ResizeHandle::*;
+    let Some(shapes) = view.master_shapes else {
+        return;
+    };
+    let to = |p: Pt| {
+        let [x, y] = vp.pt_to_px(p);
+        [x - origin[0], y - origin[1]]
+    };
+    let accent = view.palette.accent;
+    for s in shapes {
+        let preview = view.manip.previews.get(&s.id).copied();
+        let Some(x) = preview.or_else(|| transform(s)) else {
+            continue;
+        };
+        let frame = Frame::new(&x);
+        let corners = [NW, NE, SE, SW].map(|h| to(frame.handle(h)));
+        if s.placeholder.is_some() {
+            for i in 0..4 {
+                dashed(surf, corners[i], corners[(i + 1) % 4], [99, 112, 130, 220]);
+            }
+        }
+        if !view.manip.selected_ids.contains(&s.id) {
+            continue;
+        }
+        if let Some(outline) = polygon(corners) {
+            surf.stroke_path(&outline, 1.5, accent);
+        }
+        for h in HANDLES {
+            let [hx, hy] = to(frame.handle(h)).map(f32::round);
+            surf.fill_rect([hx - 4., hy - 4., 8., 8.], accent);
+            surf.fill_rect([hx - 2., hy - 2., 4., 4.], [255; 4]);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Rulers, guides and ink
+
+/// Ruler, guide and ink gestures and the text view's frame handles; None
+/// leaves the event to the shape editor.
+fn extras(app: &mut StudioApp, event: &Event) -> Result<Option<bool>> {
+    match event {
+        Event::Mouse(m) => extra_mouse(app, *m),
+        Event::Key(k) if app.text_ui => text_ui_key(app, *k),
+        _ => Ok(None),
+    }
+}
+
+fn extra_mouse(app: &mut StudioApp, m: MouseEvent) -> Result<Option<bool>> {
+    use DragKind::{GuideH, GuideV, NewGuideH, NewGuideV};
+    use MouseButton::Left;
+    use MouseEventKind::{Down, Drag, Up};
+    let pos = Position::new(m.column, m.row);
+    let hit = app.hits.hit(pos.x, pos.y);
+    let (w, h) = app.ui.last_cell_px;
+    let pt = app.viewport.px_to_pt([
+        (f32::from(pos.x) + 0.5) * f32::from(w),
+        (f32::from(pos.y) + 0.5) * f32::from(h),
+    ]);
+    match (m.kind, app.manip.drag, hit) {
+        (Down(Left), _, Some(StudioHit::GuideLineH(i))) => app.manip.drag = Some(GuideH(i)),
+        (Down(Left), _, Some(StudioHit::GuideLineV(i))) => app.manip.drag = Some(GuideV(i)),
+        (Down(Left), _, Some(StudioHit::RulerH | StudioHit::RulerV)) => {
+            let vertical = hit == Some(StudioHit::RulerV);
+            app.manip.drag = Some(if vertical { NewGuideV } else { NewGuideH });
+            app.manip.current_pt = pt;
+        }
+        (
+            Drag(Left) | Up(Left),
+            Some(kind @ (GuideH(_) | GuideV(_) | NewGuideH | NewGuideV)),
+            _,
+        ) => {
+            guide_drag(app, kind, pt, pos, m.kind == Up(Left));
+        }
+        _ if app.text_ui => return text_ui_mouse(app, m, hit),
+        _ if app.ui.draw_tool != DrawTool::Select => return ink_mouse(app, m, hit, pt),
+        _ => return Ok(None),
+    }
+    app.mark_dirty(DirtySlots::CANVAS);
+    Ok(Some(true))
+}
+
+/// Move, create or (dropped off the slide) remove a guide.
+fn guide_drag(app: &mut StudioApp, kind: DragKind, pt: Pt, pos: Position, release: bool) {
+    let vp = app.viewport;
+    let canvas = app.layout.canvas.contains(pos);
+    let horizontal = matches!(kind, DragKind::GuideH(_) | DragKind::NewGuideH);
+    let (v, limit) = if horizontal {
+        (pt[1], vp.slide_h_pt)
+    } else {
+        (pt[0], vp.slide_w_pt)
+    };
+    let keep = canvas && (0.0..=limit).contains(&v);
+    let v = (v.clamp(0., limit) * 2.).round() / 2.;
+    app.manip.current_pt = pt;
+    let ui = &mut app.ui;
+    let list = if horizontal {
+        &mut ui.guides_h_pt
+    } else {
+        &mut ui.guides_v_pt
+    };
+    match kind {
+        DragKind::GuideH(i) | DragKind::GuideV(i) if i < list.len() => {
+            if release && !keep {
+                list.remove(i);
+            } else {
+                list[i] = v;
+            }
+        }
+        DragKind::NewGuideH | DragKind::NewGuideV if release && keep => {
+            list.push(v);
+            ui.show_guides = true;
+        }
+        _ => {}
+    }
+    if release {
+        app.manip.drag = None;
+    }
+}
+
+fn ink_mouse(
+    app: &mut StudioApp,
+    m: MouseEvent,
+    hit: Option<StudioHit>,
+    pt: Pt,
+) -> Result<Option<bool>> {
+    use MouseButton::Left;
+    use MouseEventKind::{Down, Drag, Up};
+    let eraser = app.ui.draw_tool == DrawTool::Eraser;
+    let inking = app.manip.drag == Some(DragKind::DrawInk);
+    match m.kind {
+        Down(Left)
+            if matches!(
+                hit,
+                Some(
+                    StudioHit::CanvasShape(_)
+                        | StudioHit::CanvasStage
+                        | StudioHit::Placeholder(_)
+                        | StudioHit::TableCell(..)
+                )
+            ) =>
+        {
+            ensure!(!app.read_only, "writes disabled by --read-only");
+            app.manip.drag = Some(DragKind::DrawInk);
+            app.ui.draw_draft_pt = vec![pt];
+            if eraser {
+                erase_at(app, pt)?;
+            }
+        }
+        Drag(Left) if inking => {
+            let last = app.ui.draw_draft_pt.last();
+            if eraser {
+                erase_at(app, pt)?;
+            } else if last.is_none_or(|l| (pt[0] - l[0]).hypot(pt[1] - l[1]) >= 1.5) {
+                app.ui.draw_draft_pt.push(pt);
+            }
+            app.mark_dirty_preserve_hits(DirtySlots::CANVAS);
+        }
+        Up(Left) if inking => {
+            app.manip.drag = None;
+            let points = std::mem::take(&mut app.ui.draw_draft_pt);
+            if !eraser && points.len() >= 2 {
+                commit_ink(app, &points)?;
+            }
+        }
+        _ => return Ok(None),
+    }
+    Ok(Some(true))
+}
+
+fn is_ink(s: &ShapeNode) -> bool {
+    s.name.starts_with("Ink ")
+        && matches!(
+            &s.kind,
+            ShapeKind::Shape {
+                geom: Some(ShapeGeom::Custom { .. }),
+                ..
+            }
+        )
+}
+
+/// Delete the topmost ink stroke under the eraser.
+fn erase_at(app: &mut StudioApp, pt: Pt) -> Result<()> {
+    let slide_id = app.ui.selected_slide_id;
+    let shapes = app.session.deck().shapes(slide_id)?;
+    let ink = shapes.iter().rev().filter(|s| is_ink(s)).find(|s| {
+        transform(s).is_some_and(|x| {
+            let b = Frame::new(&x).bounds();
+            (b.lo[0] - 2.0..=b.hi[0] + 2.).contains(&pt[0])
+                && (b.lo[1] - 2.0..=b.hi[1] + 2.).contains(&pt[1])
+        })
+    });
+    if let Some(shape_id) = ink.map(|s| s.id) {
+        let edit = PptxEdit::DeleteShape { slide_id, shape_id };
+        app.apply_labeled_edits(&[edit], Some("Erase ink"), None)?;
+    }
+    Ok(())
+}
+
+/// One freeform stroke through the draft points, framed with 1 pt padding.
+fn commit_ink(app: &mut StudioApp, points: &[Pt]) -> Result<()> {
+    let highlighter = app.ui.draw_tool == DrawTool::Highlighter;
+    let width_pt = if highlighter {
+        12.
+    } else {
+        app.ui.draw_width_pt.max(1.5)
+    };
+    let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+    for p in points {
+        lo = [lo[0].min(p[0]), lo[1].min(p[1])];
+        hi = [hi[0].max(p[0]), hi[1].max(p[1])];
+    }
+    let [x0, y0] = [lo[0] - 1., lo[1] - 1.];
+    let [w, h] = [hi[0] - lo[0] + 2., hi[1] - lo[1] + 2.];
+    let emu = |v: f32| (v * EMU).round() as i64;
+    let mut cmds = String::new();
+    for (i, p) in points.iter().enumerate() {
+        let tag = if i == 0 { "moveTo" } else { "lnTo" };
+        let (x, y) = (emu(p[0] - x0), emu(p[1] - y0));
+        cmds.push_str(&format!(r#"<a:{tag}><a:pt x="{x}" y="{y}"/></a:{tag}>"#));
+    }
+    let alpha = if highlighter {
+        vec![ColorTransform::Alpha(43_000)]
+    } else {
+        vec![]
+    };
+    let line = LineSpec {
+        width_emu: Some(emu(width_pt)),
+        fill: FillSpec::Solid(ColorSpec::Srgb(app.ui.draw_color, alpha)),
+        cap: Some("rnd".into()),
+        join: Some(LineJoin::Round),
+        ..Default::default()
+    };
+    let shape = ShapeNode {
+        id: 0,
+        name: if highlighter {
+            "Ink Highlighter"
+        } else {
+            "Ink Pen"
+        }
+        .into(),
+        alt_title: None,
+        alt_desc: None,
+        placeholder: None,
+        raw_xfrm: Some(Transform2D {
+            off_x: emu(x0),
+            off_y: emu(y0),
+            ext_cx: emu(w),
+            ext_cy: emu(h),
+            ..Default::default()
+        }),
+        effective_xfrm: None,
+        xml_span: Default::default(),
+        style: None,
+        locks: Default::default(),
+        kind: ShapeKind::Shape {
+            geom: Some(ShapeGeom::Custom {
+                av_lst: vec![],
+                gd_lst: vec![],
+                text_rect: None,
+                paths: vec![CustomPath {
+                    w: Some(emu(w)),
+                    h: Some(emu(h)),
+                    fill: Some("none".into()),
+                    stroke: Some(true),
+                    xml_cmds: cmds,
+                }],
+            }),
+            fill: FillSpec::None,
+            line: Some(Box::new(line)),
+            effects: Default::default(),
+            text: None,
+        },
+    };
+    let edit = PptxEdit::AddShape {
+        slide_id: app.ui.selected_slide_id,
+        shape: Box::new(shape),
+    };
+    let label = if highlighter { "Highlight" } else { "Ink" };
+    app.apply_labeled_edits(&[edit], Some(label), None)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- Text view frames
+
+/// The slide point under a text-view cell, through the slide card's stage.
+fn text_pt(app: &StudioApp, pos: Position) -> Pt {
+    let size = &app.session.deck().summary().slide_size;
+    let (w, h) = (size.cx_emu as f32, size.cy_emu as f32);
+    let card = super::text_ui::stage(app.layout.canvas, w, h, app.ui.last_cell_px);
+    let inner = card.inner(Margin::new(1, 1));
+    let along = |p: u16, start: u16, len: u16, total: f32| {
+        (f32::from(p.saturating_sub(start)) + 0.5) * total / EMU / f32::from(len.max(1))
+    };
+    [
+        along(pos.x, inner.x, inner.width, w),
+        along(pos.y, inner.y, inner.height, h),
+    ]
+}
+
+fn text_ui_mouse(
+    app: &mut StudioApp,
+    m: MouseEvent,
+    hit: Option<StudioHit>,
+) -> Result<Option<bool>> {
+    use MouseButton::Left;
+    use MouseEventKind::{Down, Drag, Up};
+    let pt = text_pt(app, Position::new(m.column, m.row));
+    let start = match (m.kind, hit) {
+        (Down(Left), Some(StudioHit::TextShapeHandle(id, h))) => Some((id, DragKind::Resize(h))),
+        (Down(Left), Some(StudioHit::TextShapeRotate(id))) => Some((id, DragKind::Rotate)),
+        _ => None,
+    };
+    if let Some((id, kind)) = start {
+        ensure!(!app.read_only, "writes disabled by --read-only");
+        select(app, [id]);
+        app.ui.selected_shape_id = Some(id);
+        app.manip.drag = Some(kind);
+        app.manip.anchor_pt = pt;
+        app.manip.current_pt = pt;
+        return Ok(Some(true));
+    }
+    match (m.kind, app.manip.drag) {
+        (Drag(Left) | Up(Left), Some(kind @ (DragKind::Resize(_) | DragKind::Rotate))) => {
+            drag(app, kind, pt, m.modifiers, m.kind == Up(Left))?;
+            Ok(Some(true))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Shift+Arrow resizes and Ctrl+Arrow or Alt+Left/Right rotates the selection.
+fn text_ui_key(app: &mut StudioApp, k: KeyEvent) -> Result<Option<bool>> {
+    use KeyCode::*;
+    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = k.modifiers.contains(KeyModifiers::ALT) && matches!(k.code, Left | Right);
+    let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+    let ids = selection(app);
+    if !matches!(k.code, Left | Right | Up | Down) || !(ctrl || alt || shift) || ids.is_empty() {
+        return Ok(None);
+    }
+    let slide_id = app.ui.selected_slide_id;
+    let shapes = app.session.deck().shapes(slide_id)?;
+    let step = (4. * EMU) as i64;
+    let mut edits = vec![];
+    for s in shapes.iter().filter(|s| ids.contains(&s.id)) {
+        let Some(mut x) = transform(s) else {
+            continue;
+        };
+        if ctrl || alt {
+            if s.locks.no_rot {
+                continue;
+            }
+            let turn = if matches!(k.code, Left | Up) { -15 } else { 15 };
+            x.rot_60k = (x.rot_60k + turn * 60_000).rem_euclid(21_600_000);
+        } else {
+            if s.locks.no_resize {
+                continue;
+            }
+            match k.code {
+                Right => x.ext_cx += step,
+                Left => x.ext_cx = (x.ext_cx - step).max(step),
+                Down => x.ext_cy += step,
+                _ => x.ext_cy = (x.ext_cy - step).max(step),
+            }
+        }
+        edits.push(PptxEdit::MoveResizeRotateShape {
+            slide_id,
+            shape_id: s.id,
+            xfrm: x,
+        });
+    }
+    ensure!(!edits.is_empty(), "The shape is locked");
+    apply(app, &edits, ids)?;
+    Ok(Some(true))
+}
+
+// ---------------------------------------------------------------- Overlays
+
+fn ruler_cols(view: &StudioFrameView<'_>) -> u16 {
+    (20. / f32::from(view.cell_px.0.max(1))).ceil() as u16
+}
+
+/// Gridlines, guides, the ink draft, animation badges, rulers and the focus pill.
+fn paint_overlays(view: &StudioFrameView<'_>, scene: &SlideScene, slot: &mut chrome::Slot<'_, '_>) {
+    let ui = view.ui;
+    let vp = view.viewport;
+    if ui.show_gridlines {
+        let step = match ui.ruler_unit {
+            RulerUnit::Inch => 36.,
+            RulerUnit::Cm => 72. / 2.54,
+        };
+        if step * vp.scale_px_per_pt >= 6. {
+            let color = [128, 140, 160, 70];
+            let [l, t] = local(view, [0., 0.]);
+            let [r, b] = local(view, [vp.slide_w_pt, vp.slide_h_pt]);
+            for axis in 0..2 {
+                let limit = if axis == 0 {
+                    vp.slide_w_pt
+                } else {
+                    vp.slide_h_pt
+                };
+                let mut v = step;
+                while v < limit {
+                    let at = local(view, [v, v])[axis].round();
+                    let line = if axis == 0 {
+                        [at, t, 1., b - t]
+                    } else {
+                        [l, at, r - l, 1.]
+                    };
+                    slot.surf.fill_rect(line, color);
+                    v += step;
+                }
+            }
+        }
+    }
+    let new = match view.manip.drag {
+        Some(DragKind::NewGuideH) => Some((false, view.manip.current_pt[1])),
+        Some(DragKind::NewGuideV) => Some((true, view.manip.current_pt[0])),
+        _ => None,
+    };
+    let shown = ui.show_guides.then_some(());
+    let lines = shown
+        .into_iter()
+        .flat_map(|_| {
+            let h = ui.guides_h_pt.iter().map(|y| (false, *y));
+            h.chain(ui.guides_v_pt.iter().map(|x| (true, *x)))
+        })
+        .chain(new);
+    let [.., cw_px, ch_px] = vp.canvas_px;
+    for (vertical, pos) in lines {
+        let at = local(view, [pos, pos])[usize::from(!vertical)].round();
+        let len = if vertical { ch_px } else { cw_px };
+        let mut s = 0.;
+        while s < len {
+            let d = (len - s).min(6.);
+            let dash = if vertical {
+                [at, s, 1., d]
+            } else {
+                [s, at, d, 1.]
+            };
+            slot.surf.fill_rect(dash, [232, 120, 40, 230]);
+            s += 10.;
+        }
+    }
+    paint_ink_draft(view, slot.surf);
+    paint_badges(view, scene, slot);
+    if ui.show_rulers && ui.view_mode == ViewMode::Normal {
+        paint_rulers(view, scene, slot);
+    }
+    if ui.show_guides {
+        guide_hits(view, slot.hits);
+    }
+    if ui.view_mode == ViewMode::Focus {
+        let area = view.layout.canvas;
+        let label = if ui.ko {
+            "집중 모드 종료 (Esc)"
+        } else {
+            "Exit focus (Esc)"
+        };
+        let width: u16 = label
+            .chars()
+            .map(|c| if c.is_ascii() { 1 } else { 2 })
+            .sum();
+        let w = (width + 4).min(area.width);
+        let pill = Rect::new(area.right() - w, area.y, w, area.height.min(1));
+        slot.tile(view, pill, |bar| {
+            bar.button(pill, StudioHit::FocusExit, label, false);
+        });
+    }
+}
+
+/// Guide grips on the desk margins and ruler cells, clear of the slide.
+fn guide_hits(view: &StudioFrameView<'_>, hits: &mut HitMap<StudioHit>) {
+    let area = view.layout.canvas;
+    let vp = view.viewport;
+    let (cw, ch) = (
+        f32::from(view.cell_px.0.max(1)),
+        f32::from(view.cell_px.1.max(1)),
+    );
+    let [sx, sy, sw, sh] = vp.slide_rect_px;
+    let (c0, c1) = ((sx / cw).floor() as u16, ((sx + sw) / cw).ceil() as u16);
+    let (r0, r1) = ((sy / ch).floor() as u16, ((sy + sh) / ch).ceil() as u16);
+    let rulers = view.ui.show_rulers && view.ui.view_mode == ViewMode::Normal;
+    let (rw, rh) = if rulers {
+        (ruler_cols(view), 1)
+    } else {
+        (0, 0)
+    };
+    for (i, y) in view.ui.guides_h_pt.iter().enumerate() {
+        let row = (vp.pt_to_px([0., *y])[1] / ch) as u16;
+        let left = Rect::new(area.x, row, c0.saturating_sub(area.x).max(rw), 1);
+        let right = Rect::new(c1, row, area.right().saturating_sub(c1), 1);
+        for r in [left, right] {
+            hits.push(r.intersection(area), StudioHit::GuideLineH(i));
+        }
+    }
+    for (i, x) in view.ui.guides_v_pt.iter().enumerate() {
+        let col = (vp.pt_to_px([*x, 0.])[0] / cw) as u16;
+        let top = Rect::new(col, area.y, 1, r0.saturating_sub(area.y).max(rh));
+        let bottom = Rect::new(col, r1, 1, area.bottom().saturating_sub(r1));
+        for r in [top, bottom] {
+            hits.push(r.intersection(area), StudioHit::GuideLineV(i));
+        }
+    }
+}
+
+fn paint_ink_draft(view: &StudioFrameView<'_>, surf: &mut PixelSurface<'_>) {
+    let points = &view.ui.draw_draft_pt;
+    let tool = view.ui.draw_tool;
+    if view.manip.drag != Some(DragKind::DrawInk) || tool == DrawTool::Eraser || points.is_empty() {
+        return;
+    }
+    let high = tool == DrawTool::Highlighter;
+    let [r, g, b] = view.ui.draw_color;
+    let color = [r, g, b, if high { 110 } else { 255 }];
+    let width_pt = if high {
+        12.
+    } else {
+        view.ui.draw_width_pt.max(1.5)
+    };
+    let mut path = PathBuilder::new();
+    let [x, y] = local(view, points[0]);
+    path.move_to(x, y);
+    path.line_to(x + 0.01, y);
+    for p in &points[1..] {
+        let [x, y] = local(view, *p);
+        path.line_to(x, y);
+    }
+    if let Some(path) = path.finish() {
+        surf.stroke_path(&path, width_pt * view.viewport.scale_px_per_pt, color);
+    }
+}
+
+/// Sequence numbers at each animated shape's top-left corner.
+fn paint_badges(view: &StudioFrameView<'_>, scene: &SlideScene, slot: &mut chrome::Slot<'_, '_>) {
+    let drawer = view
+        .right_drawer
+        .is_some_and(|d| d.kind == DrawerKind::Animations);
+    if !(drawer || view.ui.active_tab == RibbonTabId::Animations) {
+        return;
+    }
+    let mut anims: Vec<_> = view
+        .active_animations
+        .iter()
+        .filter(|a| a.target_shape_id != 0)
+        .collect();
+    anims.sort_by_key(|a| a.order);
+    let mut labels = std::collections::BTreeMap::<u32, Vec<String>>::new();
+    for (n, a) in anims.iter().enumerate() {
+        labels
+            .entry(a.target_shape_id)
+            .or_default()
+            .push((n + 1).to_string());
+    }
+    let area = view.layout.canvas;
+    let (cw, ch) = (
+        f32::from(view.cell_px.0.max(1)),
+        f32::from(view.cell_px.1.max(1)),
+    );
+    for (id, numbers) in labels {
+        let Some(b) = scene.hit_bounds.iter().find(|b| b.shape_id == id) else {
+            continue;
+        };
+        let [_, _, w, h] = b.local_rect_pt;
+        let corner = Frame {
+            tx: matrix(b.transform),
+            w,
+            h,
+        }
+        .bounds()
+        .lo;
+        let [x, y] = view.viewport.pt_to_px(corner);
+        let text = numbers.join(",");
+        let r = Rect::new((x / cw) as u16, (y / ch) as u16, text.len() as u16 + 2, 1);
+        let r = r.intersection(area);
+        if r.is_empty() {
+            continue;
+        }
+        slot.tile(view, r, |bar| {
+            let rect = bar.px(r);
+            bar.ctx
+                .surf
+                .fill_rounded_rect(rect, 4., view.palette.accent);
+            bar.center(r, &text, [255; 4], UiFontRole::ScaleBadge);
+        });
+    }
+}
+
+/// The top and left rulers in the chosen unit, shading the selection's extent.
+fn paint_rulers(view: &StudioFrameView<'_>, scene: &SlideScene, slot: &mut chrome::Slot<'_, '_>) {
+    let area = view.layout.canvas;
+    let vp = view.viewport;
+    let p = view.palette;
+    let (cw, ch) = (
+        f32::from(view.cell_px.0.max(1)),
+        f32::from(view.cell_px.1.max(1)),
+    );
+    let unit = match view.ui.ruler_unit {
+        RulerUnit::Inch => 72.,
+        RulerUnit::Cm => 72. / 2.54,
+    };
+    let ppu = unit * vp.scale_px_per_pt;
+    let subdivisions: &[i32] = match view.ui.ruler_unit {
+        RulerUnit::Inch => &[8, 4, 2, 1],
+        RulerUnit::Cm => &[10, 2, 1],
+    };
+    let sub = subdivisions
+        .iter()
+        .copied()
+        .find(|n| ppu / *n as f32 >= 5.)
+        .unwrap_or(1);
+    let ids = if view.manip.selected_ids.is_empty() {
+        view.ui.selected_shape_id.into_iter().collect()
+    } else {
+        view.manip.selected_ids.clone()
+    };
+    let extent = scene
+        .hit_bounds
+        .iter()
+        .filter(|b| ids.contains(&b.shape_id))
+        .map(|b| {
+            let [_, _, w, h] = b.local_rect_pt;
+            Frame {
+                tx: matrix(b.transform),
+                w,
+                h,
+            }
+            .bounds()
+        })
+        .reduce(Bounds::union);
+    let top = Rect {
+        height: area.height.min(1),
+        ..area
+    };
+    let left = Rect::new(
+        area.x,
+        area.y + 1,
+        ruler_cols(view).min(area.width),
+        area.height.saturating_sub(1),
+    );
+    for (vertical, r) in [(false, top), (true, left)] {
+        if r.is_empty() || ppu < 4. {
+            continue;
+        }
+        let axis = usize::from(vertical);
+        slot.tile(view, r, |bar| {
+            let origin = [f32::from(r.x) * cw, f32::from(r.y) * ch];
+            let at = |v: f32| vp.pt_to_px([v, v])[axis] - origin[axis];
+            let [_, _, rw, rh] = bar.px(r);
+            let (len, thick) = if vertical {
+                (rh, rw.min(20.))
+            } else {
+                (rw, rh.min(16.))
+            };
+            // a..b along the ruler, s..e across it.
+            let rect = |a: f32, b: f32, s: f32, e: f32| {
+                if vertical {
+                    [s, a, e - s, b - a]
+                } else {
+                    [a, s, b - a, e - s]
+                }
+            };
+            bar.ctx
+                .surf
+                .fill_rect(rect(0., len, 0., thick), p.chrome_bar);
+            let limit = if vertical {
+                vp.slide_h_pt
+            } else {
+                vp.slide_w_pt
+            };
+            let (a, b) = (at(0.).max(0.), at(limit).min(len));
+            if b > a {
+                bar.ctx
+                    .surf
+                    .fill_rect(rect(a, b, 0., thick - 1.), p.surface_elevated);
+            }
+            if let Some(e) = extent {
+                let (lo, hi) = (at(e.lo[axis]).max(0.), at(e.hi[axis]).min(len));
+                if hi > lo {
+                    bar.ctx
+                        .surf
+                        .fill_rect(rect(lo, hi, 0., thick - 1.), p.accent_soft);
+                }
+            }
+            bar.ctx
+                .surf
+                .fill_rect(rect(0., len, thick - 1., thick), p.border);
+            let px = bar.size(UiFontRole::ScaleBadge).min(10.);
+            let mut last = f32::NEG_INFINITY;
+            let count = (limit / unit * sub as f32).floor() as i32;
+            for i in 0..=count {
+                let pos = at(i as f32 * unit / sub as f32).round();
+                if !(0.0..len).contains(&pos) {
+                    continue;
+                }
+                let major = i % sub == 0;
+                let tick: f32 = match (major, sub % 2 == 0 && i % (sub / 2).max(1) == 0) {
+                    (true, _) => 8.,
+                    (false, true) => 5.,
+                    _ => 3.,
+                };
+                let tick = tick.min(thick - 2.);
+                bar.ctx
+                    .surf
+                    .fill_rect(rect(pos, pos + 1., thick - 1. - tick, thick - 1.), p.muted);
+                if !major || i == 0 {
+                    continue;
+                }
+                // Labels skip a tick rather than overlap their neighbor.
+                let label = (i / sub).to_string();
+                let width = bar.measure(&label, px);
+                let start = pos + 2.;
+                let end = start + if vertical { px } else { width };
+                if start > last + 3. && end < len && (!vertical || width <= thick - 3.) {
+                    let place = if vertical {
+                        [2., start - 1., thick - 3., px + 2.]
+                    } else {
+                        [start, 0., width + 2., px + 2.]
+                    };
+                    bar.text(&label, place, px, p.ink_soft);
+                    last = end;
+                }
+            }
+        });
+    }
+    slot.hits.push(top, StudioHit::RulerH);
+    slot.hits.push(left, StudioHit::RulerV);
 }
 
 #[cfg(test)]
