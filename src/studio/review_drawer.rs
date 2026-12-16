@@ -647,6 +647,14 @@ fn review(app: &mut StudioApp, key: KeyEvent) -> Result<()> {
 
 pub fn handle_event(app: &mut StudioApp, event: &Event) -> Option<InputOutcome> {
     use KeyCode::*;
+    if app.ui.active_popover.is_none()
+        && app
+            .right_drawer
+            .as_ref()
+            .is_some_and(|d| matches!(d.kind, DrawerKind::Transitions | DrawerKind::Animations))
+    {
+        return super::theme_prefs::handle_drawer_event(app, event);
+    }
     if app.ui.active_popover.is_some()
         || app.right_drawer.as_ref().is_some_and(|d| !handles(d.kind))
     {
