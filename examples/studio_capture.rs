@@ -86,6 +86,8 @@ fn shape(
             raw_xfrm: Some(rect(bounds)),
             effective_xfrm: None,
             xml_span: Default::default(),
+            style: None,
+            locks: Default::default(),
             kind: ShapeKind::Shape {
                 geom: Some(ShapeGeom::Preset {
                     name: preset.into(),
@@ -93,7 +95,7 @@ fn shape(
                 }),
                 fill,
                 line: None,
-                shadow: None,
+                effects: Default::default(),
                 text: body.map(Box::new),
             },
         }),
@@ -140,6 +142,7 @@ fn metrics() -> TableData {
                     text: text(value, 19, fg, row == 0 || col == 0 || col == 3),
                     fill: fill(bg),
                     borders: Default::default(),
+                    ..Default::default()
                 }
             })
             .collect();
@@ -186,6 +189,7 @@ fn demo() -> Result<StudioApp> {
         values: values.map(Some).into(),
         x_values: vec![],
         color: Some(ColorSpec::Srgb(color, vec![])),
+        ..Default::default()
     })
     .to_vec();
     let book = chart_workbook(session.deck(), None, ChartKind::Col, &series)?;
@@ -203,8 +207,8 @@ fn demo() -> Result<StudioApp> {
         label(growth,[40,56,880,62],"Quarterly revenue rose 20% to $3.6M",37,INK),
         label(growth,[43,135,570,38],"Revenue by quarter ($ millions)",19,INK),
         PptxEdit::UpsertChart {slide_id:growth, shape_id:None,xfrm:Some(rect([40,181,552,316])),
-            payload:ChartEditPayload {kind:Some(ChartKind::Col),grouping:Some(ChartGrouping::Clustered),
-                series:Some(series),workbook_bytes:Some(book),..Default::default()}},
+            payload:Box::new(ChartEditPayload {kind:Some(ChartKind::Col),grouping:Some(ChartGrouping::Clustered),
+                series:Some(series),workbook_bytes:Some(book),..Default::default()})},
         PptxEdit::SetNotes {slide_id:growth,body:text("Q4 sales grew by $600,000 over Q3. We added 180 active accounts and renewed 94% of contracts up for renewal.",16,INK,false)},
         label(table,[42,18,800,38],"TIDELINE    /    OPERATIONS",15,TEAL),
         label(table,[40,56,880,62],"Q4 metrics",39,INK),
@@ -279,11 +283,18 @@ fn main() -> Result<()> {
         .unwrap_or_else(|| env::temp_dir().join("studio-capture").join(&mode));
     fs::create_dir_all(&dir)?;
     let dark = !mode.eq_ignore_ascii_case("light");
+    let theme_id = if dark {
+        "editorial-dark"
+    } else {
+        "editorial-light"
+    };
     let mut blank = StudioApp::blank(false, false)?;
     blank.ui.dark = dark;
+    blank.ui.theme_id = theme_id.into();
     capture(&mut blank, &dir.join("blank_title.png"))?;
     let mut app = demo()?;
     app.ui.dark = dark;
+    app.ui.theme_id = theme_id.into();
     app.perform_action(ActionId::ToggleFormatDrawer);
     capture(&mut app, &dir.join("studio_format.png"))?;
     app.perform_action(ActionId::ToggleFormatDrawer);
@@ -322,5 +333,53 @@ fn main() -> Result<()> {
         };
         handle_event(&mut app, Event::Mouse(mouse), AREA);
     }
-    capture(&mut app, &dir.join("slideshow.png"))
+    capture(&mut app, &dir.join("slideshow.png"))?;
+    // Split Presenter View (P) on slide 2 with speaker notes visible
+    for code in [KeyCode::Right, KeyCode::Char('p')] {
+        handle_event(
+            &mut app,
+            Event::Key(KeyEvent::new(code, KeyModifiers::NONE)),
+            AREA,
+        );
+    }
+    capture(&mut app, &dir.join("studio_presenter.png"))?;
+    app.exit_slideshow();
+    // Slide Sorter
+    app.perform_action(ActionId::ViewSlideSorter);
+    capture(&mut app, &dir.join("studio_sorter.png"))?;
+    // Slide Master (TitleAndContent layout so placeholders are visible)
+    app.perform_action(ActionId::ViewSlideMaster);
+    if let Some(layout) = app
+        .session
+        .deck()
+        .layouts()
+        .iter()
+        .find(|l| l.kind.as_deref() == Some("obj"))
+    {
+        app.ui.master_part = Some(layout.part_path.clone());
+    }
+    capture(&mut app, &dir.join("studio_master.png"))?;
+    // Selection Pane + Rulers + Gridlines + Find bar in Normal view
+    app.perform_action(ActionId::ViewNormal);
+    app.select_slide_by_index(1);
+    app.ui.show_rulers = true;
+    app.ui.show_gridlines = true;
+    app.perform_action(ActionId::ToggleSelectionPane);
+    capture(&mut app, &dir.join("studio_selection.png"))?;
+    app.ui.show_rulers = false;
+    app.ui.show_gridlines = false;
+    // Transitions drawer
+    app.ui.active_tab = RibbonTabId::Transitions;
+    app.perform_action(ActionId::ToggleTransitionsDrawer);
+    capture(&mut app, &dir.join("studio_transitions.png"))?;
+    app.perform_action(ActionId::ToggleTransitionsDrawer);
+    // Live App Theme Picker
+    app.perform_action(ActionId::OpenThemePicker);
+    capture(&mut app, &dir.join("studio_theme_picker.png"))?;
+    handle_event(
+        &mut app,
+        Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        AREA,
+    );
+    Ok(())
 }

@@ -1,8 +1,15 @@
-use bitefoundry_pptx::{xml_util, ChartKind, ChartSeriesData, ChartSummary, PptxDeck, PptxError};
+use crate::session::{DeckSession, SaveOptions};
+use bitefoundry_pptx::{
+    xml_util, ChartKind, ChartSeriesData, ChartSummary, CoreProperties, CustomShowSpec, PptxDeck,
+    PptxEdit, PptxError,
+};
+use bitefoundry_runtime::write_atomic_no_follow;
 use bitefoundry_xlsx::{CellCoord, CellValue, EditValue, SheetEdit, XlsxEdit, XlsxWorkbook};
+use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    fmt, fs, io,
+    fmt, fs,
+    io::{self, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -100,39 +107,242 @@ impl PathScope {
     }
 }
 
-// Match the chart engine's reference layout, including independent X/Y pairs.
-fn chart_cells(series: &[ChartSeriesData], scatter: bool) -> BTreeMap<CellCoord, EditValue> {
-    let shared = series.windows(2).all(|s| {
-        if scatter {
-            s[0].x_values == s[1].x_values
-        } else {
-            s[0].categories == s[1].categories
+/// Write `bytes` as a new file, replacing an existing one only with `overwrite`.
+fn write_new(dst: &Path, bytes: &[u8], overwrite: bool) -> Result<()> {
+    if overwrite {
+        return Ok(write_atomic_no_follow(dst, bytes)?);
+    }
+    let dir = dst.parent().filter(|p| !p.as_os_str().is_empty());
+    let mut temp = tempfile::NamedTempFile::new_in(dir.unwrap_or(Path::new(".")))?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(dst).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// Save to `output` under the scope, or over the opened file.
+fn save(mut session: DeckSession, scope: &PathScope, output: Option<&str>) -> Result<Value> {
+    let dst = match output {
+        Some(raw) => scope.resolve(raw)?,
+        None => session.path().ok_or_else(|| bad("no source"))?.to_owned(),
+    };
+    session.save_as(&dst, SaveOptions::default())?;
+    Ok(json!({"saved":true,"output_path":dst}))
+}
+
+/// Insert slides of `source` (all when `slide_ids` is empty) at `index` or at
+/// the end, then save to `output` or in place.
+pub fn merge(
+    scope: &PathScope,
+    path: &str,
+    source: &str,
+    slide_ids: &[u32],
+    index: Option<usize>,
+    output: Option<&str>,
+    overwrite: bool,
+) -> Result<Value> {
+    let target = DeckSession::open(scope.resolve(path)?)?;
+    let source = DeckSession::open(scope.resolve(source)?)?;
+    let (patch, replay) =
+        target
+            .deck()
+            .merge_from(source.deck(), slide_ids, index, &Default::default())?;
+    let bytes = target.deck().save_patched_to_bytes(&patch)?;
+    let slide_count = PptxDeck::from_bytes(bytes.clone(), Default::default())?
+        .slides()
+        .len();
+    let dst = match output {
+        Some(raw) => scope.resolve(raw)?,
+        None => target.path().ok_or_else(|| bad("no source"))?.to_owned(),
+    };
+    if output.is_some() {
+        write_new(&dst, &bytes, overwrite)?;
+    } else if target.has_external_change()? {
+        return Err(OpsError::Conflict("source changed on disk".into()));
+    } else {
+        write_atomic_no_follow(&dst, &bytes)?;
+    }
+    let added: Vec<u32> = replay
+        .notes
+        .iter()
+        .filter_map(|n| n.strip_prefix("slide ")?.parse().ok())
+        .collect();
+    Ok(json!({"output_path":dst,"slide_count":slide_count,"added_slide_ids":added}))
+}
+
+/// One deck per group of slide IDs, or per `every` slides, as `dir`/part-001.pptx and on.
+pub fn split(
+    scope: &PathScope,
+    path: &str,
+    groups: Vec<Vec<u32>>,
+    every: Option<usize>,
+    dir: &str,
+    overwrite: bool,
+) -> Result<Value> {
+    let session = DeckSession::open(scope.resolve(path)?)?;
+    let deck = session.deck();
+    let groups = match every {
+        Some(0) => return Err(bad("--every must be at least 1")),
+        Some(n) => deck
+            .slides()
+            .chunks(n)
+            .map(|c| c.iter().map(|s| s.slide_id).collect())
+            .collect(),
+        None => groups,
+    };
+    if groups.is_empty() || groups.iter().any(Vec::is_empty) {
+        return Err(bad("choose non-empty --groups or --every"));
+    }
+    let dir = scope.resolve(dir)?;
+    let files: Vec<PathBuf> = (1..=groups.len())
+        .map(|i| dir.join(format!("part-{i:03}.pptx")))
+        .collect();
+    // Refuse before writing anything so a conflict leaves no partial set.
+    if !overwrite && files.iter().any(|f| f.exists()) {
+        return Err(OpsError::Conflict("output already exists".into()));
+    }
+    let parts = deck.split_slides(&groups)?;
+    fs::create_dir_all(&dir)?;
+    for (bytes, file) in parts.iter().zip(&files) {
+        write_new(file, bytes, overwrite)?;
+    }
+    Ok(json!({"files":files}))
+}
+
+/// Changes from `path` to `other`: a summary, or every change with `detail`.
+pub fn diff(scope: &PathScope, path: &str, other: &str, detail: bool) -> Result<Value> {
+    let base = DeckSession::open(scope.resolve(path)?)?;
+    let target = DeckSession::open(scope.resolve(other)?)?;
+    Ok(if detail {
+        json!(base.deck().compare_against(target.deck())?)
+    } else {
+        json!(base.deck().diff_against(target.deck())?)
+    })
+}
+
+/// Read document properties, or set the fields `patch` holds and keep the rest.
+pub fn core_properties(
+    scope: &PathScope,
+    path: &str,
+    patch: CoreProperties,
+    output: Option<&str>,
+) -> Result<Value> {
+    let mut session = DeckSession::open(scope.resolve(path)?)?;
+    if patch != CoreProperties::default() {
+        session.apply_edits(&[PptxEdit::SetCoreProperties(patch)], &Default::default())?;
+    }
+    let p = session.deck().core_properties()?.unwrap_or_default();
+    let mut out = json!({"title":p.title,"subject":p.subject,"creator":p.creator,"keywords":p.keywords,
+        "description":p.description,"category":p.category,"last_modified_by":p.last_modified_by,
+        "revision":p.revision,"created":p.created,"modified":p.modified,"content_status":p.content_status});
+    if session.can_undo() {
+        out["saved"] = save(session, scope, output)?["output_path"].take();
+    }
+    Ok(out)
+}
+
+/// List custom shows, or upsert or delete one and save.
+pub fn custom_show(
+    scope: &PathScope,
+    path: &str,
+    action: &str,
+    id: Option<u32>,
+    name: Option<String>,
+    slide_ids: Vec<u32>,
+    output: Option<&str>,
+) -> Result<Value> {
+    let mut session = DeckSession::open(scope.resolve(path)?)?;
+    let deck = session.deck();
+    let edit = match action {
+        "list" => return Ok(json!({"custom_shows":deck.custom_shows_full()?})),
+        "upsert" => PptxEdit::UpsertCustomShow(CustomShowSpec {
+            id: id.unwrap_or_else(|| {
+                deck.custom_shows()
+                    .iter()
+                    .map(|s| s.id + 1)
+                    .max()
+                    .unwrap_or(0)
+            }),
+            name: name.ok_or_else(|| bad("missing --name"))?,
+            slide_ids,
+        }),
+        "delete" => PptxEdit::DeleteCustomShow {
+            id: id.ok_or_else(|| bad("missing --id"))?,
+        },
+        _ => return Err(bad("action must be list, upsert or delete")),
+    };
+    session.apply_edits(&[edit], &Default::default())?;
+    let shows = session.deck().custom_shows_full()?;
+    let mut out = save(session, scope, output)?;
+    out["custom_shows"] = json!(shows);
+    Ok(out)
+}
+
+/// The family the chart engine writes each series as: the chart's, or that of
+/// a later plot holding it.
+fn series_kinds(kind: ChartKind, chart: Option<&ChartSummary>, n: usize) -> Vec<ChartKind> {
+    let mut kinds = vec![kind; n];
+    for plot in chart.iter().flat_map(|c| c.plots.iter().skip(1)) {
+        for &i in &plot.series {
+            if let Some(k) = kinds.get_mut(i) {
+                *k = plot.kind
+            }
         }
+    }
+    kinds
+}
+
+// Match the chart engine's reference layout: per series, its category columns
+// (outer levels first) or X column, its value column and, with bubble sizes, a
+// size column. Series with the same categories and X values share the leading
+// columns.
+fn chart_cells(series: &[ChartSeriesData], kinds: &[ChartKind]) -> BTreeMap<CellCoord, EditValue> {
+    let shared = series.windows(2).all(|s| {
+        s[0].categories == s[1].categories
+            && s[0].multi_level_categories == s[1].multi_level_categories
+            && s[0].x_values == s[1].x_values
     });
     let mut cells = BTreeMap::new();
-    let number = |x: Option<f64>| x.map_or(EditValue::Empty, EditValue::Number);
+    let mut set = |row: usize, col: usize, value| {
+        let (row, col) = (row as u32, col as u32);
+        cells.insert(CellCoord { row, col }, value);
+    };
+    let number = |x: &Option<f64>| x.map_or(EditValue::Empty, EditValue::Number);
+    let text = |x: &String| {
+        if x.is_empty() {
+            EditValue::Empty
+        } else {
+            EditValue::Text(x.clone())
+        }
+    };
+    let mut col = 1;
     for (i, s) in series.iter().enumerate() {
-        let i = i as u32;
-        let col = if shared { i + 2 } else { 2 * i + 2 };
-        let mut set = |row, col, value| {
-            cells.insert(CellCoord { row, col }, value);
-        };
+        if i == 0 || !shared {
+            let xy = matches!(kinds.get(i), Some(ChartKind::Scatter | ChartKind::Bubble));
+            let levels = s.multi_level_categories.iter().rev().chain([&s.categories]);
+            for (k, level) in levels.enumerate() {
+                set(1, col + k, EditValue::Empty);
+                for (r, x) in level.iter().enumerate().filter(|_| !xy) {
+                    set(r + 2, col + k, text(x))
+                }
+            }
+            if xy {
+                for (r, x) in s.x_values.iter().enumerate() {
+                    set(r + 2, col, number(x))
+                }
+            }
+            col += 1 + s.multi_level_categories.len();
+        }
         set(1, col, EditValue::Text(s.name.clone()));
         for (r, y) in s.values.iter().enumerate() {
-            set(r as u32 + 2, col, number(*y))
+            set(r + 2, col, number(y))
         }
-        if shared && i > 0 {
-            continue;
-        }
-        set(1, col - 1, EditValue::Empty);
-        if scatter {
-            for (r, x) in s.x_values.iter().enumerate() {
-                set(r as u32 + 2, col - 1, number(*x))
+        col += 1;
+        if !s.bubble_sizes.is_empty() {
+            for (r, z) in s.bubble_sizes.iter().enumerate() {
+                set(r + 2, col, number(z))
             }
-        } else {
-            for (r, x) in s.categories.iter().enumerate() {
-                set(r as u32 + 2, col - 1, EditValue::Text(x.clone()))
-            }
+            col += 1;
         }
     }
     cells
@@ -173,7 +383,7 @@ pub fn chart_workbook(
     }
     .map_err(bad)?;
     let mut sheet = "Sheet1".to_owned();
-    let mut cells = chart_cells(series, kind == ChartKind::Scatter);
+    let mut cells = chart_cells(series, &series_kinds(kind, old, series.len()));
     if let Some(c) = old {
         let root = xml_util::parse(
             &deck
@@ -187,7 +397,8 @@ pub fn chart_workbook(
         // Only clear obsolete cells that still match the previous cache. Imported
         // workbooks can have unrelated data or formulas outside the new series.
         if book_part.is_some() {
-            for (coord, cached) in chart_cells(&c.series, c.kind == ChartKind::Scatter) {
+            let kinds = series_kinds(c.kind, Some(c), c.series.len());
+            for (coord, cached) in chart_cells(&c.series, &kinds) {
                 if cells.contains_key(&coord) {
                     continue;
                 }

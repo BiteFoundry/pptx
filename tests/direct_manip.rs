@@ -342,7 +342,7 @@ fn rotated_text_click_ime_and_f6_keep_rich_runs() -> Result<()> {
         3
     );
     let epoch = app.deck_epoch;
-    key(&mut app, KeyCode::F(8), Mods::NONE);
+    key(&mut app, KeyCode::Char(' '), Mods::SHIFT);
     key(&mut app, KeyCode::Char('g'), Mods::NONE);
     key(&mut app, KeyCode::F(6), Mods::NONE);
     assert!(app.text_ui && app.editor.composing());
@@ -386,9 +386,16 @@ fn rotated_text_click_ime_and_f6_keep_rich_runs() -> Result<()> {
     key(&mut app, KeyCode::Enter, Mods::NONE);
     assert_eq!(app.draft, "새\n문장\n");
     assert_eq!(app.deck_epoch, epoch + 1);
-    key(&mut app, KeyCode::Esc, Mods::NONE);
+    key(&mut app, KeyCode::Enter, Mods::CONTROL);
     assert_eq!(app.deck_epoch, epoch + 2);
     assert_eq!(app.ui.selected_shape_id, Some(nodes(&app)[0].id));
+    // Esc drops the draft without touching the deck or the undo stack.
+    let undo = app.session.can_undo();
+    key(&mut app, KeyCode::F(2), Mods::NONE);
+    handle_event(&mut app, Event::Paste("버림".into()), area);
+    key(&mut app, KeyCode::Esc, Mods::NONE);
+    assert!(app.manip.text_draft.is_none());
+    assert_eq!((app.deck_epoch, app.session.can_undo()), (epoch + 2, undo));
     Ok(())
 }
 
@@ -551,6 +558,10 @@ fn paste_cropped_picture_and_move_slide() -> Result<()> {
             bytes,
             xfrm: shape(100, 100),
             alt_desc: Some("test".into()),
+            svg_bytes: None,
+            alt_title: None,
+            crop: None,
+            effects: Default::default(),
         }],
         None,
     )?;
@@ -565,6 +576,10 @@ fn paste_cropped_picture_and_move_slide() -> Result<()> {
             shape_id,
             bytes: None,
             crop,
+            svg_bytes: None,
+            alt_title: None,
+            alt_desc: None,
+            effects: None,
         }],
         None,
     )?;
