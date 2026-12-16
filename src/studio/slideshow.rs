@@ -944,6 +944,7 @@ pub fn handle_slideshow_mouse(
             }
             overlay_changed(show)
         }
+        Down(MouseButton::Left) if show.presenter_hud && inside(notes, p) => Handled,
         Down(MouseButton::Left) => {
             let (laser_on, on_click) = (show.laser_on, show.advance_on_click);
             if !blank {
@@ -1864,15 +1865,23 @@ fn text_presenter(
         }
         (Some((i, slide)), None) => {
             let mut rows = inner.rows();
+            let title = sanitize_terminal_inline(slide_title(view, i));
             if let Some(row) = rows.next() {
-                let title = sanitize_terminal_inline(slide_title(view, i));
                 let bold = text.add_modifier(Modifier::BOLD);
-                buf.set_stringn(row.x, row.y, title, row.width.into(), bold);
+                buf.set_stringn(row.x, row.y, &title, row.width.into(), bold);
             }
             let shapes = view.deck.shapes(slide.slide_id).unwrap_or_default();
             let mut lines = vec![];
             super::text_ui::shape_rows(&shapes, inner.width.into(), 0, ko, &mut lines);
-            for (row, (_, line)) in rows.zip(lines) {
+            let mut skipped = false;
+            let body = lines.into_iter().filter(|(_, line)| {
+                if !skipped && sanitize_terminal_inline(line.trim()) == title.trim() {
+                    skipped = true;
+                    return false;
+                }
+                true
+            });
+            for (row, (_, line)) in rows.zip(body) {
                 buf.set_stringn(row.x, row.y, line, row.width.into(), text);
             }
         }

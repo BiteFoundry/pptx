@@ -178,17 +178,33 @@ fn top(buf: &mut Buffer, view: &StudioFrameView<'_>, hits: &mut Hits) {
     buttons(buf, hits, quick, &controls);
     let mut ribbon = area.rows().skip(view.layout.title_rows as usize);
     let Some(tabs) = ribbon.next() else { return };
-    let tabs_data: Vec<_> = RibbonTabId::visible(view.ui.focus_context)
+    let tab_items: Vec<_> = RibbonTabId::visible(view.ui.focus_context)
         .map(|tab| {
-            let style = if tab == view.ui.active_tab {
+            let tip = tab.keytip();
+            let text = if view.ui.keytips_open {
+                Cow::Owned(format!("[{tip}]{}", tab.label(ko)))
+            } else {
+                Cow::Borrowed(tab.label(ko))
+            };
+            let prefixed = view
+                .ui
+                .keytip_prefix
+                .is_some_and(|ch| view.ui.keytips_open && tip.starts_with(ch));
+            let style = if prefixed {
+                s.brand_pill_style(false)
+            } else if tab == view.ui.active_tab {
                 s.nav_selection()
             } else if tab.is_contextual() {
                 s.accent_bold_style()
             } else {
                 s.secondary_style()
             };
-            (tab.label(ko), style, RibbonTab(tab))
+            (text, style, RibbonTab(tab))
         })
+        .collect();
+    let tabs_data: Vec<_> = tab_items
+        .iter()
+        .map(|(text, style, hit)| (text.as_ref(), *style, *hit))
         .collect();
     buttons(buf, hits, tabs, &tabs_data);
     if let Some(mut row) = ribbon.next() {
@@ -273,12 +289,13 @@ fn outline(buf: &mut Buffer, view: &StudioFrameView<'_>, hits: &mut Hits, area: 
     buf.set_style(area, s.sidebar_style());
     let mut rows = area.rows();
     let Some(header) = rows.next() else { return };
-    let label = if !view.ui.filmstrip_open {
-        " »"
-    } else if ko {
-        " « 슬라이드"
-    } else {
-        " « Slides"
+    let master = view.ui.view_mode == ViewMode::SlideMaster;
+    let label = match (view.ui.filmstrip_open, master, ko) {
+        (false, ..) => " »",
+        (true, true, true) => " « 마스터",
+        (true, true, false) => " « Master",
+        (true, false, true) => " « 슬라이드",
+        (true, false, false) => " « Slides",
     };
     paint_row(buf, header, label, s.title(false));
     hits.push(header, FilmstripToggle);
@@ -555,6 +572,37 @@ const DASHED: border::Set = border::Set {
     ..border::PLAIN
 };
 
+/// Unused layout placeholder at `index` in the exact order `slide_card` registers `Placeholder(i)`.
+pub(super) fn deck_placeholder_guide(
+    deck: &bitefoundry_pptx::PptxDeck,
+    slide_id: u32,
+    index: usize,
+) -> Option<crate::render::PlaceholderGuide> {
+    let resolved = deck.slide_resolved(slide_id).ok()?;
+    let inherit = &resolved.slide;
+    let layout = deck
+        .layouts()
+        .iter()
+        .find(|l| Some(&l.part_path) == inherit.layout_part.as_ref())?;
+    let slot = layout
+        .placeholders
+        .iter()
+        .filter(|s| {
+            !inherit
+                .placeholders
+                .iter()
+                .any(|p| p.layout.as_ref() == Some(&s.placeholder))
+        })
+        .filter_map(|s| Some((s, s.effective_xfrm.or(s.raw_xfrm)?)))
+        .nth(index)?;
+    let (s, t) = slot;
+    Some(crate::render::PlaceholderGuide {
+        kind: s.placeholder.kind.clone(),
+        idx: s.placeholder.idx,
+        rect_pt: [t.off_x, t.off_y, t.ext_cx, t.ext_cy].map(|v| v as f32 / 12700.),
+    })
+}
+
 pub(super) fn slide_card(
     buf: &mut Buffer,
     view: &StudioFrameView<'_>,
@@ -677,7 +725,13 @@ pub(super) fn slide_card(
         if hidden.contains(&shape.id) {
             continue;
         }
-        let bounds = shape.effective_xfrm.or(shape.raw_xfrm);
+        let bounds = view
+            .manip
+            .previews
+            .get(&shape.id)
+            .copied()
+            .or(shape.effective_xfrm)
+            .or(shape.raw_xfrm);
         let mut rect = bounds.map_or(flow, |t| project(inner, page, t));
         if rect.is_empty() {
             continue;
@@ -780,21 +834,39 @@ pub(super) fn slide_card(
                 }
             }
         }
-        for (row, (id, line)) in rect.rows().zip(lines) {
+        let anim_badge = view
+            .active_animations
+            .iter()
+            .position(|a| a.target_shape_id == shape.id)
+            .filter(|_| badges)
+            .map(|n| format!("[{}]", n + 1));
+        let indent = match &anim_badge {
+            Some(tag) if rect.y == inner.y && rect.x < inner.x + tag.width() as u16 => {
+                tag.width() as u16 + 1
+            }
+            _ => 0,
+        };
+        for (idx, (mut row, (id, line))) in rect.rows().zip(lines).enumerate() {
+            if idx == 0 && indent > 0 && row.width > indent {
+                row.x += indent;
+                row.width -= indent;
+            }
             paint_row(buf, row, &line, style);
             if !show && id != shape.id {
                 hits.push(row, CanvasShape(id))
             }
         }
-        let mut order = view.active_animations.iter();
-        if let Some(n) = order
-            .position(|a| a.target_shape_id == shape.id)
-            .filter(|_| badges)
-        {
-            let tag = format!("[{}]", n + 1);
-            let w = (tag.width() as u16).min(rect.width);
+        if let Some(tag) = anim_badge {
+            let w = tag.width() as u16;
             let pill = view.styles.brand_pill_style(false);
-            paint_row(buf, Rect::new(rect.x, rect.y, w, 1), &tag, pill);
+            let at = if rect.y > inner.y {
+                Rect::new(rect.x, rect.y - 1, w.min(inner.right() - rect.x), 1)
+            } else if rect.x >= inner.x + w {
+                Rect::new(rect.x - w, rect.y, w, 1)
+            } else {
+                Rect::new(rect.x, rect.y, w.min(rect.width), 1)
+            };
+            paint_row(buf, at, &tag, pill);
         }
     }
     // Resize corners and the rotate knob of the primary selection.
@@ -1093,12 +1165,20 @@ fn status(buf: &mut Buffer, view: &StudioFrameView<'_>, hits: &mut Hits) {
         (mouse, on(view.ui.mouse_capture), Some(StatusMouseCapture)),
     ]);
     let width = |label: &str| label.width() as u16 + 2;
+    let extra_width = |label: &str| {
+        let w = label.width() as u16;
+        if w == 1 {
+            2
+        } else {
+            w + 2
+        }
+    };
     let need: u16 = controls.iter().map(|c| width(c.0)).sum();
-    let more: u16 = extra.iter().map(|e| width(e.0)).sum();
-    if row.width >= need + more + 8 {
+    let more: u16 = extra.iter().map(|e| extra_width(e.0)).sum();
+    if row.width >= need + more {
         let mut right = trailing(&mut row, more);
         for (label, style, hit) in extra {
-            let r = columns(&mut right, width(label));
+            let r = columns(&mut right, extra_width(label));
             paint_row(buf, r, &format!(" {label}"), style);
             if let Some(hit) = hit {
                 hits.push(r, hit);
@@ -1152,9 +1232,93 @@ fn input(frame: &mut Frame<'_>, view: &StudioFrameView<'_>, field: Rect, multili
     }
 }
 
+thread_local! {
+    static EDIT_SCROLL: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
+}
+
+struct WrappedEdit {
+    glyphs: Vec<(u16, u16, usize, char, u16)>,
+    row_ends: Vec<usize>,
+    last_row: u16,
+    cursor: (u16, u16),
+}
+
+fn wrap_edit_box(draft: &str, width: u16, caret: usize) -> WrappedEdit {
+    use unicode_width::UnicodeWidthChar;
+    let width = width.max(1);
+    let mut glyphs = vec![];
+    let mut row_ends = vec![];
+    let (mut row, mut col, mut cursor) = (0u16, 0u16, None);
+    for (at, c) in draft.char_indices() {
+        if c == '\n' {
+            if at == caret {
+                cursor = Some((row, col));
+            }
+            row_ends.push(at);
+            (row, col) = (row + 1, 0);
+            continue;
+        }
+        // Control characters have no width and are not drawn.
+        let w = c.width().unwrap_or(0) as u16;
+        if col + w > width && col > 0 {
+            row_ends.push(at);
+            (row, col) = (row + 1, 0);
+        }
+        if at == caret {
+            cursor = Some((row, col));
+        }
+        if w > 0 {
+            glyphs.push((row, col, at, c, w));
+        }
+        col += w;
+    }
+    row_ends.push(draft.len());
+    let (crow, ccol) = cursor.unwrap_or((row, col));
+    WrappedEdit {
+        glyphs,
+        row_ends,
+        last_row: row,
+        cursor: (crow, ccol.min(width - 1)),
+    }
+}
+
+/// Byte offset in `draft` for a terminal cell click/drag inside `edit_box`, scrolling
+/// when the pointer drags above or below `field`.
+pub(super) fn edit_box_offset(draft: &str, field: Rect, col: u16, row_y: u16) -> usize {
+    if field.is_empty() {
+        return draft.len();
+    }
+    let wrapped = wrap_edit_box(draft, field.width, draft.len());
+    let (glyphs, row_ends, last_row) = (wrapped.glyphs, wrapped.row_ends, wrapped.last_row);
+    let max_top = (last_row + 1).saturating_sub(field.height);
+    let target_row = EDIT_SCROLL.with(|cell| {
+        let top = cell.get().min(max_top);
+        if row_y < field.y {
+            let next = top.saturating_sub(field.y - row_y);
+            cell.set(next);
+            next
+        } else if row_y >= field.bottom() {
+            let next = (top + (row_y - field.bottom()) + 1).min(max_top);
+            cell.set(next);
+            (next + field.height - 1).min(last_row)
+        } else {
+            (top + (row_y - field.y)).min(last_row)
+        }
+    });
+    let target_col = col.saturating_sub(field.x);
+    for (r, c, at, _, w) in glyphs {
+        if r == target_row && target_col < c + w {
+            return at;
+        }
+    }
+    row_ends
+        .get(usize::from(target_row))
+        .copied()
+        .unwrap_or(draft.len())
+}
+
 /// The draft wrapped to `field` with its selection, caret and composing syllable underlined.
 fn edit_box(frame: &mut Frame<'_>, view: &StudioFrameView<'_>, field: Rect) {
-    use unicode_width::UnicodeWidthChar;
     if field.is_empty() {
         return;
     }
@@ -1167,33 +1331,19 @@ fn edit_box(frame: &mut Frame<'_>, view: &StudioFrameView<'_>, field: Rect) {
     let composing = (view.preedit.as_deref())
         .filter(|p| draft[..caret].ends_with(p))
         .map(|p| caret - p.len()..caret);
-    let mut glyphs = vec![];
-    let (mut row, mut col, mut cursor) = (0u16, 0u16, None);
-    for (at, c) in draft.char_indices() {
-        if c == '\n' {
-            if at == caret {
-                cursor = Some((row, col));
-            }
-            (row, col) = (row + 1, 0);
-            continue;
+    let wrapped = wrap_edit_box(draft, field.width, caret);
+    let (glyphs, last_row, (crow, ccol)) = (wrapped.glyphs, wrapped.last_row, wrapped.cursor);
+    let max_top = (last_row + 1).saturating_sub(field.height);
+    let top = EDIT_SCROLL.with(|cell| {
+        let mut t = cell.get().min(max_top);
+        if crow < t {
+            t = crow;
+        } else if crow >= t + field.height {
+            t = crow + 1 - field.height;
         }
-        // Control characters have no width and are not drawn.
-        let w = c.width().unwrap_or(0) as u16;
-        if col + w > field.width && col > 0 {
-            (row, col) = (row + 1, 0);
-        }
-        if at == caret {
-            cursor = Some((row, col));
-        }
-        if w > 0 {
-            glyphs.push((row, col, at, c, w));
-        }
-        col += w;
-    }
-    let (crow, ccol) = cursor.unwrap_or((row, col));
-    let ccol = ccol.min(field.width - 1);
-    // Keep the caret's row in view.
-    let top = (crow + 1).saturating_sub(field.height);
+        cell.set(t);
+        t
+    });
     let buf = frame.buffer_mut();
     fill_surface(buf, field, s.composer_style());
     for (r, c, at, ch, w) in glyphs {
@@ -1522,11 +1672,30 @@ fn modal(
             // Over the edited shape, tall enough for the draft's lines.
             let over = shape_id
                 .and_then(|id| hits.find_rect(|h| *h == CanvasShape(id)))
+                .or_else(|| {
+                    let [x, y, w, h] = super::canvas_edit::active_placeholder_rect()?;
+                    let size = &view.deck.summary().slide_size;
+                    let page = (size.cx_emu as f32 / 12700., size.cy_emu as f32 / 12700.);
+                    let card = stage(canvas, size.cx_emu as f32, size.cy_emu as f32, view.cell_px);
+                    let inner = card.inner(Margin::new(1, 1));
+                    let r = project(
+                        inner,
+                        page,
+                        Transform2D {
+                            off_x: (x * 12700.).round() as i64,
+                            off_y: (y * 12700.).round() as i64,
+                            ext_cx: (w * 12700.).round() as i64,
+                            ext_cy: (h * 12700.).round() as i64,
+                            ..Default::default()
+                        },
+                    );
+                    (!r.is_empty()).then_some(r)
+                })
                 .unwrap_or(Rect {
-                    height: 1,
+                    height: 3.min(canvas.height.saturating_sub(2)).max(1),
                     ..canvas
                 });
-            let lines = view.draft.lines().count().max(1) as u16;
+            let lines = view.draft.split('\n').count().max(1) as u16;
             let width = (over.width + 2).max(24).min(canvas.width);
             let height = (over.height.max(lines) + 2).clamp(3, canvas.height.min(12));
             let card = Rect::new(
@@ -1544,8 +1713,8 @@ fn modal(
                 (_, false) if super::popovers::active(view) => " Enter apply · Esc cancel ",
                 (true, true) => " Tab/Shift+Tab 셀 이동 · Enter 완료 · Esc 취소 ",
                 (true, false) => " Tab/Shift+Tab move · Enter done · Esc cancel ",
-                (false, true) => " Enter 줄바꿈 · Ctrl+Enter 완료 · Esc 취소 ",
-                (false, false) => " Enter newline · Ctrl+Enter done · Esc cancel ",
+                (false, true) => " Enter 줄바꿈 · Ctrl/Alt+Enter 완료 · Esc 취소 ",
+                (false, false) => " Enter newline · Ctrl/Alt+Enter done · Esc cancel ",
             };
             fill_surface(frame.buffer_mut(), card, s.surface_bar_style());
             frame.render_widget(
@@ -1608,11 +1777,16 @@ fn modal(
             start = help_scroll.min(shortcuts.len() - visible);
             let footer = Rect::new(inner.x, cols.bottom(), inner.width, 1);
             let label = if ko { "단축키" } else { "Shortcuts" };
+            let hint = if ko {
+                "↑/↓ 스크롤"
+            } else {
+                "↑/↓ scroll"
+            };
             paint_row(
                 frame.buffer_mut(),
                 footer,
                 &format!(
-                    " {label} {}–{} / {}",
+                    " {label} {}–{} / {} · {hint}",
                     start + 1,
                     start + visible,
                     shortcuts.len()

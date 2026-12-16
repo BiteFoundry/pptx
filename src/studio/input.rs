@@ -163,8 +163,10 @@ fn route(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome {
             return draft_damage(app);
         }
         if app.ui.keytips_open {
-            keytip(app, k);
-            return Base;
+            if keytip(app, k) {
+                return Base;
+            }
+            app.mark_dirty(DirtySlots::TOP);
         }
         if let Some(RibbonPopover::TableGridPicker { hover: (r, c) }) = app.ui.active_popover {
             // Arrows size the table, Enter inserts it.
@@ -802,35 +804,54 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> InputOutcome {
             ModalCard => return Ignored,
             ModalInput => {
                 let mut field = app.hits.find_rect(|h| *h == ModalInput).unwrap();
-                let value = match &app.ui.edit_mode {
-                    EditMode::Palette(state) => {
-                        if app.text_ui {
-                            let pad = field.width.min(3);
-                            field.x += pad;
-                            field.width -= pad;
-                        }
-                        &state.query
+                let inline = matches!(app.ui.edit_mode, EditMode::InlineText { .. });
+                if app.text_ui && inline {
+                    app.editor.flush();
+                    let prev = app
+                        .manip
+                        .text_draft
+                        .as_ref()
+                        .and_then(|d| d.selection)
+                        .map_or(app.editor.caret, |(a, _)| a);
+                    let at = super::text_ui::edit_box_offset(&app.draft, field, pos.x, pos.y);
+                    app.editor.caret = app.draft.floor_char_boundary(at);
+                    if let Some(d) = &mut app.manip.text_draft {
+                        d.selection = m
+                            .modifiers
+                            .contains(KeyModifiers::SHIFT)
+                            .then_some((prev, app.editor.caret));
                     }
-                    _ => &app.draft,
-                };
-                app.editor.click(
-                    value,
-                    field,
-                    pos.x,
-                    pos.y,
-                    matches!(app.ui.edit_mode, EditMode::InlineText { .. }),
-                );
-                if let Some(d) = &mut app.manip.text_draft {
-                    d.selection = None;
+                } else {
+                    let value = match &app.ui.edit_mode {
+                        EditMode::Palette(state) => {
+                            if app.text_ui {
+                                let pad = field.width.min(3);
+                                field.x += pad;
+                                field.width -= pad;
+                            }
+                            &state.query
+                        }
+                        _ => &app.draft,
+                    };
+                    app.editor.click(value, field, pos.x, pos.y, inline);
+                    if let Some(d) = &mut app.manip.text_draft {
+                        d.selection = None;
+                    }
                 }
             }
             ModalBackdrop => app.cancel_inline_edit(),
             NotesArea if draft_damage(app) == NotesOnly => {
                 let mut field = app.hits.find_rect(|h| *h == NotesArea).unwrap();
-                if !app.text_ui && field.width > 3 {
-                    field = field.inner(Margin::new(1, 0));
+                if app.text_ui {
+                    app.editor.flush();
+                    let at = super::text_ui::edit_box_offset(&app.draft, field, pos.x, pos.y);
+                    app.editor.caret = app.draft.floor_char_boundary(at);
+                } else {
+                    if field.width > 3 {
+                        field = field.inner(Margin::new(1, 0));
+                    }
+                    app.editor.click(&app.draft, field, pos.x, pos.y, true);
                 }
-                app.editor.click(&app.draft, field, pos.x, pos.y, true);
                 return NotesOnly;
             }
             _ => return Ignored,
@@ -1016,13 +1037,21 @@ fn drag(app: &mut StudioApp, pos: Position, hit: Option<StudioHit>, release: boo
     Base
 }
 
-/// Type a tab's keytip, such as `H` or `JD`. Any other key closes the tips.
-fn keytip(app: &mut StudioApp, k: KeyEvent) {
+/// Type a tab's keytip, such as `H` or `JD`. Returns `false` when a modified shortcut
+/// dismisses the tips so the caller can dispatch that shortcut instead of swallowing it.
+fn keytip(app: &mut StudioApp, k: KeyEvent) -> bool {
     let ui = &mut app.ui;
+    if k.modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        ui.keytips_open = false;
+        ui.keytip_prefix = None;
+        return false;
+    }
     let KeyCode::Char(c) = k.code else {
         ui.keytips_open = false;
         ui.keytip_prefix = None;
-        return;
+        return true;
     };
     let typed: String = ui
         .keytip_prefix
@@ -1034,10 +1063,11 @@ fn keytip(app: &mut StudioApp, k: KeyEvent) {
         ui.active_tab = tab;
     } else if typed.len() == 1 && tabs().any(|t| t.keytip().starts_with(&typed)) {
         ui.keytip_prefix = typed.chars().next();
-        return;
+        return true;
     }
     ui.keytips_open = false;
     ui.keytip_prefix = None;
+    true
 }
 
 /// Tab with nothing selected picks the first shape, or the last one going back.

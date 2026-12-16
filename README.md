@@ -40,7 +40,7 @@ pptx export review.pptx --format png --dpi 150 --output-path frames
 pptx export review.pptx --format markdown --output-path script.md
 ```
 
-Markdown headings start slides, inline Markdown (`**bold**`, `*italic*`, `` `code` ``, `[links](url)`, `- [x]` checklists) maps to styled runs, and blockquotes supply speaker notes. Import appends slides.
+Markdown `#` sets the deck title property, `##` starts each slide, `###` becomes a bold bullet, inline Markdown (`**bold**`, `*italic*`, `` `code` ``, `[links](url)`, `- [x]` checklists) maps to styled runs, and blockquotes supply speaker notes. Import appends slides.
 Vector PDF layouts are `deck`, `notes`, `handout2`, `handout3`, `handout4` and `handout6`, with optional `--paper-size` (`letter` / `a4`), `--landscape` and `--skip-hidden`.
 PNG export (`--dpi 1..=600`, max 64M px) stages the whole set before publishing `slide-001.png`, `slide-002.png` and so on.
 Use `--overwrite` to replace existing exports. A failed batch rolls back files already published.
@@ -97,9 +97,9 @@ expose tools named `pptx_<operation>`.
 ## Security & Privacy
 
 - **Local-only execution**: `pptx` makes zero outbound network requests and sends no telemetry. All rendering, indexing, auditing, and PDF/PNG/HTML/SVG/Markdown exports run offline using local OS fonts.
-- **Local data & deletion**: Running `pptx index` stores a local SQLite FTS5 index at `$XDG_DATA_HOME/pptx-cli/index.db` (`~/.local/share/pptx-cli/index.db` on Linux, `~/Library/Application Support/pptx-cli/index.db` on macOS, `%LOCALAPPDATA%\pptx-cli\index.db` on Windows), created with `0600` permissions on Unix (saved presentations and exported files also use `0600` permissions on Unix). Override the directory with `PPTX_DATA_DIR`, or delete `index.db` (and any `index.db-wal`/`index.db-shm`) at any time to wipe cached index data.
+- **Local data & deletion**: Running `pptx index` stores a local SQLite FTS5 index at `$XDG_DATA_HOME/pptx-cli/index.db` (`~/.local/share/pptx-cli/index.db` on Linux, `~/Library/Application Support/pptx-cli/index.db` on macOS, `%LOCALAPPDATA%\pptx-cli\index.db` on Windows), and Studio saves UI preferences (such as theme, author, ruler/grid toggles, and default zoom) to `studio-preferences.json` in the same directory; both files are created with `0600` permissions on Unix (saved presentations and exported files also use `0600` permissions on Unix). Override the directory with `PPTX_DATA_DIR`, delete `index.db` (and any `index.db-wal`/`index.db-shm`) to wipe cached index data, or delete `studio-preferences.json` to reset Studio preferences.
 - **Loopback HTTP auth**: `pptx serve` binds `127.0.0.1` by default, enforces `Host`/`Origin` CSRF checks, and prints a freshly generated ephemeral bearer token to stderr (never written to disk).
-- **Privacy sanitization**: `pptx sanitize --doc-props --comments --notes --hidden-slides --thumbnail --confirm` strips document properties (including embedded chart `.xlsx` metadata), comments, notes, hidden slides, and thumbnails on opt-in basis.
+- **Privacy sanitization**: `pptx sanitize deck.pptx --doc-props --comments --notes --hidden-slides --thumbnail --confirm` strips document properties (including embedded chart `.xlsx` metadata), comments, notes, hidden slides, and thumbnails on opt-in basis.
 
 ## Local verification
 

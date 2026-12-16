@@ -187,7 +187,7 @@ actions! {
         Quit, "Quit", "종료", "Ctrl+Q";
     }
     Home {
-        NewSlide, "New slide", "새 슬라이드", "Ctrl+M";
+        NewSlide, "New slide", "새 슬라이드", "Ctrl+M / Alt+M";
         DuplicateSlide, "Duplicate", "복제", "Ctrl+D";
         DeleteSlide, "Delete", "삭제", "Delete";
         ToggleSlideHidden, "Hide / show", "숨기기 전환", "";
