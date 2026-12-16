@@ -2,7 +2,7 @@
 use super::{
     chrome::{columns, pane_active, rows, Chrome, Slot},
     icons::paint_action_icon,
-    ActionId, StudioFrameView, StudioHit,
+    ActionId, StudioFrameView, StudioHit, ViewMode,
 };
 use crate::render::{
     raster::{render_slide_pixmap, studio_media_key},
@@ -82,7 +82,7 @@ impl ThumbnailCache {
         clippy::too_many_arguments,
         reason = "Key dimensions, media epoch key and caller-owned raster resources"
     )]
-    fn get_or_render_with_media(
+    pub(super) fn get_or_render_with_media(
         &mut self,
         deck: &PptxDeck,
         deck_epoch: u64,
@@ -162,7 +162,12 @@ pub(super) fn paint_left_budgeted(
     slot.surf.fill_rect([w - 1., 0., 1., h], p.hairline);
     let pending = view.ui.filmstrip_open
         && !area.is_empty()
-        && strip(view, thumbs, media, &mut slot, area, budget);
+        && if view.ui.view_mode == ViewMode::SlideMaster {
+            master_tree(view, &mut slot, area);
+            false
+        } else {
+            strip(view, thumbs, media, &mut slot, area, budget)
+        };
     // The divider column is the strip's last one; light its right edge while
     // it is hovered or dragged.
     let drag = view.ui.filmstrip_drag.is_some();
@@ -307,23 +312,37 @@ fn strip(
             break;
         }
         let id = slide.slide_id;
-        if let Some(section) = view.deck.sections().iter().find(|s| {
-            s.slide_ids.first() == Some(&id)
-                || (slide.index == view.ui.filmstrip_scroll && s.slide_ids.contains(&id))
+        let section = view
+            .deck
+            .sections()
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.slide_ids.contains(&id));
+        let collapsed = section.is_some_and(|(_, s)| view.ui.collapsed_sections.contains(&s.id));
+        if let Some((i, section)) = section.filter(|(_, s)| {
+            s.slide_ids.first() == Some(&id) || slide.index == view.ui.filmstrip_scroll
         }) {
             let header = rows(&mut area, 1);
             slot.tile(view, header, |bar| {
                 bar.ctx.surf.clear(p.chrome_bar);
-                bar.label(
-                    header.inner(Margin::new(1, 0)),
-                    &section.name,
-                    p.ink_soft,
-                    Secondary,
-                );
+                let chevron = Rect {
+                    width: 2.min(header.width),
+                    ..header
+                };
+                bar.register(header, StudioHit::SectionHeader(i));
+                bar.register(chevron, StudioHit::SectionToggle(i));
+                paint_chevron(bar.ctx.surf, bar.px(chevron), !collapsed, p.ink_soft);
+                let mut text = header.inner(Margin::new(1, 0));
+                text.x += 1;
+                text.width = text.width.saturating_sub(1);
+                bar.label(text, &section.name, p.ink_soft, Secondary);
             });
         }
         if area.is_empty() {
             break;
+        }
+        if collapsed {
+            continue;
         }
         let mut card = rows(&mut area, card_rows);
         let hit = StudioHit::FilmstripSlide(id);
@@ -341,10 +360,11 @@ fn strip(
             });
         }
         let active = slide.index == view.active_slide_index;
+        let chosen = active || view.ui.selected_slide_ids.contains(&id);
         let highlight = if view.ui.hover == Some(hit) {
             Some(p.accent_soft_hover)
         } else {
-            active.then_some(p.accent_soft)
+            chosen.then_some(p.accent_soft)
         };
         if let Some(color) = highlight {
             slot.surf.fill_rect(rect, color);
@@ -413,10 +433,10 @@ fn strip(
                 bar.center(badge, "H", p.ink, Secondary);
             });
         }
-        let (line, color) = if active {
-            (3., p.accent)
-        } else {
-            (1., p.border)
+        let (line, color) = match (active, chosen) {
+            (true, _) => (3., p.accent),
+            (false, true) => (2., p.accent),
+            _ => (1., p.border),
         };
         slot.surf.stroke_rounded_rect(
             [left - line / 2., top - line / 2., tw + line, th + line],
@@ -429,6 +449,116 @@ fn strip(
         slot.surf.fill_rect([x + 4., y, w - 8., 3.], p.accent);
     }
     pending
+}
+
+/// A disclosure chevron: pointing down when open, right when collapsed.
+pub(super) fn paint_chevron(
+    surf: &mut PixelSurface<'_>,
+    [x, y, w, h]: [f32; 4],
+    open: bool,
+    color: [u8; 4],
+) {
+    let (cx, cy) = ((x + w / 2.).round(), (y + h / 2.).round());
+    let (a, b, c) = if open {
+        ([cx - 4., cy - 2.], [cx, cy + 2.], [cx + 4., cy - 2.])
+    } else {
+        ([cx - 2., cy - 4.], [cx + 2., cy], [cx - 2., cy + 4.])
+    };
+    surf.draw_line(a, b, 1.5, color);
+    surf.draw_line(b, c, 1.5, color);
+}
+
+/// A row of the slide master tree: a master or one of its layouts.
+pub(super) struct MasterEntry {
+    pub part: String,
+    pub layout: bool,
+    pub name: String,
+    pub kind: Option<String>,
+}
+
+/// Each master followed by its layouts; MasterPart hits index this list.
+pub(super) fn master_parts(deck: &PptxDeck) -> Vec<MasterEntry> {
+    let mut out = vec![];
+    for (i, master) in deck.masters().iter().enumerate() {
+        out.push(MasterEntry {
+            part: master.part_path.clone(),
+            layout: false,
+            name: master
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("Master {}", i + 1)),
+            kind: None,
+        });
+        for part in &master.layout_parts {
+            let info = deck.layouts().iter().find(|l| &l.part_path == part);
+            let file = part.rsplit('/').next().unwrap_or(part);
+            out.push(MasterEntry {
+                part: part.clone(),
+                layout: true,
+                name: info
+                    .and_then(|l| l.name.clone())
+                    .unwrap_or_else(|| file.to_string()),
+                kind: info.and_then(|l| l.kind.clone()),
+            });
+        }
+    }
+    out
+}
+
+/// The master view's left pane: masters and their indented layouts.
+fn master_tree(view: &StudioFrameView<'_>, slot: &mut Slot<'_, '_>, area: Rect) {
+    let p = view.palette;
+    let [x, y, w, h] = cell_pixels(area, slot.area, view.cell_px);
+    slot.surf.fill_rect([x, y, w, h], p.chrome_drawer);
+    slot.surf.fill_rect([x + w - 1., y, 1., h], p.border);
+    let entries = master_parts(view.deck);
+    let active = entries
+        .iter()
+        .position(|e| view.ui.master_part.as_ref() == Some(&e.part));
+    // Two rows each; the open part always stays in view.
+    let shown = usize::from(area.height / 2).max(1);
+    let mut start = view.ui.master_scroll.min(entries.len().saturating_sub(1));
+    if let Some(a) = active {
+        start = start.clamp((a + 1).saturating_sub(shown), a);
+    }
+    let mut rest = area;
+    rest.width = rest.width.saturating_sub(1);
+    for (i, entry) in entries.iter().enumerate().skip(start) {
+        if rest.height < 2 {
+            break;
+        }
+        let row = rows(&mut rest, 2);
+        let hit = StudioHit::MasterPart(i);
+        let on = active == Some(i);
+        slot.tile(view, row, |bar| {
+            bar.register(row, hit);
+            bar.ctx.surf.clear(if on {
+                p.accent_soft
+            } else if bar.hover == Some(hit) {
+                p.accent_soft_hover
+            } else {
+                p.chrome_drawer
+            });
+            if on {
+                let [_, _, _, rh] = bar.px(row);
+                bar.ctx.surf.fill_rect([0., 0., 3., rh], p.accent);
+            }
+            let indent = if entry.layout { 3 } else { 1 };
+            let mut text = row;
+            text.x += indent.min(text.width);
+            text.width = text.width.saturating_sub(indent + 1);
+            let name = rows(&mut text, 1);
+            let ink = if on { p.accent } else { p.ink };
+            bar.label(name, &entry.name, ink, Secondary);
+            let kind = match (&entry.kind, entry.layout, view.ui.ko) {
+                (Some(kind), _, _) => kind.as_str(),
+                (None, false, true) => "마스터",
+                (None, false, false) => "Master",
+                (None, true, _) => "",
+            };
+            bar.label(text, kind, p.muted, ScaleBadge);
+        });
+    }
 }
 
 #[cfg(test)]

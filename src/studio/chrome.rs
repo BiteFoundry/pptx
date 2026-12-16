@@ -3,7 +3,7 @@ use super::geom::{CanvasCacheKey, CanvasRasterCache};
 use super::{
     actions, icons::paint_action_icon, input::InputOutcome, ActionId, DrawerKind, EditMode,
     FindMatch, FormatPainterMode, RibbonPopover, RibbonTabId, StudioApp, StudioFrameView,
-    StudioHit, TriState,
+    StudioHit, TriState, ViewMode,
 };
 use crate::render::{render_scene_to_surface, MediaCache, SlideScene};
 use anyhow::{ensure, Context, Result};
@@ -79,6 +79,7 @@ pub(super) fn pane_active(view: &StudioFrameView<'_>, id: ActionId) -> bool {
         ToggleFormatDrawer => DrawerKind::Format,
         ToggleReviewDrawer => DrawerKind::Review,
         ToggleAuditDrawer => DrawerKind::Audit,
+        ToggleSelectionPane => DrawerKind::Selection,
         ToggleNotesPane => return view.ui.notes_open,
         ToggleFilmstrip => {
             return view.layout.left.width > view.layout.rail_cols
@@ -316,12 +317,12 @@ impl<'a, 'b> Chrome<'a, 'b> {
         cell_pixels(r, self.origin, self.cell)
     }
 
-    fn measure(&mut self, text: &str, px: f32) -> f32 {
+    pub(super) fn measure(&mut self, text: &str, px: f32) -> f32 {
         let (ctx, key) = (&mut *self.ctx, self.font_key);
         LABELS.with_borrow_mut(|cache| ctx.measure_text_cached(cache, key, text, px, Attrs::new()))
     }
 
-    fn text(&mut self, text: &str, rect: PxRect, px: f32, color: Rgba) {
+    pub(super) fn text(&mut self, text: &str, rect: PxRect, px: f32, color: Rgba) {
         let (ctx, key) = (&mut *self.ctx, self.font_key);
         LABELS
             .with_borrow_mut(|c| ctx.draw_text_cached(c, key, text, rect, px, color, Attrs::new()));
@@ -335,7 +336,7 @@ impl<'a, 'b> Chrome<'a, 'b> {
         .register(area.x, area.right(), hit);
     }
 
-    fn size(&self, role: UiFontRole) -> f32 {
+    pub(super) fn size(&self, role: UiFontRole) -> f32 {
         ui_font_px(self.cell, role, self.cell.1.into()) as f32
     }
 
@@ -1003,6 +1004,29 @@ pub fn paint_status(
                 bar.button(r, hit, label, active);
             }
             None => bar.center(r, label, p.ink, Secondary),
+        }
+    }
+    // Mouse capture and the view switcher only take room the layout button can spare.
+    let mouse = if ko { "마우스" } else { "Mouse" };
+    let width = bar.width(mouse, Secondary) + 2;
+    if area.width >= width + 30 {
+        let r = trailing(&mut area, width);
+        bar.button(r, StatusMouseCapture, mouse, view.ui.mouse_capture);
+    }
+    let modes = [
+        (ViewMode::Focus, if ko { "집중" } else { "Focus" }),
+        (ViewMode::SlideMaster, if ko { "마스터" } else { "Master" }),
+        (
+            ViewMode::SlideSorter,
+            if ko { "여러 슬라이드" } else { "Sorter" },
+        ),
+        (ViewMode::Normal, if ko { "기본" } else { "Normal" }),
+    ];
+    let widths = modes.map(|(_, label)| bar.width(label, Secondary) + 2);
+    if area.width >= widths.iter().sum::<u16>() + 30 {
+        for ((mode, label), width) in modes.into_iter().zip(widths) {
+            let r = trailing(&mut area, width);
+            bar.button(r, StatusViewMode(mode), label, view.ui.view_mode == mode);
         }
     }
     let layout = if view.active_layout_name.is_empty() {
@@ -3143,7 +3167,13 @@ pub(super) mod tests {
         }
         app.ui.active_popover = Some(Menu::ArrangeMenu);
         let confirm = EditMode::Confirm(ConfirmSpec::standard("삭제", "삭제할까요?"));
-        for mode in [confirm, EditMode::Help, EditMode::Normal] {
+        // The theme picker dims the whole area itself, so it has no card bounds.
+        for mode in [
+            confirm,
+            EditMode::Help,
+            EditMode::ThemePicker,
+            EditMode::Normal,
+        ] {
             app.ui.edit_mode = mode;
             if matches!(app.ui.edit_mode, EditMode::Normal) {
                 app.perform_action(ActionId::ExportPdf);
