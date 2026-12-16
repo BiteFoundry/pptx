@@ -100,7 +100,7 @@ fn publish(tmp: NamedTempFile, path: &Path, replace: bool) -> io::Result<()> {
     .map_err(|e| e.error)
 }
 
-pub(super) fn write_atomic(path: &Path, bytes: &[u8], overwrite: bool) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8], overwrite: bool) -> Result<()> {
     let replace = check_target(path, overwrite)?;
     let mut tmp = NamedTempFile::new_in(parent(path))?;
     tmp.write_all(bytes)?;

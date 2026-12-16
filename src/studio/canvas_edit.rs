@@ -2128,6 +2128,11 @@ fn start_draft(app: &mut StudioApp, id: u32, guide: Option<PlaceholderGuide>) ->
     Ok(())
 }
 
+/// Bounds in slide points of the empty placeholder currently being edited, if any.
+pub(super) fn active_placeholder_rect() -> Option<[f32; 4]> {
+    WORKING.with_borrow(|w| w.as_ref()?.guide.as_ref().map(|g| g.rect_pt))
+}
+
 fn begin_special(
     app: &mut StudioApp,
     id: u32,
@@ -2135,11 +2140,21 @@ fn begin_special(
     guide: Option<PlaceholderGuide>,
 ) -> Result<()> {
     let action = ActionId::InsertTextBox;
+    let ko = app.ui.ko;
+    let label = match guide.as_ref().map(|g| g.kind.as_str()) {
+        Some("title" | "ctrTitle") if ko => "제목 편집",
+        Some("title" | "ctrTitle") => "Edit title",
+        Some("subTitle") if ko => "부제목 편집",
+        Some("subTitle") => "Edit subtitle",
+        Some(_) if ko => "텍스트 편집",
+        Some(_) => "Edit text",
+        None => action.label(ko),
+    };
     app.begin_input(
         EditMode::InlineText {
             shape_id: Some(id),
             is_notes: false,
-            label: action.label(app.ui.ko).into(),
+            label: label.into(),
         },
         text_draft(id, &original).plain,
     );
@@ -2357,11 +2372,14 @@ fn text_input(app: &mut StudioApp, event: &Event) -> Result<()> {
         Event::Paste(s) => paste = Some(s.clone()),
         Event::Key(k) => {
             let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+            let alt = k.modifiers.contains(KeyModifiers::ALT);
             let shift = k.modifiers.contains(KeyModifiers::SHIFT);
             match k.code {
                 Esc => return finish_text(app, false),
-                Enter if shift && !ctrl => paste = Some("\n".into()),
-                Enter if ctrl || app.ui.table_cell.is_some() => return finish_text(app, true),
+                Enter if shift && !ctrl && !alt => paste = Some("\n".into()),
+                Enter if ctrl || alt || app.ui.table_cell.is_some() => {
+                    return finish_text(app, true)
+                }
                 Enter => paste = Some("\n".into()),
                 Tab | BackTab if app.ui.table_cell.is_some() => {
                     return advance_cell(app, shift || k.code == BackTab)
@@ -2745,17 +2763,30 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> Result<bool> {
                 return Ok(true);
             }
         }
+        let text_ui = app.text_ui;
         let scene = app.ensure_scene(slide)?;
         let same = match hit {
             Some(StudioHit::CanvasShape(other)) => other == id && cell.is_none(),
             Some(StudioHit::TableCell(i, r, c)) => cell == Some((i, r, c)),
+            Some(StudioHit::Placeholder(_)) if text_ui => false,
             Some(StudioHit::CanvasStage | StudioHit::Placeholder(_)) => {
                 hit_test_shape(scene, pt) == Some(id) && hit_cell(scene, id, pt) == cell
             }
             _ => false,
         };
         if m.kind == Down(Right) || (m.kind == Down(Left) && !same) {
+            let next_guide = match hit {
+                Some(StudioHit::Placeholder(i)) if m.kind == Down(Left) => {
+                    let _ = scene;
+                    super::text_ui::deck_placeholder_guide(app.session.deck(), slide, i)
+                }
+                _ => None,
+            };
             finish_text(app, true)?;
+            if let Some(guide) = next_guide {
+                begin_placeholder(app, &guide)?;
+                return Ok(true);
+            }
         } else {
             let other = match hit {
                 Some(StudioHit::TableCell(i, r, c)) if i == id => Some((r, c)),
@@ -2777,7 +2808,15 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> Result<bool> {
                     return Ok(true);
                 }
             }
-            if let Some(at) = caret_at(scene, id, cell, pt) {
+            let at = if text_ui {
+                let _ = scene;
+                app.hits
+                    .find_rect(|h| *h == StudioHit::ModalInput)
+                    .map(|field| super::text_ui::edit_box_offset(&app.draft, field, pos.x, pos.y))
+            } else {
+                caret_at(scene, id, cell, pt)
+            };
+            if let Some(at) = at {
                 let clicks = if m.kind == Down(Left) {
                     app.clicks.record(pos)
                 } else {
@@ -2984,7 +3023,10 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> Result<bool> {
             }
             if !shift
                 && (app.ui.table_cell.is_some()
-                    || (again && found.is_some_and(|s| matches!(s.kind, ShapeKind::Shape { .. }))))
+                    || (again
+                        && found
+                            .as_ref()
+                            .is_some_and(|s| matches!(s.kind, ShapeKind::Shape { .. }))))
             {
                 begin_text(app, target, (!app.text_ui).then_some(pt))?;
                 return Ok(true);
@@ -3009,11 +3051,21 @@ fn mouse(app: &mut StudioApp, m: MouseEvent) -> Result<bool> {
     }
     MINI.set(kind == Some(DragKind::Move) && ids.len() == 1 && !app.text_ui);
     app.ui.selected_shape_id = active;
+    let text_move = app.text_ui
+        && m.kind == Down(Left)
+        && kind == Some(DragKind::Move)
+        && !app.read_only
+        && found.is_some_and(|s| !s.locks.no_move);
+    let anchor = if text_move { text_pt(app, pos) } else { pt };
     app.manip = super::DirectManipState {
         selected_ids: ids,
-        drag: if app.text_ui { None } else { kind },
-        anchor_pt: pt,
-        current_pt: pt,
+        drag: if app.text_ui && !text_move {
+            None
+        } else {
+            kind
+        },
+        anchor_pt: anchor,
+        current_pt: anchor,
         ..Default::default()
     };
 
@@ -4427,7 +4479,10 @@ fn text_ui_mouse(
         return Ok(Some(true));
     }
     match (m.kind, app.manip.drag) {
-        (Drag(Left) | Up(Left), Some(kind @ (DragKind::Resize(_) | DragKind::Rotate))) => {
+        (
+            Drag(Left) | Up(Left),
+            Some(kind @ (DragKind::Move | DragKind::Resize(_) | DragKind::Rotate)),
+        ) => {
             drag(app, kind, pt, m.modifiers, m.kind == Up(Left))?;
             Ok(Some(true))
         }

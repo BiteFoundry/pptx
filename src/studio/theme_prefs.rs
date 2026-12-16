@@ -20,7 +20,7 @@ use bitefoundry_pptx::{
 };
 use bitefoundry_runtime::sanitize_terminal_inline as inline;
 use bitefoundry_theme::{builtin_entries, ThemeCatalog, ThemePickerOutcome, ThemePickerState};
-use bitefoundry_tui_chrome::fill_surface;
+use bitefoundry_tui_chrome::{fill_surface, truncate_width};
 use bitefoundry_tui_mouse::HitMap;
 use ratatui::{
     crossterm::event::{
@@ -97,7 +97,7 @@ pub fn save(prefs: &Preferences, read_only: bool) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(&path, serde_json::to_vec_pretty(prefs)?)?;
+    crate::export::pdf_png::write_atomic(&path, &serde_json::to_vec_pretty(prefs)?, true)?;
     Ok(())
 }
 
@@ -647,7 +647,12 @@ pub fn render_text_drawer(
         } else {
             label.into_owned()
         };
-        paint_row(frame.buffer_mut(), r, &label, style);
+        paint_row(
+            frame.buffer_mut(),
+            r,
+            &truncate_width(&label, r.width.into()),
+            style,
+        );
         if let Some(hit) = c.hit {
             hits.push(r, hit);
         }
@@ -1682,7 +1687,7 @@ fn preferences_dialog(app: &StudioApp) -> DialogState {
         ),
         DialogField::checkbox(
             "default_zoom_fit",
-            tr(ko, "Fit the slide to the window", "슬라이드를 창에 맞춤"),
+            tr(ko, "Fit slide to window", "슬라이드를 창에 맞춤"),
             p.default_zoom_fit,
         ),
         DialogField::number(

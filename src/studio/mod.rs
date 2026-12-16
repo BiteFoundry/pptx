@@ -1449,9 +1449,31 @@ impl StudioApp {
                     ViewFocus => ViewMode::Focus,
                     _ => ViewMode::Normal,
                 }),
-            ToggleRulers => self.ui.show_rulers = !self.ui.show_rulers,
-            ToggleGridlines => self.ui.show_gridlines = !self.ui.show_gridlines,
-            ToggleGuides => self.ui.show_guides = !self.ui.show_guides,
+            ToggleRulers | ToggleGridlines | ToggleGuides => {
+                let (on, en, kr) = match action {
+                    ToggleRulers => {
+                        self.ui.show_rulers = !self.ui.show_rulers;
+                        (self.ui.show_rulers, "Rulers", "눈금자")
+                    }
+                    ToggleGridlines => {
+                        self.ui.show_gridlines = !self.ui.show_gridlines;
+                        (self.ui.show_gridlines, "Gridlines", "눈금선")
+                    }
+                    _ => {
+                        self.ui.show_guides = !self.ui.show_guides;
+                        (self.ui.show_guides, "Guides", "안내선")
+                    }
+                };
+                if self.text_ui {
+                    self.toasts.info(if self.ui.ko {
+                        let state = if on { "켬" } else { "끔" };
+                        format!("{kr}: {state} (픽셀 보기 F6에서 표시)")
+                    } else {
+                        let state = if on { "on" } else { "off" };
+                        format!("{en}: {state} (visible in Pixel View, F6)")
+                    });
+                }
+            }
             ToggleMouseCapture => self.ui.mouse_capture = !self.ui.mouse_capture,
             ToggleSelectionPane => self.toggle_drawer(DrawerKind::Selection),
             ToggleTransitionsDrawer => self.toggle_drawer(DrawerKind::Transitions),
@@ -3612,19 +3634,8 @@ impl StudioApp {
 
     /// One row per find bar line: the label, the text, and whether it has focus.
     fn find_rows(find: &FindReplaceState, ko: bool) -> Vec<(String, &str, bool)> {
-        let n = find.matches.len();
-        let count = if n == 0 {
-            String::new()
-        } else {
-            format!("{}/{n}", find.current + 1)
-        };
-        let flags = format!(
-            "{}{}",
-            if find.case_sensitive { " Aa" } else { "" },
-            if find.whole_word { " W" } else { "" }
-        );
         let mut rows = vec![(
-            format!("{} {count}{flags}", ActionId::FindText.label(ko)),
+            ActionId::FindText.label(ko).to_owned(),
             find.query.as_str(),
             find.focused && !find.focus_replace,
         )];

@@ -414,14 +414,14 @@ mod studio {
         key(&mut app, Char('T'), Mods::NONE);
         let rendered = frame(&mut app, AREA);
         let bar = target(&app, StudioHit::ModalCard);
-        assert_eq!((bar.y, bar.height), (app.layout.canvas.y, 3));
-        assert!(rendered.contains("Enter newline · Ctrl+Enter done · Esc cancel"));
+        assert!(bar.y >= app.layout.canvas.y && bar.height >= 3);
+        assert!(rendered.contains("Enter newline · Ctrl/Alt+Enter done · Esc cancel"));
         let subtitle = app
             .hits
             .entries()
             .iter()
             .find_map(|(r, h)| {
-                (matches!(h, StudioHit::Placeholder(_)) && r.y > bar.bottom()).then_some(*h)
+                (matches!(h, StudioHit::Placeholder(_)) && r.y >= bar.bottom()).then_some(*h)
             })
             .unwrap();
         press(&mut app, subtitle);

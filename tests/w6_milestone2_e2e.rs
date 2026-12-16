@@ -22,16 +22,26 @@ use ratatui::{
 
 const AREA: Rect = Rect::new(0, 0, 140, 42);
 
-fn draw_text(app: &mut StudioApp) -> Result<String> {
-    let mut term = Terminal::new(TestBackend::new(AREA.width, AREA.height))?;
+fn draw_text_at(app: &mut StudioApp, area: Rect) -> Result<String> {
+    let mut term = Terminal::new(TestBackend::new(area.width, area.height))?;
     term.draw(|f| app.draw_text(f).unwrap())?;
-    Ok(term
-        .backend()
-        .buffer()
-        .content
-        .iter()
-        .map(|c| c.symbol())
-        .collect())
+    let buf = term.backend().buffer();
+    let mut out = String::new();
+    for y in 0..area.height {
+        let mut x = 0;
+        while x < area.width {
+            let sym = buf[(x, y)].symbol();
+            out.push_str(sym);
+            let w = (unicode_width::UnicodeWidthStr::width(sym) as u16).max(1);
+            x += w;
+        }
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn draw_text(app: &mut StudioApp) -> Result<String> {
+    draw_text_at(app, AREA)
 }
 
 fn click_hit(app: &mut StudioApp, target: StudioHit) -> bool {
@@ -330,6 +340,302 @@ fn custom_show_play_follows_selected_slide_order() -> Result<()> {
         &mut app,
         Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)),
         AREA,
+    );
+    assert_eq!(app.ui.slideshow.as_ref().unwrap().slide_index, 0);
+    Ok(())
+}
+
+#[test]
+fn dogfood_text_ui_and_presenter_regressions() -> Result<()> {
+    let area = Rect::new(0, 0, 120, 40);
+    let mut app = StudioApp::new(DeckSession::blank()?, false, true);
+    let layout = app.session.deck().layouts()[1].part_path.clone();
+    app.apply_deck_edits(
+        &[PptxEdit::AddSlide {
+            index: 1,
+            layout_part: layout,
+        }],
+        None,
+    )?;
+    // #1: status bar keeps right controls at 120x40 in Light+IME and Korean UI.
+    app.select_slide_by_index(1);
+    app.ui.dark = false;
+    app.ui.ime_hangul = true;
+    let screen = draw_text_at(&mut app, area)?;
+    assert!(
+        screen.contains("Mouse:ON")
+            && app
+                .hits
+                .find_rect(|h| *h == StudioHit::StatusMouseCapture)
+                .is_some(),
+        "Light+IME dropped right bar"
+    );
+    app.ui.ko = true;
+    let screen = draw_text_at(&mut app, area)?;
+    assert!(
+        screen.contains("마우스:켬")
+            && app
+                .hits
+                .find_rect(|h| *h == StudioHit::StatusMouseCapture)
+                .is_some(),
+        "Korean dropped right bar: {:?}",
+        screen.lines().nth(38)
+    );
+    app.ui.ko = false;
+    app.ui.ime_hangul = false;
+    app.ui.dark = true;
+
+    // #2: F9 KeyTips draw visible badges in Text View and Ctrl+O is not swallowed.
+    app.perform_action(ActionId::ToggleKeyTips);
+    let screen = draw_text_at(&mut app, area)?;
+    assert!(screen.contains("[F]File") && screen.contains("[H]Home"));
+    handle_event(
+        &mut app,
+        Event::Key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL)),
+        area,
+    );
+    assert!(!app.ui.keytips_open);
+    assert!(!matches!(app.ui.edit_mode, EditMode::Normal) || app.right_drawer.is_some());
+    app.cancel_inline_edit();
+    app.right_drawer = None;
+    assert!(app.fonts.fonts.db().is_empty());
+
+    // #3: empty placeholder editor sits over placeholder, switches directly, commits on Alt+Enter.
+    app.select_slide_by_index(0);
+    draw_text_at(&mut app, area)?;
+    let p0 = app
+        .hits
+        .find_rect(|h| *h == StudioHit::Placeholder(0))
+        .expect("title placeholder");
+    handle_event(
+        &mut app,
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: p0.x + p0.width / 2,
+            row: p0.y + p0.height / 2,
+            modifiers: KeyModifiers::NONE,
+        }),
+        area,
+    );
+    assert!(matches!(
+        &app.ui.edit_mode,
+        EditMode::InlineText { label, .. } if label == "Edit title"
+    ));
+    app.draft = "Roadmap".into();
+    app.editor.caret = app.draft.len();
+    draw_text_at(&mut app, area)?;
+    let modal = app
+        .hits
+        .find_rect(|h| *h == StudioHit::ModalInput)
+        .expect("modal input");
+    assert!(modal.y >= p0.y && modal.height >= p0.height);
+    let p1 = app
+        .hits
+        .find_rect(|h| *h == StudioHit::Placeholder(1))
+        .expect("subtitle placeholder");
+    handle_event(
+        &mut app,
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: p1.x + p1.width / 2,
+            row: p1.y + p1.height / 2,
+            modifiers: KeyModifiers::NONE,
+        }),
+        area,
+    );
+    assert!(matches!(
+        &app.ui.edit_mode,
+        EditMode::InlineText { label, .. } if label == "Edit subtitle"
+    ));
+    app.draft = "Q4 Plan".into();
+    app.editor.caret = app.draft.len();
+    handle_event(
+        &mut app,
+        Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)),
+        area,
+    );
+    assert!(matches!(app.ui.edit_mode, EditMode::Normal));
+
+    // #5: dragging a shape's interior moves it in Text View.
+    let s1 = app.session.deck().slides()[0].slide_id;
+    let title_shape = app.session.deck().shapes(s1)?[0].clone();
+    let old_x = title_shape
+        .effective_xfrm
+        .or(title_shape.raw_xfrm)
+        .unwrap()
+        .off_x;
+    draw_text_at(&mut app, area)?;
+    let sr = app
+        .hits
+        .find_rect(|h| *h == StudioHit::CanvasShape(title_shape.id))
+        .expect("shape rect");
+    let (sx, sy) = (sr.x + 2, sr.y + sr.height / 2);
+    for (kind, col) in [
+        (MouseEventKind::Down(MouseButton::Left), sx),
+        (MouseEventKind::Drag(MouseButton::Left), sx + 6),
+        (MouseEventKind::Up(MouseButton::Left), sx + 6),
+    ] {
+        handle_event(
+            &mut app,
+            Event::Mouse(MouseEvent {
+                kind,
+                column: col,
+                row: sy,
+                modifiers: KeyModifiers::NONE,
+            }),
+            area,
+        );
+    }
+    let moved_x = app.session.deck().shapes(s1)?[0]
+        .effective_xfrm
+        .or(app.session.deck().shapes(s1)?[0].raw_xfrm)
+        .unwrap()
+        .off_x;
+    assert!(moved_x > old_x, "shape did not move on interior drag");
+
+    // Set s2 title via placeholder before adding body shape.
+    app.select_slide_by_index(1);
+    draw_text_at(&mut app, area)?;
+    let s2_title = app
+        .hits
+        .find_rect(|h| *h == StudioHit::Placeholder(0))
+        .expect("s2 title placeholder");
+    handle_event(
+        &mut app,
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: s2_title.x + 1,
+            row: s2_title.y + s2_title.height / 2,
+            modifiers: KeyModifiers::NONE,
+        }),
+        area,
+    );
+    app.draft = "Key Milestones".into();
+    app.editor.caret = app.draft.len();
+    handle_event(
+        &mut app,
+        Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)),
+        area,
+    );
+    assert_eq!(
+        app.session.deck().slides()[1].title.as_deref(),
+        Some("Key Milestones")
+    );
+
+    // #4: F2 drag-select in a scrolled 24-line box keeps scroll and picks exact columns.
+    let s2 = app.session.deck().slides()[1].slide_id;
+    let body = (1..=24)
+        .map(|i| format!("Line {i:02} content"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.apply_deck_edits(&[rect_edit(s2, 60, 60, 420, 220, &body)], None)?;
+    app.select_slide_by_index(1);
+    let long_id = app.session.deck().shapes(s2)?.last().unwrap().id;
+    app.ui.selected_shape_id = Some(long_id);
+    app.manip.selected_ids = [long_id].into();
+    draw_text_at(&mut app, area)?;
+    handle_event(
+        &mut app,
+        Event::Key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE)),
+        area,
+    );
+    app.editor.caret = app.draft.len();
+    draw_text_at(&mut app, area)?;
+    let field = app.hits.find_rect(|h| *h == StudioHit::ModalInput).unwrap();
+    let fy = field.y;
+    handle_event(
+        &mut app,
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: field.x,
+            row: fy,
+            modifiers: KeyModifiers::NONE,
+        }),
+        area,
+    );
+    handle_event(
+        &mut app,
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: field.x + 7,
+            row: fy,
+            modifiers: KeyModifiers::NONE,
+        }),
+        area,
+    );
+    let (a, b) = app
+        .manip
+        .text_draft
+        .as_ref()
+        .unwrap()
+        .selection
+        .expect("selection");
+    let picked = &app.draft[a.min(b)..a.max(b)];
+    assert!(
+        picked.len() == 7 && picked != "Line 01",
+        "unexpected picked={picked:?}"
+    );
+    handle_event(
+        &mut app,
+        Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        area,
+    );
+
+    // #6: Rulers toggle in Text View announces F6 Pixel View.
+    app.toasts.clear();
+    app.perform_action(ActionId::ToggleRulers);
+    assert!(!app.toasts.is_empty());
+
+    // #8: Animation badge [1] does not overwrite shape text.
+    app.apply_deck_edits(
+        &[PptxEdit::UpsertAnimation {
+            slide_id: s1,
+            animation: AnimationNode {
+                ctn_id: 0,
+                target_shape_id: title_shape.id,
+                class: AnimationClass::Entrance,
+                preset_id: 10,
+                trigger: AnimationTrigger::OnClick,
+                duration_ms: 400,
+                ..Default::default()
+            },
+        }],
+        None,
+    )?;
+    app.select_slide_by_index(0);
+    app.ui.active_tab = RibbonTabId::Animations;
+    let screen = draw_text_at(&mut app, area)?;
+    assert!(screen.contains("[1]") && screen.contains("Roadmap"));
+
+    // #4/#9: Presenter View click in Notes doesn't advance; Next title prints once.
+    app.select_slide_by_index(0);
+    app.start_slideshow(true);
+    handle_event(
+        &mut app,
+        Event::Key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE)),
+        area,
+    );
+    assert!(app.ui.slideshow.as_ref().unwrap().presenter_hud);
+    let screen = draw_text_at(&mut app, area)?;
+    let above_bar: String = screen
+        .lines()
+        .take(area.height as usize - 1)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        above_bar.matches("Key Milestones").count(),
+        1,
+        "Next pane duplicated title:\n{above_bar}"
+    );
+    handle_event(
+        &mut app,
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: area.width - 10,
+            row: area.height - 6,
+            modifiers: KeyModifiers::NONE,
+        }),
+        area,
     );
     assert_eq!(app.ui.slideshow.as_ref().unwrap().slide_index, 0);
     Ok(())
