@@ -283,11 +283,18 @@ fn main() -> Result<()> {
         .unwrap_or_else(|| env::temp_dir().join("studio-capture").join(&mode));
     fs::create_dir_all(&dir)?;
     let dark = !mode.eq_ignore_ascii_case("light");
+    let theme_id = if dark {
+        "editorial-dark"
+    } else {
+        "editorial-light"
+    };
     let mut blank = StudioApp::blank(false, false)?;
     blank.ui.dark = dark;
+    blank.ui.theme_id = theme_id.into();
     capture(&mut blank, &dir.join("blank_title.png"))?;
     let mut app = demo()?;
     app.ui.dark = dark;
+    app.ui.theme_id = theme_id.into();
     app.perform_action(ActionId::ToggleFormatDrawer);
     capture(&mut app, &dir.join("studio_format.png"))?;
     app.perform_action(ActionId::ToggleFormatDrawer);
@@ -326,5 +333,53 @@ fn main() -> Result<()> {
         };
         handle_event(&mut app, Event::Mouse(mouse), AREA);
     }
-    capture(&mut app, &dir.join("slideshow.png"))
+    capture(&mut app, &dir.join("slideshow.png"))?;
+    // Split Presenter View (P) on slide 2 with speaker notes visible
+    for code in [KeyCode::Right, KeyCode::Char('p')] {
+        handle_event(
+            &mut app,
+            Event::Key(KeyEvent::new(code, KeyModifiers::NONE)),
+            AREA,
+        );
+    }
+    capture(&mut app, &dir.join("studio_presenter.png"))?;
+    app.exit_slideshow();
+    // Slide Sorter
+    app.perform_action(ActionId::ViewSlideSorter);
+    capture(&mut app, &dir.join("studio_sorter.png"))?;
+    // Slide Master (TitleAndContent layout so placeholders are visible)
+    app.perform_action(ActionId::ViewSlideMaster);
+    if let Some(layout) = app
+        .session
+        .deck()
+        .layouts()
+        .iter()
+        .find(|l| l.kind.as_deref() == Some("obj"))
+    {
+        app.ui.master_part = Some(layout.part_path.clone());
+    }
+    capture(&mut app, &dir.join("studio_master.png"))?;
+    // Selection Pane + Rulers + Gridlines + Find bar in Normal view
+    app.perform_action(ActionId::ViewNormal);
+    app.select_slide_by_index(1);
+    app.ui.show_rulers = true;
+    app.ui.show_gridlines = true;
+    app.perform_action(ActionId::ToggleSelectionPane);
+    capture(&mut app, &dir.join("studio_selection.png"))?;
+    app.ui.show_rulers = false;
+    app.ui.show_gridlines = false;
+    // Transitions drawer
+    app.ui.active_tab = RibbonTabId::Transitions;
+    app.perform_action(ActionId::ToggleTransitionsDrawer);
+    capture(&mut app, &dir.join("studio_transitions.png"))?;
+    app.perform_action(ActionId::ToggleTransitionsDrawer);
+    // Live App Theme Picker
+    app.perform_action(ActionId::OpenThemePicker);
+    capture(&mut app, &dir.join("studio_theme_picker.png"))?;
+    handle_event(
+        &mut app,
+        Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        AREA,
+    );
+    Ok(())
 }

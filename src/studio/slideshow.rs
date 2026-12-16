@@ -79,6 +79,11 @@ thread_local! {
     static FRAMES: RefCell<Frames> = RefCell::default();
 }
 
+/// Release cached slideshow frames when leaving playback or resetting a session.
+pub(super) fn clear_frames() {
+    FRAMES.with_borrow_mut(|f| *f = Frames::default());
+}
+
 /// Slide indices the show visits: the custom show's slides, or every visible slide.
 pub fn deck_slide_order(deck: &PptxDeck, show: &SlideshowState) -> Vec<usize> {
     let slides = deck.slides();
@@ -288,7 +293,6 @@ pub fn tick(app: &mut StudioApp, now: Instant) -> SlideshowOutcome {
     if let Some(t) = show.transition_started {
         if now.saturating_duration_since(t) >= ms(show.transition_dur_ms.into()) {
             show.transition_started = None;
-            app.slideshow_prev_pixmap = None;
             FRAMES.with_borrow_mut(|f| f.from = None);
         }
         outcome = RedrawBase;

@@ -1992,13 +1992,17 @@ pub fn paint_theme_picker_pixel(
         let [sx, sy, sw, sh] = bar.px(swatches);
         let r = (sh * 0.28).min(sw / 7.);
         let t = &e.tokens;
-        for (k, color) in [t.bg_canvas, t.fg_primary, t.accent]
-            .into_iter()
-            .enumerate()
-        {
+        let bg = if t.bg_canvas == Color::Reset {
+            t.sidebar_surface_bg()
+        } else {
+            t.bg_canvas
+        };
+        for (k, color) in [bg, t.fg_primary, t.accent].into_iter().enumerate() {
             if let Some(color) = rgba(color) {
                 let cx = sx + sw * (0.2 + 0.3 * k as f32);
-                bar.ctx.surf.fill_circle(cx, sy + sh / 2., r, color);
+                let cy = sy + sh / 2.;
+                bar.ctx.surf.fill_circle(cx, cy, r + 1., p.popover_border);
+                bar.ctx.surf.fill_circle(cx, cy, r, color);
             }
         }
     }
@@ -2018,14 +2022,8 @@ fn trailing_row(area: &mut Rect) -> Rect {
     }
 }
 
-/// Up and Down preview, Enter keeps the theme, Esc restores the first one;
-/// typing filters.
-pub fn handle_theme_picker_key(app: &mut StudioApp, key: KeyEvent) -> InputOutcome {
-    let Some(picker) = app.theme_picker.as_mut() else {
-        close_theme_picker(app);
-        return InputOutcome::Base;
-    };
-    match picker.handle_key(key) {
+fn apply_picker_outcome(app: &mut StudioApp, outcome: ThemePickerOutcome) -> InputOutcome {
+    match outcome {
         ThemePickerOutcome::None => return InputOutcome::Ignored,
         ThemePickerOutcome::PreviewChanged(id) => {
             app.set_app_theme(&id);
@@ -2038,6 +2036,26 @@ pub fn handle_theme_picker_key(app: &mut StudioApp, key: KeyEvent) -> InputOutco
         ThemePickerOutcome::FilterChanged => {}
     }
     InputOutcome::Base
+}
+
+/// Up and Down preview, Enter keeps the theme, Esc restores the first one;
+/// typing filters.
+pub fn handle_theme_picker_key(app: &mut StudioApp, key: KeyEvent) -> InputOutcome {
+    let Some(picker) = app.theme_picker.as_mut() else {
+        close_theme_picker(app);
+        return InputOutcome::Base;
+    };
+    let outcome = picker.handle_key(key);
+    apply_picker_outcome(app, outcome)
+}
+
+pub fn handle_theme_picker_paste(app: &mut StudioApp, text: &str) -> InputOutcome {
+    let Some(picker) = app.theme_picker.as_mut() else {
+        close_theme_picker(app);
+        return InputOutcome::Base;
+    };
+    let outcome = picker.handle_paste(text);
+    apply_picker_outcome(app, outcome)
 }
 
 pub fn handle_theme_picker_mouse(
@@ -2080,10 +2098,12 @@ const MEDIA_EXTS: [&str; 9] = [
 /// "{shape}-{stem}.{ext}": the stem in ASCII letters, digits, "-" and "_",
 /// the extension a known media format's, else "bin".
 pub fn media_file_name(shape_id: u32, name: &str, part: &str, mime: Option<&str>) -> String {
-    let stem: String = Path::new(name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default()
+    let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let raw_stem = match base.rsplit_once('.') {
+        Some((s, _)) if !s.is_empty() => s,
+        _ => base,
+    };
+    let stem: String = raw_stem
         .chars()
         .map(|c| match c.is_ascii_alphanumeric() || c == '-' {
             true => c,

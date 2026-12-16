@@ -532,16 +532,15 @@ fn master_tree(view: &StudioFrameView<'_>, slot: &mut Slot<'_, '_>, area: Rect) 
         let on = active == Some(i);
         slot.tile(view, row, |bar| {
             bar.register(row, hit);
-            bar.ctx.surf.clear(if on {
-                p.accent_soft
-            } else if bar.hover == Some(hit) {
-                p.accent_soft_hover
-            } else {
-                p.chrome_drawer
-            });
+            bar.ctx.surf.clear(p.chrome_drawer);
+            let [_, _, rw, rh] = bar.px(row);
             if on {
-                let [_, _, _, rh] = bar.px(row);
+                bar.ctx.surf.fill_rect([0., 0., rw, rh], p.accent_soft);
                 bar.ctx.surf.fill_rect([0., 0., 3., rh], p.accent);
+            } else if bar.hover == Some(hit) {
+                bar.ctx
+                    .surf
+                    .fill_rect([0., 0., rw, rh], p.accent_soft_hover);
             }
             let indent = if entry.layout { 3 } else { 1 };
             let mut text = row;

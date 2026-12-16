@@ -326,8 +326,6 @@ pub struct StudioApp {
     pub(super) master_shapes_cache: Option<(u64, String, Vec<ShapeNode>)>,
     /// Bumped whenever the deck or session changes the master view's parts.
     pub(super) master_epoch: u64,
-    /// The slide before a slideshow transition.
-    pub(super) slideshow_prev_pixmap: Option<tiny_skia::Pixmap>,
     /// Media extracted for playback.
     pub(super) temp_media_dir: Option<tempfile::TempDir>,
 }
@@ -430,7 +428,6 @@ macro_rules! frame_view {
                 .map(|(_, _, shapes)| shapes.as_slice()),
             theme_picker: $app.theme_picker.as_ref(),
             master_epoch: $app.master_epoch,
-            theme_hash: geom::hash_of(&$app.ui.theme_id),
         }
     }};
 }
@@ -523,7 +520,6 @@ impl StudioApp {
             master_scene: None,
             master_shapes_cache: None,
             master_epoch: 0,
-            slideshow_prev_pixmap: None,
             temp_media_dir: None,
         };
         app.watch_source();
@@ -710,11 +706,14 @@ impl StudioApp {
         let mut space = usize::from(area.height).saturating_sub(usize::from(self.text_ui));
         let mut first = idx;
         for slide in deck.slides()[..=idx].iter().rev() {
-            let header = deck
+            let section = deck
                 .sections()
                 .iter()
-                .any(|s| s.slide_ids.first() == Some(&slide.slide_id));
-            let Some(rest) = space.checked_sub(rows + usize::from(header)) else {
+                .find(|s| s.slide_ids.contains(&slide.slide_id));
+            let header = section.is_some_and(|s| s.slide_ids.first() == Some(&slide.slide_id));
+            let hidden = section.is_some_and(|s| self.ui.collapsed_sections.contains(&s.id));
+            let cost = if hidden { 0 } else { rows } + usize::from(header);
+            let Some(rest) = space.checked_sub(cost) else {
                 break;
             };
             first = slide.index;
@@ -924,7 +923,6 @@ impl StudioApp {
 
     /// Apply a patch built here, such as a merged deck or a shape attribute,
     /// as one undo step under the same checks as [`Self::apply_session_patch`].
-    #[allow(dead_code)] // Stage 3B-1
     pub(super) fn apply_package_patch(
         &mut self,
         patch: PackagePatch,
@@ -936,7 +934,6 @@ impl StudioApp {
 
     /// Set or remove attributes such as `hidden` or `name` on the `p:cNvPr`
     /// of shape `shape_id` in a slide, layout or master part, as one undo step.
-    #[allow(dead_code)] // Stage 3B-1
     pub(super) fn patch_shape_attrs(
         &mut self,
         part_path: &str,
@@ -1026,7 +1023,7 @@ impl StudioApp {
         self.master_scene = None;
         self.master_shapes_cache = None;
         self.master_epoch = self.master_epoch.wrapping_add(1);
-        self.slideshow_prev_pixmap.take();
+        slideshow::clear_frames();
         self.ui.view_mode = ViewMode::Normal;
         self.ui.master_part = None;
         theme_prefs::cleanup_temp_media(self);
@@ -1075,6 +1072,7 @@ impl StudioApp {
         // Navigation already updates the selection. Merely previewing from
         // the start should leave the editor's slide and shape intact.
         self.ui.slideshow = None;
+        slideshow::clear_frames();
     }
 
     pub fn perform_action(&mut self, action: ActionId) {
@@ -2761,6 +2759,7 @@ pub(crate) fn run_scoped(
         fn drop(&mut self) {
             audit_drawer::set_async_mode(false);
             audit_drawer::shutdown();
+            slideshow::clear_frames();
         }
     }
     audit_drawer::set_async_mode(true);
@@ -3698,18 +3697,74 @@ fn paint_find_bar(
                 error: false,
             },
         );
-        if i == 0 && row.width > 4 {
-            row.width -= 3;
-            let close = Rect::new(row.right(), row.y, 3, 1);
-            g.text(
-                close,
-                " ×",
-                Role::Label {
-                    focused: false,
-                    error: false,
-                },
-            );
-            hits.push(close, StudioHit::FindClose);
+        if i == 0 {
+            let take = |row: &mut Rect, label: &str| -> Option<Rect> {
+                let w = label.width() as u16;
+                (row.width > w + 6).then(|| {
+                    row.width -= w;
+                    Rect::new(row.right(), row.y, w, 1)
+                })
+            };
+            let label_role = |active| Role::Label {
+                focused: active,
+                error: false,
+            };
+            if let Some(close) = take(&mut row, " × ") {
+                g.text(close, " × ", label_role(false));
+                hits.push(close, StudioHit::FindClose);
+            }
+            for (text, hit, active) in [
+                (" ▼ ", StudioHit::FindNext, false),
+                (" ▲ ", StudioHit::FindPrev, false),
+                (" \\b ", StudioHit::FindToggleWord, view.ui.find.whole_word),
+                (
+                    " Aa ",
+                    StudioHit::FindToggleCase,
+                    view.ui.find.case_sensitive,
+                ),
+            ] {
+                if let Some(btn) = take(&mut row, text) {
+                    g.text(btn, text, label_role(active));
+                    hits.push(btn, hit);
+                }
+            }
+            if !view.ui.find.query.is_empty() {
+                let total = view.ui.find.matches.len();
+                let cur = if total == 0 {
+                    0
+                } else {
+                    view.ui.find.current.min(total - 1) + 1
+                };
+                let count = format!(" {cur}/{total} ");
+                if let Some(r) = take(&mut row, &count) {
+                    g.text(r, &count, label_role(false));
+                }
+            }
+        } else {
+            let (one, all) = if view.ui.ko {
+                (" 바꾸기 ", " 모두 ")
+            } else {
+                (" Replace ", " All ")
+            };
+            for (text, hit) in [
+                (all, StudioHit::FindReplaceAll),
+                (one, StudioHit::FindReplaceOne),
+            ] {
+                let w = text.width() as u16;
+                if row.width > w + 6 {
+                    row.width -= w;
+                    let btn = Rect::new(row.right(), row.y, w, 1);
+                    g.text(
+                        btn,
+                        text,
+                        Role::Label {
+                            focused: false,
+                            error: false,
+                        },
+                    );
+                    hits.push(btn, hit);
+                }
+            }
         }
         g.fill(row, Role::Value { focused });
         cursor =
