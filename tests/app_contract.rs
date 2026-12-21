@@ -1664,17 +1664,31 @@ fn compact_write_result_and_outline_pages() -> anyhow::Result<()> {
     assert!(error
         .to_string()
         .contains("raise --max-output-chars or pass output_path"));
-    for name in ["pptx_print", "pptx_edit", "pptx_sanitize", "pptx_slide"] {
-        assert!(
-            api::TOOLS
-                .iter()
-                .find(|t| t.name == name)
-                .unwrap()
-                .annotations
-                .destructive_hint
-        );
-    }
     Ok(())
+}
+
+#[test]
+fn mcp_tool_safety_annotations() {
+    use api::schemas::{Method, SPECS};
+    let mut destructive = 0;
+    assert_eq!(api::TOOLS.len(), SPECS.len());
+    for (spec, tool) in SPECS.iter().zip(api::TOOLS.iter()) {
+        let name = tool.name.as_str();
+        assert_eq!(name, format!("pptx_{}", spec.name));
+        assert_eq!(tool.is_read_only(), spec.method == Method::Read, "{name}");
+        assert_eq!(
+            tool.annotations.destructive_hint,
+            spec.method == Method::Write && !matches!(name, "pptx_new" | "pptx_index"),
+            "{name}"
+        );
+        assert_eq!(
+            tool.requires_confirm,
+            matches!(name, "pptx_sanitize" | "pptx_print"),
+            "{name}"
+        );
+        destructive += usize::from(tool.annotations.destructive_hint);
+    }
+    assert_eq!(destructive, 22);
 }
 
 #[test]
