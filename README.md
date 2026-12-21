@@ -3,6 +3,8 @@
 A pure-Rust terminal presentation studio for ISO/IEC 29500 files (`.pptx` and `.pptm`).
 Author, format, present (`F5` slideshow, `P`/`H` Presenter View), audit, and export slide decks interactively—or drive the same 37 typed operations from the CLI, local HTTP API, and both MCP transports (`stdio` and Streamable HTTP).
 
+[![BiteFoundry/pptx MCP server](https://glama.ai/mcp/servers/BiteFoundry/pptx/badges/score.svg)](https://glama.ai/mcp/servers/BiteFoundry/pptx)
+
 ![pptx Slide Studio Demo](https://bitefoundry.dev/assets/demos/pptx.gif)
 
 ## Install & Start Slide Studio
