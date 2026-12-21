@@ -1,12 +1,15 @@
 # pptx
 
-Version 0.6.0 is a terminal presentation studio for ISO/IEC 29500 files (`.pptx` and `.pptm`).
-Author, format, present (`F5`), audit, and export slide decks interactively—or drive the same 37 typed operations from the CLI, local HTTP API, and both MCP transports (`stdio` and Streamable HTTP).
+A pure-Rust terminal presentation studio for ISO/IEC 29500 files (`.pptx` and `.pptm`).
+Author, format, present (`F5` slideshow, `P`/`H` Presenter View), audit, and export slide decks interactively—or drive the same 37 typed operations from the CLI, local HTTP API, and both MCP transports (`stdio` and Streamable HTTP).
+
+![pptx Slide Studio Demo](https://bitefoundry.dev/assets/demos/pptx.gif)
 
 ## Install & Start Slide Studio
 
 ```sh
 npm install -g @bitefoundry/pptx
+# or Homebrew: brew install bitefoundry/tap/pptx
 # or from source: cargo install --locked --path .
 ```
 
