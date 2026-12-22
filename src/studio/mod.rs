@@ -269,6 +269,7 @@ pub struct StudioApp {
     drawer_focus: bool,
     scope: PathScope,
     pub read_only: bool,
+    pub persist_prefs: bool,
     pub layout: StudioLayout,
     pub viewport: SlideViewport,
     pub protocol: TerminalImageProtocol,
@@ -476,6 +477,7 @@ impl StudioApp {
             drawer_focus: false,
             scope: PathScope::default(),
             read_only: false,
+            persist_prefs: false,
             layout: StudioLayout::default(),
             viewport: SlideViewport::default(),
             protocol: detect_graphics_caps_auto().protocol,
@@ -1250,11 +1252,13 @@ impl StudioApp {
                 )?;
             }
             ToggleTheme => {
-                self.set_app_theme(if self.ui.dark {
+                let id = if self.ui.dark {
                     "editorial-light"
                 } else {
                     "editorial-dark"
-                });
+                };
+                self.set_app_theme(id);
+                theme_prefs::update_and_save(self, |p| p.theme_id = id.into());
             }
             PlayFromStart | PlayFromCurrent => self.start_slideshow(action == PlayFromCurrent),
             TogglePresenterHud => {
@@ -1309,6 +1313,7 @@ impl StudioApp {
             // The UI language only. Shift+Space switches the Hangul IME.
             ToggleLang => {
                 self.ui.ko = !ko;
+                theme_prefs::update_and_save(self, |p| p.ko = !ko);
                 if let (EditMode::InlineText { label, .. }, Some(target)) =
                     (&mut self.ui.edit_mode, &self.inline_target)
                 {
@@ -1426,7 +1431,11 @@ impl StudioApp {
                 };
                 canvas_edit::apply(self, &[edit], canvas_edit::selection(self))?;
             }
-            ToggleSnap => self.ui.snap_enabled = !self.ui.snap_enabled,
+            ToggleSnap => {
+                let on = !self.ui.snap_enabled;
+                self.ui.snap_enabled = on;
+                theme_prefs::update_and_save(self, |p| p.snap_enabled = on);
+            }
             ToggleRibbonCollapse => self.ui.ribbon_collapsed = !self.ui.ribbon_collapsed,
             ToggleKeyTips => {
                 self.ui.keytips_open = !self.ui.keytips_open;
@@ -1473,8 +1482,17 @@ impl StudioApp {
                         format!("{en}: {state} (visible in Pixel View, F6)")
                     });
                 }
+                theme_prefs::update_and_save(self, |p| match action {
+                    ToggleRulers => p.show_rulers = on,
+                    ToggleGridlines => p.show_gridlines = on,
+                    _ => p.show_guides = on,
+                });
             }
-            ToggleMouseCapture => self.ui.mouse_capture = !self.ui.mouse_capture,
+            ToggleMouseCapture => {
+                let on = !self.ui.mouse_capture;
+                self.ui.mouse_capture = on;
+                theme_prefs::update_and_save(self, |p| p.mouse_capture = on);
+            }
             ToggleSelectionPane => self.toggle_drawer(DrawerKind::Selection),
             ToggleTransitionsDrawer => self.toggle_drawer(DrawerKind::Transitions),
             ToggleAnimationsDrawer => self.toggle_drawer(DrawerKind::Animations),
@@ -2767,6 +2785,7 @@ pub(crate) fn run_scoped(
     let mut app = StudioApp::new_with_fonts(session, flags.ko, flags.text_ui, StudioFonts::empty());
     app.scope = scope;
     app.read_only = read_only;
+    app.persist_prefs = true;
     // Saved preferences stay out of `new`, so headless sessions ignore them.
     theme_prefs::apply_to_app(&mut app, &theme_prefs::load());
     app.ui.ko |= flags.ko;

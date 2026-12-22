@@ -37,7 +37,7 @@ fn isolated(test: &str) -> Result<bool> {
     let status = Command::new(std::env::current_exe()?)
         .args(["--exact", test, "--nocapture"])
         .env("PPTX_W6_TEST_CHILD", "1")
-        .env("PPTX_DATA_DIR", dir.path())
+        .env("PPTX_DATA_DIR", dir.path().join("data"))
         .status()?;
     assert!(status.success(), "{test} failed in its isolated child");
     Ok(false)
@@ -696,11 +696,85 @@ fn inspector_without_selection_reaches_theme_variants_and_transitions() -> Resul
 }
 
 #[test]
+fn ribbon_saves_only_the_changed_preference() -> Result<()> {
+    use ActionId::*;
+    if !isolated("ribbon_saves_only_the_changed_preference")? {
+        return Ok(());
+    }
+    let path = theme_prefs::prefs_path();
+    let mut app = StudioApp::blank(false, true)?;
+    app.perform_action(ToggleSnap);
+    assert!(!path.exists());
+    app.persist_prefs = true;
+    for action in [
+        ToggleRulers,
+        ToggleTheme,
+        ToggleLang,
+        ToggleSnap,
+        ToggleGridlines,
+        ToggleGuides,
+        ToggleMouseCapture,
+    ] {
+        for existing in [false, true] {
+            let mut expected = theme_prefs::Preferences::default();
+            if existing {
+                expected.default_zoom = 1.5;
+                expected.comment_author = "Reviewer".into();
+                theme_prefs::save(&expected, false)?;
+            }
+            theme_prefs::apply_to_app(&mut app, &expected);
+            app.ui.zoom = 3.;
+            app.ui.ko = action != ToggleLang; // Simulate --ko for unrelated toggles.
+            app.perform_action(action);
+            match action {
+                ToggleRulers => expected.show_rulers = !expected.show_rulers,
+                ToggleTheme => expected.theme_id.clone_from(&app.ui.theme_id),
+                ToggleLang => expected.ko = true,
+                ToggleSnap => expected.snap_enabled = !expected.snap_enabled,
+                ToggleGridlines => expected.show_gridlines = !expected.show_gridlines,
+                ToggleGuides => expected.show_guides = !expected.show_guides,
+                ToggleMouseCapture => expected.mouse_capture = !expected.mouse_capture,
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                theme_prefs::load(),
+                expected,
+                "{action:?}, existing={existing}"
+            );
+            fs::remove_file(&path)?;
+        }
+    }
+
+    app.ui.ko = false;
+    app.toasts.clear();
+    fs::write(&path, "{")?;
+    app.perform_action(ToggleSnap);
+    assert_eq!(fs::read_to_string(path)?, "{");
+    assert!(toast(&mut app).contains("Could not save preferences"));
+    Ok(())
+}
+
+#[test]
+fn theme_picker_reports_unwritable_preferences() -> Result<()> {
+    if !isolated("theme_picker_reports_unwritable_preferences")? {
+        return Ok(());
+    }
+    fs::write(theme_prefs::prefs_path().parent().unwrap(), b"blocked")?;
+    let mut app = StudioApp::blank(false, true)?;
+    app.persist_prefs = true;
+    app.perform_action(ActionId::OpenThemePicker);
+    key(&mut app, KeyCode::Enter);
+    assert!(toast(&mut app).contains("Could not save preferences"));
+    Ok(())
+}
+
+#[test]
 fn theme_picker_previews_confirms_and_cancels() -> Result<()> {
     if !isolated("theme_picker_previews_confirms_and_cancels")? {
         return Ok(());
     }
     let mut app = StudioApp::blank(false, false)?;
+    app.persist_prefs = true;
     let original = app.ui.theme_id.clone();
     app.perform_action(ActionId::OpenThemePicker);
     assert!(matches!(app.ui.edit_mode, EditMode::ThemePicker));
@@ -781,6 +855,7 @@ fn preferences_dialog_applies_and_saves_unless_read_only() -> Result<()> {
         return Ok(());
     }
     let mut app = StudioApp::blank(false, false)?;
+    app.persist_prefs = true;
     app.perform_action(ActionId::OpenPreferences);
     let mut d = take_dialog(&mut app);
     assert_eq!(d.kind, DialogKind::Preferences);
@@ -802,6 +877,7 @@ fn preferences_dialog_applies_and_saves_unless_read_only() -> Result<()> {
     assert!(theme_prefs::submit_dialog(&mut app, &d).is_err());
 
     let mut ro = StudioApp::blank(false, false)?;
+    ro.persist_prefs = true;
     ro.read_only = true;
     ro.perform_action(ActionId::OpenPreferences);
     let mut d = take_dialog(&mut ro);
