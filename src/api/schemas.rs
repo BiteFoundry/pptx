@@ -1,6 +1,7 @@
 use crate::ops::{bad, Result};
 use bitefoundry_mcp::McpToolDef;
 use serde_json::{json, Value};
+use std::{collections::HashMap, sync::LazyLock};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Method {
@@ -34,42 +35,42 @@ const fn spec(
 }
 
 pub const SPECS: &[Spec] = &[
-    spec(Read, "info", "Inspect slide size, layout count and protection.", "", ""),
-    spec(Read, "outline", "List slides in order with IDs, titles and layout parts.", "offset?", ""),
-    spec(Read, "get", "Read full slide JSON with shapes, notes, transitions and animations. Resume fragments with next_offset and next_char_offset as offset and char_offset.", "slide-id? offset? char-offset?", ""),
+    spec(Read, "info", "Inspect a .pptx or .pptm before editing. Returns slide size, slide and layout counts, protection, signature and macro status. Use pptx_outline for slide IDs.", "", ""),
+    spec(Read, "outline", "List slide IDs, titles and layouts in deck order. Resume at next_offset. Use pptx_get for content or pptx_slide-preview for bounds.", "offset?", ""),
+    spec(Read, "get", "Read one slide or the whole deck as JSON with shape IDs, notes, transitions and animations. Resume fragments with next_offset and next_char_offset as offset and char_offset.", "slide-id? offset? char-offset?", ""),
     spec(Read, "find", "Find literal text in one deck or slide without indexing. Returns snippets and byte offsets. Use pptx_search across decks.", "query case-sensitive? slide-id? offset? limit?", ""),
-    spec(Read, "audit", "Check accessibility, placeholders, slide bounds, notes and contrast.", "", ""),
-    spec(Read, "list-layouts", "List masters, layouts and placeholders. Use layout part paths with pptx_slide.", "", ""),
-    spec(Read, "list-themes", "List theme colors, fonts and master paths for pptx_theme.", "", ""),
+    spec(Read, "audit", "Check accessibility, contrast, overflow, links and unfilled placeholders before export. Returns counts and findings by slide with severity and message.", "", ""),
+    spec(Read, "list-layouts", "List masters, layouts and placeholders. Pass a layout part path to pptx_slide to add a slide or change its layout.", "", ""),
+    spec(Read, "list-themes", "Read theme names, RGB colors, fonts and master paths. Use master_part with pptx_theme to change a shared theme.", "", ""),
     spec(Read, "list-comments", "List comment IDs, authors and threaded replies across the deck or on one slide.", "slide-id?", ""),
     spec(Read, "list-charts", "Inspect embedded chart data across the deck or filter by slide_id.", "slide-id?", ""),
-    spec(Read, "list-media", "List embedded media paths, MIME types, image dimensions and referencing slide IDs.", "", ""),
-    spec(Read, "list-sections", "List sections, their slide IDs and custom shows.", "", ""),
+    spec(Read, "list-media", "Inventory embedded media without extracting files. Returns part paths, MIME types, image dimensions and referencing slide IDs.", "", ""),
+    spec(Read, "list-sections", "List sections and custom shows with their slide IDs. Use the section ID with pptx_section to update or delete a section.", "", ""),
     spec(Read, "slide-preview", "Summarize one slide's layout with pixel dimensions, shape bounds and text excerpts. Use pptx_get for full JSON.", "slide-id dpi? offset? limit?", ""),
-    spec(Read, "search", "Search across decks in a directory indexed by pptx_index. An absent index returns no matches.", "query offset? limit?", ""),
+    spec(Read, "search", "Search decks under a directory indexed by pptx_index. Returns paths, snippets and next_offset, or no hits without an index. Use pptx_find for literal text in one deck.", "query offset? limit?", ""),
     spec(Write, "new", "Create a blank deck at an unused path with one slide (slide_id 256).", "", ""),
     spec(Write, "edit", "Batch edits atomically in one deck. Excludes new, print, export, index and sanitize. Deleting a non-empty slide requires confirm=true. Save in place or set output_path. Signed decks require a new path and strip_signatures. Saving .pptm as .pptx requires strip_macros or allow_macro_loss.", "edits confirm?", ""),
-    spec(Write, "slide", "Manage slides by slide_id. Indices start at zero. Deleting a non-empty slide requires confirm=true. Size presets include 16:9, 4:3, 16:10, a4, letter or WxH EMU. Animate shape_id with fade, pulse or fade-out, edit ctn_id or reorder by index. Use master to rename a layout or change its fill by layout_part.", "slide-id? index? layout-part? hidden? fill? transition? preset? name? footer? date? slide-number? shape-id? ctn-id? trigger? confirm?", "add duplicate delete reorder hidden background layout transition size header-footer animation delete-animation master"),
-    spec(Write, "shape", "Add, move, style or delete shapes on one slide. Use EMUs for xfrm and hex RGB for colors. Line dashes include solid, dot, dash, lg-dash, dash-dot and sys-dash. Ends accept triangle, stealth, diamond, oval, arrow or none. Embed media_path with optional picture_path poster.", "slide-id shape-id? shape-ids? index? name? preset? text? fill? color? size-pt? bold? line-color? line-width-pt? dash? head-end? tail-end? lock? alt-desc? alt-title? xfrm? picture-path? media-path? model-id? start-id? end-id? start-site? end-site?", "add update move z-order delete group ungroup picture connector lock media smartart-text"),
-    spec(Write, "text", "Use action=set to set or style one shape's text, action=hyperlink to add or clear a link on one run, or action=replace for deck-wide replacement like pptx_replace.", "slide-id? shape-id? text? color? size-pt? bold? italic? underline? strike? font? align? bullet? level? find? replace? url? target-slide-id? paragraph? run?", "set replace hyperlink"),
-    spec(Write, "group", "Group shape_ids on one slide or ungroup by shape_id.", "slide-id shape-ids? shape-id?", "group ungroup"),
-    spec(Write, "align", "Align or distribute two or more top-level shapes within their combined bounds.", "slide-id shape-ids", "left center right top middle bottom distribute-h distribute-v h v"),
-    spec(Write, "connector", "Connect start_id to end_id on one slide with optional attachment sites. Supply shape_id to update an existing connector.", "slide-id start-id end-id start-site? end-site? shape-id? xfrm? color? line-width-pt? dash? head-end? tail-end?", ""),
-    spec(Write, "picture", "Insert a picture from picture_path or update one by shape_id. SVG gets a PNG fallback. Crop uses thousandths of a percent.", "slide-id picture-path? shape-id? xfrm? crop? grayscale? opacity? alt-desc? alt-title?", ""),
+    spec(Write, "slide", "Add, duplicate, reorder or delete slides. Use slide_id and zero-based indices. Deleting a non-empty slide requires confirm=true. Use master to rename or recolor a layout by layout_part. Size presets include 16:9, 4:3, 16:10, a4, letter or WxH EMU. Animate shape_id with fade, pulse or fade-out and edit by ctn_id. Use pptx_transition for slide timing. Saves in place or to output_path and returns saved and slide_count.", "slide-id? index? layout-part? hidden? fill? transition? preset? name? footer? date? slide-number? shape-id? ctn-id? trigger? confirm?", "add duplicate delete reorder hidden background layout transition size header-footer animation delete-animation master"),
+    spec(Write, "shape", "Add, style, move or delete a shape. Move requires xfrm in EMUs. Use hex RGB colors, dashes like solid or dash-dot and ends like triangle or arrow. Embed media_path with an optional picture_path poster. Use pptx_picture for images, pptx_connector for lines between shapes, pptx_group to group and pptx_align to position several. Saves in place or to output_path and returns saved and slide_count.", "slide-id shape-id? shape-ids? index? name? preset? text? fill? color? size-pt? bold? line-color? line-width-pt? dash? head-end? tail-end? lock? alt-desc? alt-title? xfrm? picture-path? media-path? model-id? start-id? end-id? start-site? end-site?", "add update move z-order delete group ungroup picture connector lock media smartart-text"),
+    spec(Write, "text", "Use action=set to write or style text by slide_id and shape_id. Omit text to restyle existing text. Use pptx_replace for deck-wide changes or pptx_hyperlink for run links. Saves in place or to output_path and returns saved and slide_count.", "slide-id? shape-id? text? color? size-pt? bold? italic? underline? strike? font? align? bullet? level? find? replace? url? target-slide-id? paragraph? run?", "set replace hyperlink"),
+    spec(Write, "group", "Group shape_ids that share a parent on one slide or ungroup by group shape_id. Use pptx_align to position shapes independently. Saves in place or to output_path and returns saved and slide_count.", "slide-id shape-ids? shape-id?", "group ungroup"),
+    spec(Write, "align", "Align or evenly space shapes within their combined bounds. Requires at least two distinct top-level shapes with bounds on one slide. Saves in place or to output_path and returns saved and slide_count.", "slide-id shape-ids", "left center right top middle bottom distribute-h distribute-v h v"),
+    spec(Write, "connector", "Connect start_id and end_id on one slide with optional attachment sites. Use pptx_get for endpoint shape IDs. Supply an existing connector's shape_id to reroute it. Saves in place or to output_path and returns saved and slide_count.", "slide-id start-id end-id start-site? end-site? shape-id? xfrm? color? line-width-pt? dash? head-end? tail-end?", ""),
+    spec(Write, "picture", "Insert from picture_path or update a picture by shape_id. Crop uses thousandths of a percent. SVG includes a PNG fallback. Saves in place or to output_path and returns saved and slide_count.", "slide-id picture-path? shape-id? xfrm? crop? grayscale? opacity? alt-desc? alt-title?", ""),
     spec(Write, "table", "Set a rectangular grid of strings or edit a table by shape_id. Use zero-based index or row/col. Merge needs row_span and col_span. Styles without row/col affect all cells.", "slide-id rows? shape-id? xfrm? index? row? col? row-span? col-span? text? style-id? header-row? band-rows? row-height-emu? col-width-emu? fill? align? valign? line-color? line-width-pt?", "set insert-row delete-row insert-col delete-col merge unmerge set-cell style"),
-    spec(Write, "chart", "Omit shape_id to create a chart. Supply it to update or delete. Series update the embedded workbook. Scatter and bubble use x_values.", "slide-id shape-id? xfrm? title? style? kind? grouping? legend? data-labels? series?", "upsert delete"),
-    spec(Write, "notes", "Set or clear speaker notes for one slide. Read existing notes with pptx_get.", "slide-id text?", "set clear"),
-    spec(Write, "comment", "Add a slide or shape comment with author and text. Use the comment ID to reply, edit, delete or resolve. Set resolved=false to reopen.", "slide-id id? author? text? shape-id? resolved?", "add reply resolve edit delete"),
-    spec(Write, "hyperlink", "Link a shape's text run to a URL or slide. Paragraph and run are zero-based. Omit both targets to clear.", "slide-id shape-id paragraph? run? url? target-slide-id?", ""),
-    spec(Write, "section", "Upsert a section with id, name and slide_ids. Delete by id from pptx_list-sections.", "id name? slide-ids?", "upsert delete"),
-    spec(Write, "transition", "Set one slide's transition kind and optional timing or direction. Omit transition to clear it.", "slide-id transition?", ""),
+    spec(Write, "chart", "Create a chart or supply shape_id to update or delete it. Find IDs with pptx_list-charts. Series update the embedded workbook. Use x_values for scatter and bubble only. Saves in place or to output_path and returns saved and slide_count.", "slide-id shape-id? xfrm? title? style? kind? grouping? legend? data-labels? series?", "upsert delete"),
+    spec(Write, "notes", "Replace speaker notes on one slide with action=set and text, or remove them with action=clear. Read notes with pptx_get. Saves in place or to output_path and returns saved and slide_count.", "slide-id text?", "set clear"),
+    spec(Write, "comment", "Add or reply with author and text. Use an ID from pptx_list-comments to reply, edit, delete or resolve. Set resolved=false to reopen. Saves in place or to output_path and returns saved and slide_count.", "slide-id id? author? text? shape-id? resolved?", "add reply resolve edit delete"),
+    spec(Write, "hyperlink", "Link a text run to exactly one of url or target_slide_id. Omit both to clear. Zero-based paragraph and run default to 0. Saves in place or to output_path and returns saved and slide_count.", "slide-id shape-id paragraph? run? url? target-slide-id?", ""),
+    spec(Write, "section", "Create or update a section with id, name and slide_ids from pptx_outline. Delete by id from pptx_list-sections. Saves in place or to output_path and returns saved and slide_count.", "id name? slide-ids?", "upsert delete"),
+    spec(Write, "transition", "Set a slide transition with kind and optional timing or direction. Omit transition to clear it. Use pptx_slide for shape animations. Saves in place or to output_path and returns saved and slide_count.", "slide-id transition?", ""),
     spec(Write, "theme", "Apply theme XML to master_part from pptx_list-themes, affecting slides that use that master.", "master-part theme-xml", ""),
-    spec(Write, "replace", "Replace plain text deck-wide in place or save a copy via output_path. Use strip_signatures, strip_macros or force_unprotect only with consent.", "find replace", ""),
-    spec(Write, "fill", "Fill {{key}} placeholders from key/value pairs. Use pptx_replace for plain text.", "values", ""),
-    spec(Write, "sanitize", "Remove selected document properties, thumbnails, comments, notes or hidden slides. Requires confirm=true. Use output_path to keep the original.", "confirm doc-props? thumbnail? comments? notes? hidden-slides?", ""),
-    spec(Write, "import-markdown", "Append slides from either inline markdown or a UTF-8 markdown_path. Creates the deck if missing.", "markdown? markdown-path?", ""),
-    spec(Write, "export", "Export selected slides to PDF, PNG, SVG, HTML or Markdown. Only Markdown can omit output_path. Set overwrite=true to replace existing exports.", "format output-path? dpi? layout? slide-ids? skip-hidden? paper-size? landscape? overwrite?", ""),
-    spec(Write, "print", "Print slides, notes or handouts via a temporary PDF. Requires confirm=true.", "confirm layout? slide-ids? skip-hidden? paper-size? landscape?", ""),
+    spec(Write, "replace", "Replace literal text across the deck. Locate text with pptx_find or use pptx_fill for placeholders. Saves in place or to output_path and returns saved and slide_count.", "find replace", ""),
+    spec(Write, "fill", "Fill {{key}} placeholders across the deck from key/value pairs. Use pptx_replace for plain text. Saves in place or to output_path and returns saved and slide_count.", "values", ""),
+    spec(Write, "sanitize", "Remove selected properties, thumbnail, comments, notes or hidden slides. Requires confirm=true. Saves in place or to output_path and returns saved and slide_count.", "confirm doc-props? thumbnail? comments? notes? hidden-slides?", ""),
+    spec(Write, "import-markdown", "Append slides from either inline markdown or a UTF-8 markdown_path. Creates a deck if missing. Saves in place or to output_path and returns saved and slide_count.", "markdown? markdown-path?", ""),
+    spec(Write, "export", "Export selected slides to PDF, PNG, SVG, HTML or Markdown. Use a file for PDF, HTML or Markdown and a directory for slide images. Returns output paths. Use pptx_print to send a print job. Only Markdown can omit output_path to return text inline. Existing exports require overwrite=true.", "format output-path? dpi? layout? slide-ids? skip-hidden? paper-size? landscape? overwrite?", ""),
+    spec(Write, "print", "Send slides, notes or handouts to the printer via a temporary PDF. Requires confirm=true. Returns printed=true. Use pptx_export to keep a PDF.", "confirm layout? slide-ids? skip-hidden? paper-size? landscape?", ""),
     spec(Write, "index", "Build or refresh the local FTS5 index of .pptx and .pptm files under a directory for pptx_search.", "", ""),
 ];
 
@@ -100,6 +101,27 @@ pub fn fields(spec: &Spec) -> impl Iterator<Item = &'static str> {
 fn choices(s: &str) -> Value {
     json!({"type":"string","enum":s.split_whitespace().collect::<Vec<_>>()})
 }
+
+fn batch_specs() -> impl Iterator<Item = &'static Spec> {
+    SPECS.iter().filter(|s| {
+        s.method == Write
+            && !matches!(
+                s.name,
+                "edit" | "new" | "print" | "export" | "index" | "sanitize"
+            )
+    })
+}
+
+static BATCH_OP_SCHEMAS: LazyLock<HashMap<&'static str, Value>> = LazyLock::new(|| {
+    batch_specs()
+        .map(|s| {
+            let fields = action(s).into_iter().chain(s.params.split_whitespace());
+            let mut item = object(fields.chain(["op"]), s.actions);
+            item["properties"]["op"] = choices(s.name);
+            (s.name, item)
+        })
+        .collect()
+});
 
 fn object(fields: impl Iterator<Item = &'static str>, actions: &str) -> Value {
     let mut schema =
@@ -166,38 +188,37 @@ fn object(fields: impl Iterator<Item = &'static str>, actions: &str) -> Value {
                 json!({"type":"array","items":object("name categories? values x-values? bubble-sizes? color?".split_whitespace(),"series")})
             }
             "edits" => {
-                let variants: Vec<_> = SPECS
-                    .iter()
-                    .filter(|s| {
-                        s.method == Write
-                            && !matches!(
-                                s.name,
-                                "edit" | "new" | "print" | "export" | "index" | "sanitize"
-                            )
-                    })
-                    .map(|s| {
-                        let mut item = object(
-                            action(s).into_iter().chain(s.params.split_whitespace()),
-                            s.actions,
-                        );
-                        item["properties"]["op"] = choices(s.name);
-                        let required = item["required"].take();
-                        item["required"] = json!([
-                            required
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .collect::<Vec<_>>(),
-                            vec![&json!("op")]
-                        ]
-                        .concat());
-                        item
-                    })
-                    .collect();
-                json!({"type":"array","minItems":1,"items":{"oneOf":variants}})
+                let mut item = object(["op"].into_iter(), "");
+                let mut names = Vec::new();
+                for spec in batch_specs() {
+                    names.push(spec.name);
+                    let props = &BATCH_OP_SCHEMAS[spec.name]["properties"];
+                    for (k, field) in props.as_object().unwrap() {
+                        item["properties"][k] = match k.as_str() {
+                            "crop" | "xfrm" | "transition" | "series" | "values" => field.clone(),
+                            _ => json!({}),
+                        };
+                    }
+                }
+                item["properties"]["op"] = json!({"type":"string","enum":names});
+                json!({"type":"array","minItems":1,"items":item})
             }
             _ => json!({"type":"string"}),
         };
+        let description = match key.as_str() {
+            "path" => "Deck file or directory",
+            "output_path" => "Destination path",
+            "slide_id" => "ID from pptx_outline",
+            "shape_id" => "ID from pptx_get",
+            "confirm" => "Approve this action",
+            "strip_signatures" => "Remove signatures on copy",
+            "strip_macros" => "Remove macros",
+            "allow_macro_loss" => "Allow .pptx macro loss",
+            "force_unprotect" => "Remove edit protection",
+            "edits" => "Ordered operations with matching tool fields. Set deck path and save options at the root.",
+            _ => continue,
+        };
+        schema["properties"][&key]["description"] = json!(description);
     }
     if schema["required"] == json!([]) {
         schema.as_object_mut().unwrap().remove("required");
@@ -258,13 +279,6 @@ pub fn tools() -> Vec<McpToolDef> {
 }
 
 pub fn validate(key: &str, v: &Value, s: &Value) -> Result<()> {
-    if let Some(variants) = s["oneOf"].as_array() {
-        let item = variants
-            .iter()
-            .find(|i| i["properties"]["op"]["enum"][0] == v["op"])
-            .ok_or_else(|| bad("unknown or non-internal edit op"))?;
-        return validate("edit", v, item);
-    }
     let valid = match s["type"].as_str() {
         Some("object") => {
             let map = v
@@ -291,7 +305,15 @@ pub fn validate(key: &str, v: &Value, s: &Value) -> Result<()> {
                 .as_array()
                 .ok_or_else(|| bad(format!("{key} must be an array")))?;
             for value in list {
-                validate(key, value, &s["items"])?
+                if key == "edits" {
+                    let op_schema = value["op"]
+                        .as_str()
+                        .and_then(|op| BATCH_OP_SCHEMAS.get(op))
+                        .ok_or_else(|| bad("unknown or non-internal edit op"))?;
+                    validate("edit", value, op_schema)?
+                } else {
+                    validate(key, value, &s["items"])?
+                }
             }
             list.len() >= s["minItems"].as_u64().unwrap_or(0) as usize
         }
