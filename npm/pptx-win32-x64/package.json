@@ -1,6 +1,6 @@
 {
   "name": "@bitefoundry/pptx-win32-x64",
-  "version": "0.6.5",
+  "version": "0.6.6",
   "description": "Prebuilt pptx binary for win32-x64",
   "repository": {
     "type": "git",
