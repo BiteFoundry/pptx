@@ -82,10 +82,32 @@ pub fn prefs_path() -> PathBuf {
 
 /// The saved preferences, or the defaults when the file is missing or unreadable.
 pub fn load() -> Preferences {
-    std::fs::read(prefs_path())
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    read_preferences().unwrap_or_default()
+}
+
+fn read_preferences() -> Result<Preferences> {
+    match std::fs::read(prefs_path()) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Preferences::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(super) fn update_and_save(app: &mut StudioApp, patch: impl FnOnce(&mut Preferences)) {
+    if app.read_only || !app.persist_prefs {
+        return;
+    }
+    if let Err(e) = read_preferences().and_then(|mut prefs| {
+        patch(&mut prefs);
+        save(&prefs, app.read_only)
+    }) {
+        let msg = tr(
+            app.ui.ko,
+            "Could not save preferences",
+            "환경설정을 저장하지 못했습니다",
+        );
+        app.toasts.error(format!("{msg}: {e}"));
+    }
 }
 
 /// Write `prefs`, unless the session is read-only.
@@ -1732,7 +1754,7 @@ fn submit_preferences(app: &mut StudioApp, state: &DialogState) -> Result<()> {
         default_zoom: zoom.clamp(0.1, 10.) as f32,
     };
     apply_to_app(app, &prefs);
-    save(&prefs, app.read_only)?;
+    save(&prefs, app.read_only || !app.persist_prefs)?;
     if app.read_only {
         let ko = app.ui.ko;
         app.toasts.info(tr(
@@ -1863,7 +1885,7 @@ fn close_theme_picker(app: &mut StudioApp) {
 fn confirm_theme(app: &mut StudioApp, id: &str) {
     app.set_app_theme(id);
     close_theme_picker(app);
-    let _ = save(&from_app(app), app.read_only);
+    update_and_save(app, |p| p.theme_id = id.into());
 }
 
 fn cancel_theme(app: &mut StudioApp) {
