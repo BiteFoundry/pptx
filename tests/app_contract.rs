@@ -1483,6 +1483,16 @@ async fn scoped_paths_nested_keys_and_confirmation_across_transports() {
             json!({"path":"a.pptx","edits":[{"op":"chart","action":"upsert","slide_id":256,"series":[{"name":"n","values":[],"bad":true}]}]}),
             400,
         ),
+        (
+            "edit",
+            json!({"path":"a.pptx","edits":[{"op":"slide","action":"add","rows":[["x"]]}]}),
+            400,
+        ),
+        (
+            "edit",
+            json!({"path":"a.pptx","edits":[{"op":"shape","action":"add","slide_id":256,"xfrm":{"what":0}}]}),
+            400,
+        ),
     ];
     for (name, args, code) in invalid {
         let (status, error) = http(&app, &format!("/api/{name}"), Some(args.clone())).await;
@@ -1692,6 +1702,46 @@ fn mcp_tool_safety_annotations() {
 }
 
 #[test]
+fn batch_validation_preserves_op_errors_and_optional_table_action() {
+    let schema = &api::TOOLS
+        .iter()
+        .find(|t| t.name == "pptx_edit")
+        .unwrap()
+        .input_schema;
+    let validate = |edits: Value| {
+        api::schemas::validate("edit", &json!({"path":"a.pptx","edits":edits}), schema)
+    };
+    for (edits, error) in [
+        (json!([]), "invalid edits"),
+        (json!([{}]), "unknown or non-internal edit op"),
+        (json!([{"op":"print"}]), "unknown or non-internal edit op"),
+        (
+            json!([{"op":"slide","action":"add","rows":[]}]),
+            "unknown field rows",
+        ),
+        (
+            json!([{"op":"notes","action":"clear"}]),
+            "missing \"slide_id\"",
+        ),
+        (
+            json!([{"op":"notes","slide_id":256,"action":"add"}]),
+            "invalid action (expected one of: set, clear)",
+        ),
+        (
+            json!([{"op":"chart","slide_id":256,"action":"upsert","series":[{"name":"n","values":[],"bad":true}]}]),
+            "unknown field bad",
+        ),
+        (
+            json!([{"op":"shape","slide_id":256,"action":"add","xfrm":{"what":0}}]),
+            "unknown field what",
+        ),
+    ] {
+        assert_eq!(validate(edits).unwrap_err().to_string(), error);
+    }
+    validate(json!([{"op":"table","slide_id":256,"rows":[["x"]]}])).unwrap();
+}
+
+#[test]
 fn strict_schemas_and_token_budgets() {
     fn strict(v: &Value) {
         if v["type"] == "object" {
@@ -1715,16 +1765,31 @@ fn strict_schemas_and_token_budgets() {
     );
     let schema =
         |name: &str| &api::TOOLS[SPECS.iter().position(|s| s.name == name).unwrap()].input_schema;
-    let batch = schema("edit")["properties"]["edits"]["items"]["oneOf"]
-        .as_array()
-        .unwrap();
-    assert_eq!(batch.len(), 18);
-    for variant in batch {
-        let op = variant["properties"]["op"]["enum"][0].as_str().unwrap();
-        assert!(!matches!(
-            op,
-            "print" | "export" | "index" | "sanitize" | "new" | "edit"
-        ));
+    let edits = &schema("edit")["properties"]["edits"];
+    assert_eq!(edits["minItems"], 1);
+    let item = &edits["items"];
+    assert_eq!(item["required"], json!(["op"]));
+    assert_eq!(item["additionalProperties"], false);
+    let props = &item["properties"];
+    let ops = props["op"]["enum"].as_array().unwrap();
+    assert_eq!(ops.len(), 18);
+    let excluded = ["print", "export", "index", "sanitize", "new", "edit"];
+    let expected: Vec<_> = SPECS
+        .iter()
+        .filter(|s| s.method == Method::Write && !excluded.contains(&s.name))
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(ops, &expected);
+    for (name, key) in [
+        ("picture", "crop"),
+        ("shape", "xfrm"),
+        ("slide", "transition"),
+        ("chart", "series"),
+        ("fill", "values"),
+    ] {
+        assert_eq!(props[key], schema(name)["properties"][key]);
+        let nested = props[key].get("items").unwrap_or(&props[key]);
+        assert_eq!(nested["additionalProperties"], false);
     }
     for name in ["print", "slide", "sanitize"] {
         let spec = SPECS.iter().find(|s| s.name == name).unwrap();
