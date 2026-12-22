@@ -1,6 +1,6 @@
 [package]
 name = "pptx-cli"
-version = "0.6.4"
+version = "0.6.5"
 edition = "2021"
 description = "ISO/IEC 29500 (.pptx/.pptm) terminal presentation workspace with CLI, HTTP API and MCP"
 license = "MIT"

@@ -1,6 +1,6 @@
 {
   "name": "@bitefoundry/pptx-linux-arm64",
-  "version": "0.6.4",
+  "version": "0.6.5",
   "description": "Prebuilt pptx binary for linux-arm64",
   "repository": {
     "type": "git",
