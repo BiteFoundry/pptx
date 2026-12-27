@@ -558,6 +558,45 @@ fn a_cut_slide_waits_for_its_paste_but_a_copy_does_not() -> Result<()> {
 }
 
 #[test]
+fn text_pasted_into_an_editor_ends_a_slide_move() {
+    let terminal = |app: &mut StudioApp| {
+        handle_event(app, Event::Paste("Typed".into()), AREA);
+    };
+    let ctrl_v = |app: &mut StudioApp| key(app, Char('v'), Mods::CONTROL);
+    for (why, notes, paste) in [
+        (
+            "terminal, shape",
+            false,
+            &terminal as &dyn Fn(&mut StudioApp),
+        ),
+        ("Ctrl+V, shape", false, &ctrl_v),
+        ("terminal, notes", true, &terminal),
+        ("Ctrl+V, notes", true, &ctrl_v),
+    ] {
+        let mut r = rig(true);
+        key(&mut r.app, Char('x'), Mods::CONTROL);
+        key(&mut r.app, PageDown, Mods::NONE);
+        if notes {
+            r.app.perform_action(ActionId::EditNotes);
+        } else {
+            key(&mut r.app, Tab, Mods::NONE);
+            key(&mut r.app, F(2), Mods::NONE);
+        }
+        assert!(
+            matches!(r.app.ui.edit_mode, EditMode::InlineText { .. }),
+            "{why}"
+        );
+        let before = r.app.draft.clone();
+        paste(&mut r.app);
+        assert_ne!(r.app.draft, before, "{why}");
+        key(&mut r.app, Char('s'), Mods::CONTROL);
+        assert!(!r.app.dirty, "{why}: {}", toast(&mut r.app));
+        r.free(why);
+        assert!(r.goto(json!({"slide_id":258})).is_ok(), "{why}");
+    }
+}
+
+#[test]
 fn format_and_selection_drawers_hold_only_a_focused_item() {
     let mut r = rig(true);
     r.app.ui.selected_shape_id = Some(boxes(&r.app, 256)[0]);
@@ -1143,6 +1182,99 @@ fn goto_shows_the_shape_inside_a_group_or_moves_nothing() -> Result<()> {
         (r.app.ui.selected_shape_id, r.app.ui.pan_pt),
         (Some(alpha), pan)
     );
+    Ok(())
+}
+
+#[test]
+fn goto_in_text_view_moves_only_to_shapes_it_draws() -> Result<()> {
+    const PT: i64 = 12700;
+    let mut r = rig(true);
+    let square = |x: i64, y: i64| {
+        json!({"op":"shape","action":"add","slide_id":257,"text":"S",
+            "xfrm":{"off_x":x * PT,"off_y":y * PT,"ext_cx":200 * PT,"ext_cy":100 * PT}})
+    };
+    let edits = json!([
+        square(20, 300),
+        square(300, 300),
+        square(3000, 3000),
+        square(3300, 3000)
+    ]);
+    run(
+        r.dir.path(),
+        "edit",
+        json!({"path":"deck.pptx","edits":edits}),
+    );
+    let ids = boxes(&r.app, 257);
+    let deck = DeckSession::open(&r.path)?;
+    let new: Vec<u32> = (deck.deck().shapes(257)?.iter().map(|s| s.id))
+        .filter(|id| !ids.contains(id))
+        .collect();
+    let [.., near, near2, off, off2] = new[..] else {
+        panic!("{new:?}")
+    };
+    let group = |shape_ids| PptxEdit::GroupShapes {
+        slide_id: 257,
+        shape_ids,
+    };
+    outside(&r.path, &[group(vec![near, near2])]);
+    outside(&r.path, &[group(vec![off, off2])]);
+    r.app.receive(StudioEvent::ExternalChange);
+    r.app.settle();
+    key(&mut r.app, F(6), Mods::NONE);
+    assert!(r.app.text_ui);
+
+    let both = boxes(&r.app, 256);
+    r.app.ui.selected_shape_id = Some(both[0]);
+    r.app.manip.selected_ids = both.iter().copied().collect();
+    let kept = |r: &Rig| {
+        assert_eq!(r.app.current_slide_id(), Some(256));
+        assert_eq!(r.app.ui.selected_shape_id, Some(both[0]));
+        assert!(r.app.manip.selected_ids.iter().eq(&both));
+        assert_eq!(r.app.ui.group_edit_id, None);
+        let shown = fetch_selection("pptx", &r.path).unwrap().selection;
+        assert_eq!(
+            (&shown["slide_id"], &shown["shape_ids"]),
+            (&json!(256), &json!(both))
+        );
+    };
+    let to = |id: u32| json!({"slide_id":257,"shape_id":id});
+    r.app.settle();
+    for id in [off, off2] {
+        // Refused at once, before any frame could show the other slide.
+        assert_eq!(r.goto(to(id)), Err("not_visible".into()));
+        kept(&r);
+    }
+
+    // The terminal shrinks between the move and its frame.
+    let (path, target) = (r.path.clone(), to(near));
+    let client = thread::spawn(move || post_goto("pptx", &path, &target));
+    loop {
+        let ev = r.events.recv_timeout(WAIT)?;
+        let queued = matches!(ev, StudioEvent::Goto(_));
+        r.app.receive(ev);
+        if queued {
+            break;
+        }
+    }
+    r.app.settle();
+    assert_eq!(r.app.current_slide_id(), Some(257));
+    let mut tiny = ratatui::Terminal::new(ratatui::backend::TestBackend::new(20, 4))?;
+    tiny.draw(|f| r.app.draw_text(f).unwrap())?;
+    r.app.frame_drawn();
+    let refused = client.join().unwrap();
+    assert!(
+        matches!(&refused, Err(StudioClientError::Rejected { code, .. }) if code == "not_visible"),
+        "{refused:?}"
+    );
+    kept(&r);
+    frame(&mut r.app);
+
+    for id in [near, near2, ids[0]] {
+        assert_eq!(r.goto(to(id)), Ok(to(id)));
+        assert_eq!(r.app.current_slide_id(), Some(257));
+        assert_eq!(r.app.ui.selected_shape_id, Some(id));
+        cell_of(&r.app, StudioHit::CanvasShape(id));
+    }
     Ok(())
 }
 

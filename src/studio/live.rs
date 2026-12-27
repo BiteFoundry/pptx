@@ -1,14 +1,15 @@
 //! Live collaboration with agents: reload the deck after an edit made outside the Studio, and a
 //! loopback bridge that shows agents the selection and lets them move the view.
 use super::{
-    canvas_edit, clipboard, geom::DirtySlots, DrawerKind, EditMode, FormatPainterMode, StudioApp,
-    ViewMode,
+    canvas_edit, clipboard, geom::DirtySlots, text_ui, DrawerKind, EditMode, FormatPainterMode,
+    StudioApp, StudioHit, ViewMode,
 };
 use bitefoundry_runtime::live_watch::{ExternalChangeTracker, LiveWatcher};
 use bitefoundry_serve::studio_bridge::{
     GotoRequest, SelectionSnapshot, SharedSelection, StudioBridge,
 };
-use ratatui::crossterm::event::Event;
+use bitefoundry_tui_mouse::HitMap;
+use ratatui::{buffer::Buffer, crossterm::event::Event};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -50,8 +51,20 @@ type ShownKey = (u64, u64, u32, BTreeSet<u32>, ViewMode, bool, bool);
 /// A goto that is answered once its target is on the screen.
 struct Moved {
     request: GotoRequest,
+    target: Target,
+    from: Place,
+}
+
+type Target = (u32, Option<u32>);
+
+/// Where the user was before a goto.
+struct Place {
     slide_id: u32,
-    shape_id: Option<u32>,
+    shapes: BTreeSet<u32>,
+    primary: Option<u32>,
+    group: Option<u32>,
+    cell: Option<(u32, usize, usize)>,
+    pan: [f32; 2],
 }
 
 #[derive(Default)]
@@ -226,11 +239,11 @@ impl StudioApp {
             }
             repaint = true;
             match self.goto(&request.payload) {
-                Ok((slide_id, shape_id)) => {
+                Ok((target, from)) => {
                     self.live.moved = Some(Moved {
                         request,
-                        slide_id,
-                        shape_id,
+                        target,
+                        from,
                     })
                 }
                 Err(reason) => request.reject(reason),
@@ -255,26 +268,33 @@ impl StudioApp {
         let Some(moved) = self.live.moved.take() else {
             return;
         };
-        let (slide_id, shape_id) = (moved.slide_id, moved.shape_id);
+        let (slide_id, shape_id) = moved.target;
         if self.other_view().is_some()
             || self.current_slide_id() != Some(slide_id)
             || !canvas_edit::selection(self).into_iter().eq(shape_id)
         {
             return moved.request.reject("active_interaction");
         }
-        // The text view always shows the whole slide.
-        if let Some(id) = shape_id.filter(|_| !self.text_ui) {
-            let Some(bounds) = canvas_edit::drawn_bounds(self, slide_id, id) else {
-                return moved.request.reject("not_visible");
+        if let Some(id) = shape_id {
+            let bounds = if self.text_ui {
+                None
+            } else {
+                canvas_edit::drawn_bounds(self, slide_id, id)
             };
-            if !canvas_edit::is_visible(self, &bounds) {
-                // The canvas changed size before this frame, so the next one shows the shape.
-                if !canvas_edit::reveal(self, &bounds) {
-                    return moved.request.reject("not_visible");
+            let shown = match &bounds {
+                Some(b) => canvas_edit::is_visible(self, b),
+                None => self.text_ui && has_shape(&self.hits, id),
+            };
+            if !shown {
+                // The canvas changed size before this frame. A pan may still show the shape.
+                if bounds.is_some_and(|b| canvas_edit::reveal(self, &b)) {
+                    self.mark_dirty(DirtySlots::ALL);
+                    self.live.moved = Some(moved);
+                    return;
                 }
-                self.mark_dirty(DirtySlots::ALL);
-                self.live.moved = Some(moved);
-                return;
+                self.go_back(moved.from);
+                self.publish_selection();
+                return moved.request.reject("not_visible");
             }
         }
         self.publish_selection();
@@ -316,7 +336,7 @@ impl StudioApp {
     }
 
     /// Move to the slide and shape an agent asked for, or say why not without moving anything.
-    fn goto(&mut self, payload: &Value) -> Result<(u32, Option<u32>), &'static str> {
+    fn goto(&mut self, payload: &Value) -> Result<(Target, Place), &'static str> {
         let (slide_id, shape_id) = parse_target(payload).ok_or("invalid_target")?;
         if let Some(view) = self.other_view() {
             return Err(view);
@@ -338,7 +358,9 @@ impl StudioApp {
         }
         let deck = self.session.deck();
         let slide = deck.slides().iter().find(|s| s.slide_id == slide_id);
-        let part = slide.ok_or("not_found")?.part_path.clone();
+        let slide = slide.ok_or("not_found")?;
+        let (index, part) = (slide.index, slide.part_path.clone());
+        let from = self.place();
         let mut group = None;
         if let Some(id) = shape_id {
             let shapes = deck.shapes(slide_id).map_err(|_| "not_found")?;
@@ -349,7 +371,11 @@ impl StudioApp {
                 return Err("hidden_shape");
             }
             group = Some(found.id).filter(|g| *g != id);
-            if !self.text_ui {
+            if self.text_ui {
+                if !self.text_view_shows(index, &hidden, id) {
+                    return Err("not_visible");
+                }
+            } else {
                 // Only a shape in a hidden group is left out of the scene.
                 let bounds = canvas_edit::drawn_bounds(self, slide_id, id).ok_or("hidden_shape")?;
                 if !canvas_edit::reveal(self, &bounds) {
@@ -362,7 +388,46 @@ impl StudioApp {
         self.ui.group_edit_id = group;
         canvas_edit::select(self, shape_id);
         self.mark_dirty(DirtySlots::ALL);
-        Ok((slide_id, shape_id))
+        Ok(((slide_id, shape_id), from))
+    }
+
+    /// Whether the text view would draw the shape on the slide at `index`. Text view loads no
+    /// fonts, so this asks its own renderer instead of building a scene.
+    fn text_view_shows(&self, index: usize, hidden: &BTreeSet<u32>, id: u32) -> bool {
+        let stage = self.hits.find_rect(|h| *h == StudioHit::CanvasStage);
+        let area = stage.unwrap_or(self.layout.canvas);
+        let mut view = self.frame_view();
+        view.active_slide_index = index;
+        view.active_shapes = None;
+        view.active_hidden_shapes = hidden;
+        view.active_animations = &[];
+        let (mut buf, mut hits) = (Buffer::empty(area), HitMap::new());
+        text_ui::slide_card(&mut buf, &view, &mut hits, area, None);
+        has_shape(&hits, id)
+    }
+
+    fn place(&self) -> Place {
+        Place {
+            slide_id: self.ui.selected_slide_id,
+            shapes: self.manip.selected_ids.clone(),
+            primary: self.ui.selected_shape_id,
+            group: self.ui.group_edit_id,
+            cell: self.ui.table_cell,
+            pan: self.ui.pan_pt,
+        }
+    }
+
+    /// Undo the move of a goto whose target did not show.
+    fn go_back(&mut self, from: Place) {
+        self.select_slide(from.slide_id);
+        if self.current_slide_id() == Some(from.slide_id) {
+            self.manip.selected_ids = from.shapes;
+            self.ui.selected_shape_id = from.primary;
+            self.ui.group_edit_id = from.group;
+            self.ui.table_cell = from.cell;
+            self.ui.pan_pt = from.pan;
+        }
+        self.mark_dirty(DirtySlots::ALL);
     }
 
     /// The selection as agents see it.
@@ -420,8 +485,13 @@ impl StudioApp {
     }
 }
 
+fn has_shape(hits: &HitMap<StudioHit>, id: u32) -> bool {
+    hits.find_rect(|h| *h == StudioHit::CanvasShape(id))
+        .is_some()
+}
+
 /// `{slide_id, shape_id?}` of a goto.
-fn parse_target(payload: &Value) -> Option<(u32, Option<u32>)> {
+fn parse_target(payload: &Value) -> Option<Target> {
     let id = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
     let shape = match &payload["shape_id"] {
         Value::Null => None,

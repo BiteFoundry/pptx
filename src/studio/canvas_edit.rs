@@ -3197,7 +3197,7 @@ fn route(app: &mut StudioApp, event: &Event) -> Result<bool> {
         }
     }
     match event {
-        Event::Paste(s) => clipboard::paste_plain(app, s)?,
+        Event::Paste(s) => clipboard::paste_text_box(app, s)?,
         Event::Mouse(m) => return mouse(app, *m),
         Event::Key(k)
             if k.modifiers.contains(KeyModifiers::CONTROL) && matches!(k.code, Char('a' | 'A')) =>
@@ -3272,7 +3272,16 @@ fn route(app: &mut StudioApp, event: &Event) -> Result<bool> {
 }
 
 pub fn handle_event(app: &mut StudioApp, event: &Event) -> Option<InputOutcome> {
-    match route(app, event) {
+    let typing = !matches!(app.ui.edit_mode, EditMode::Normal);
+    let routed = route(app, event);
+    // Terminal text pasted on the canvas or into an open editor ends a pending slide move, like
+    // every paste.
+    if matches!(event, Event::Paste(s) if !s.is_empty())
+        && routed.as_ref().is_ok_and(|done| *done || typing)
+    {
+        clipboard::cancel_slide_move();
+    }
+    match routed {
         Ok(false) => return None,
         Err(e) => app.toasts.error(e.to_string()),
         Ok(true) => {}
