@@ -43,8 +43,8 @@ impl PptxMcp {
 
     fn call(&self, name: &str, mut args: Value) -> Result<ToolCallOutput, McpError> {
         match name {
-            "pptx_inspect" => return Ok(self.inspect(&args)),
-            "pptx_edit" => return Ok(self.edit(args)),
+            "pptx_inspect" => return Ok(self.fit_error(self.inspect(&args))),
+            "pptx_edit" => return Ok(self.fit_error(self.edit(args))),
             _ => {}
         }
         let tool = TOOLS
@@ -68,6 +68,22 @@ impl PptxMcp {
             Err(OpsError::BadRequest(message)) => Ok(ToolCallOutput::error(message)),
             other => other.map_err(Into::into),
         }
+    }
+
+    /// Drops the optional `error.schema` from an error over the output budget, which would
+    /// otherwise be cut down to a truncation marker without `op_index`, `message` and `hint`.
+    fn fit_error(&self, output: ToolCallOutput) -> ToolCallOutput {
+        if !output.is_error || output.text.chars().count() <= self.max_output_chars {
+            return output;
+        }
+        let mut content = output.structured_content.clone().unwrap_or_default();
+        let error = content.get_mut("error").and_then(Value::as_object_mut);
+        if error.and_then(|e| e.remove("schema")).is_none() {
+            return output;
+        }
+        ToolCallOutput::text(content.to_string())
+            .with_structured_content(content)
+            .with_error(true)
     }
 
     fn inspect(&self, args: &Value) -> ToolCallOutput {
@@ -148,6 +164,8 @@ impl PptxMcp {
         let args = Value::Object(root);
         api::execute_tracked(&self.scope, &name, &args, self.max_output_chars, &mut at)
             .unwrap_or_else(|e| {
+                // A direct op is the whole request, so any failure is its own.
+                let at = if direct { Some(0) } else { at };
                 let only = (specs.len() == 1).then_some(0);
                 failed(at, at.or(only).map(|i| specs[i]), &e)
             })

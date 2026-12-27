@@ -1361,12 +1361,14 @@ fn rpc(name: &str, args: Value) -> Value {
     tool(&name, args)
 }
 fn stdio(root: &Path, ro: bool, msg: &Value) -> Value {
-    let mut cmd = Command::new(BIN);
-    cmd.arg("mcp").arg("--root").arg(root);
-    if ro {
-        cmd.arg("--read-only");
-    }
-    let mut child = cmd
+    stdio_with(root, if ro { &["--read-only"] } else { &[] }, msg)
+}
+fn stdio_with(root: &Path, flags: &[&str], msg: &Value) -> Value {
+    let mut child = Command::new(BIN)
+        .arg("mcp")
+        .arg("--root")
+        .arg(root)
+        .args(flags)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -2337,6 +2339,8 @@ fn markdown_import_keeps_an_edited_first_slide() {
         json!({"op":"transition","slide_id":256,"transition":{"kind":"fade"}}),
         json!({"op":"slide","action":"hidden","slide_id":256,"hidden":true}),
         json!({"op":"slide","action":"layout","slide_id":256,"layout_part":"ppt/slideLayouts/slideLayout2.xml"}),
+        json!({"op":"slide","action":"master","layout_part":"ppt/slideLayouts/slideLayout1.xml","fill":"102640"}),
+        json!({"op":"slide","action":"master","layout_part":"ppt/slideMasters/slideMaster1.xml","fill":"102640"}),
         json!({"op":"section","action":"upsert","id":"s1","name":"Intro","slide_ids":[256]}),
         json!({"op":"slide","action":"add"}),
     ];
@@ -2359,6 +2363,105 @@ fn markdown_import_keeps_an_edited_first_slide() {
         let batch = json!([edit, {"op":"import-markdown","markdown":"## Next"}]);
         let saved = call(d.path(), "edit", json!({"path":"a.pptx","edits":batch}));
         assert_eq!(saved["slide_count"], after.len(), "{edit}");
+    }
+    // A layout the first slide does not use leaves that slide untouched.
+    let d = blank_dir();
+    let batch = json!([
+        {"op":"slide","action":"master","layout_part":"ppt/slideLayouts/slideLayout2.xml","fill":"102640"},
+        {"op":"import-markdown","markdown":"## Next"}
+    ]);
+    let saved = call(d.path(), "edit", json!({"path":"a.pptx","edits":batch}));
+    assert_eq!(saved["slide_count"], 1);
+}
+
+#[tokio::test]
+async fn mcp_standalone_ops_report_op_index_zero_on_failure() {
+    let d = blank_dir();
+    let root = d.path();
+    let bytes = fs::read(root.join("a.pptx")).unwrap();
+    let app = serve::router(PathScope::new(Some(root)).unwrap(), false);
+    let sanitize = json!([{"op":"sanitize","params":{"notes":true,"confirm":true}}]);
+    let import = |params: Value| json!([{"op":"import_markdown","params":params}]);
+    for (args, op) in [
+        (json!({"dir":"a.pptx","ops":[{"op":"index"}]}), "index"),
+        (json!({"dir":"../outside","ops":[{"op":"index"}]}), "index"),
+        (json!({"path":"missing.pptx","ops":sanitize}), "sanitize"),
+        (
+            json!({"path":"new.pptx","ops":import(json!({"markdown_path":"missing.md"}))}),
+            "import_markdown",
+        ),
+        // Fails while saving over an existing file.
+        (
+            json!({"path":"new.pptx","output_path":"a.pptx","ops":import(json!({"markdown":"## A"}))}),
+            "import_markdown",
+        ),
+    ] {
+        let msg = tool("pptx_edit", args);
+        for reply in [
+            stdio(root, false, &msg),
+            http(&app, "/mcp", Some(msg.clone())).await.1,
+        ] {
+            let error = &reply["result"]["structuredContent"]["error"];
+            assert_eq!(reply["result"]["isError"], true, "{reply}");
+            assert_eq!(
+                (&error["code"], &error["op_index"], &error["op"]),
+                (&json!("op_failed"), &json!(0), &json!(op)),
+                "{msg} {reply}"
+            );
+        }
+    }
+    assert_eq!(fs::read(root.join("a.pptx")).unwrap(), bytes);
+    assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn mcp_errors_drop_the_schema_to_fit_the_output_budget() {
+    let d = blank_dir();
+    let root = d.path();
+    let scope = PathScope::new(Some(root)).unwrap();
+    let small = serve::router_with_budget(scope.clone(), false, 1024);
+    let full = serve::router(scope, false);
+    let add = json!({"op":"shape","action":"add","params":{"slide_id":256,"text":"keep"}});
+    for (action, params, code) in [
+        (
+            "add",
+            json!({"slide_id":256,"text":"x","fill":"pink"}),
+            "op_failed",
+        ),
+        (
+            "add",
+            json!({"slide_id":256,"text":"x","colour":"pink"}),
+            "invalid_params",
+        ),
+        (
+            "update",
+            json!({"slide_id":256,"shape_id":99,"text":"x"}),
+            "op_failed",
+        ),
+    ] {
+        let op = json!({"op":"shape","action":action,"params":params});
+        let msg = tool("pptx_edit", json!({"path":"a.pptx","ops":[add, op]}));
+        let mut expected = http(&full, "/mcp", Some(msg.clone())).await.1["result"]
+            ["structuredContent"]["error"]
+            .take();
+        assert!(expected.to_string().chars().count() > 1024, "{expected}");
+        assert!(expected.as_object_mut().unwrap().remove("schema").is_some());
+        assert_eq!(
+            (&expected["code"], &expected["op_index"]),
+            (&json!(code), &json!(1))
+        );
+        for reply in [
+            stdio_with(root, &["--max-output-chars", "1024"], &msg),
+            http(&small, "/mcp", Some(msg.clone())).await.1,
+        ] {
+            let result = &reply["result"];
+            assert_eq!(result["isError"], true, "{reply}");
+            assert_eq!(result["structuredContent"]["error"], expected, "{reply}");
+            assert!(result["content"][0]["text"].as_str().unwrap().len() <= 1024);
+            for key in ["message", "hint"] {
+                assert!(!expected[key].as_str().unwrap().is_empty(), "{reply}");
+            }
+        }
     }
 }
 

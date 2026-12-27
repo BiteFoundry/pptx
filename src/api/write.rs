@@ -1101,18 +1101,28 @@ fn plan(
 
 /// The only slide of `deck` when it is still exactly the one a new deck starts with. Shapes,
 /// background, transitions and visibility live in the slide part; layout, notes and comments in
-/// its relationships.
+/// its relationships. The layout and master it shows must be the original ones too, since imported
+/// slides may use another layout.
 fn untouched_blank_slide(deck: &PptxDeck) -> Result<Option<u32>> {
     let [slide] = deck.slides() else {
         return Ok(None);
     };
     let blank = PptxDeck::blank()?;
-    let part = &blank.slides()[0].part_path;
+    let first = &blank.slides()[0];
+    let part = &first.part_path;
     if slide.part_path != *part || !deck.sections().is_empty() || !deck.custom_shows().is_empty() {
         return Ok(None);
     }
-    let rels = part.replace("slides/", "slides/_rels/") + ".rels";
-    for part in [part, &rels] {
+    let mut parts = Vec::new();
+    for part in [Some(part), first.layout_part.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        let (dir, file) = part.rsplit_once('/').unwrap_or_default();
+        parts.extend([part.clone(), format!("{dir}/_rels/{file}.rels")]);
+    }
+    parts.extend(blank.masters().iter().map(|m| m.part_path.clone()));
+    for part in &parts {
         let (old, new) = (deck.package(), blank.package());
         if !old.has_part(part)
             || old.read_part(part).map_err(bad)? != new.read_part(part).map_err(bad)?
