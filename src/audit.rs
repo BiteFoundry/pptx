@@ -7,7 +7,7 @@ use crate::render::{
     fonts::{font_system, MissingGlyphs, RenderWarning},
     geom_paths::shape_geom,
     text_layout::{load_and_inspect_embedded_fonts, script},
-    EmbeddedFontStatus, SlideScene,
+    EmbeddedFontStatus, MediaCache, SlideScene,
 };
 use bitefoundry_pptx::{
     inherit::PlaceholderProps,
@@ -21,7 +21,7 @@ use bitefoundry_pptx::{
     SlideInfo, SlideSize, TableData, TextBody, TextStyle, TextStyleCascade, WorkingParts,
 };
 use cosmic_text::FontSystem;
-use extended::{image_info, Drawn, ImageInfo};
+use extended::{image_info, Content, Drawn, ImageInfo};
 use serde::Serialize;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -48,8 +48,6 @@ const FIDELITY_CHECKS: [&str; 4] = [
 /// The stock Office faces [PptxDeck::blank] gives every new deck. Hosts without
 /// Office lack them, so reporting them would flag every new deck.
 const STOCK_FACES: [&str; 2] = ["Calibri", "Calibri Light"];
-/// A panel hidden at least this much is reported even if all that hides it lies within it.
-const STRICT_COVER: f32 = 0.9;
 const WHITE: RgbaColor = RgbaColor {
     r: 255,
     g: 255,
@@ -238,6 +236,7 @@ impl SlideAudit<'_> {
         let styles = deck.table_styles()?.unwrap_or_default();
         let mut checked = HashSet::new();
         let mut images = HashMap::new();
+        let mut media = MediaCache::new();
         let mut extended = vec![];
         let mut missing = MissingGlyphs::default();
         for slide in deck.slides() {
@@ -270,7 +269,7 @@ impl SlideAudit<'_> {
             let scene =
                 SlideScene::from_parts_no_fonts(deck, slide.slide_id, fonts, &inherit, &shapes)?;
             missing.merge(&scene.missing_glyphs);
-            audit.occlusion(&scene);
+            audit.occlusion(&scene, fonts, &mut media);
             for overflow in scene.overflows {
                 audit.add(
                     Some(overflow.shape_id),
@@ -495,6 +494,7 @@ impl SlideAudit<'_> {
         }
         let upright = frame.is_some_and(|f| f.1);
         let placed = frame.map(|(.., m, t)| (m, [t.ext_cx, t.ext_cy].map(|v| v as f32 / 12700.)));
+        let size = frame.map_or([0.; 2], |(.., t)| [t.ext_cx, t.ext_cy].map(|v| v as f64));
         match &s.kind {
             ShapeKind::Shape {
                 geom,
@@ -520,9 +520,10 @@ impl SlideAudit<'_> {
                         av_lst: vec![],
                     });
                     let g = shape_geom(geom.as_ref().or(ph_geom.as_ref()), "rect", w, h);
-                    self.drawn(s.id, &g.outline(), &m, self.fill_alpha(&fill), false);
+                    let filled = self.fill_alpha(&fill) > 0.;
+                    self.drawn(s.id, &g.outline(), &m, Content::Text { filled });
                 }
-                self.adjusts(s.id, geom.as_ref());
+                self.adjusts(s.id, geom.as_ref(), size);
                 if let Some(body) = text {
                     let bg = if filled {
                         self.solid(&fill)
@@ -562,12 +563,11 @@ impl SlideAudit<'_> {
                 ..
             } => {
                 self.content = true;
-                self.adjusts(s.id, geom.as_ref());
+                self.adjusts(s.id, geom.as_ref(), size);
                 if let Some((m, [w, h])) = placed {
                     let part = svg_part_path.as_deref().unwrap_or(part_path);
-                    let alpha = self.picture_alpha(part, effects);
                     let path = shape_geom(geom.as_ref(), "rect", w, h).outline();
-                    self.drawn(s.id, &path, &m, alpha, true);
+                    self.drawn(s.id, &path, &m, Content::Picture);
                     let ext = frame.map(|f| f.3).unwrap_or_default();
                     let ext = Extent {
                         width: ext.ext_cx,
@@ -582,7 +582,7 @@ impl SlideAudit<'_> {
             }
             ShapeKind::Connector { geom, .. } => {
                 self.content = true;
-                self.adjusts(s.id, geom.as_ref());
+                self.adjusts(s.id, geom.as_ref(), size);
             }
             ShapeKind::Ink { strokes, .. } => self.content |= !strokes.is_empty(),
             ShapeKind::Group {

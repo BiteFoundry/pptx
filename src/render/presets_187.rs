@@ -1,7 +1,7 @@
 //! The 187 ECMA-376 `ST_ShapeType` presets. The table at the end is
 //! `presetShapeDefinitions.xml` (ECMA-376 Part 1, Annex D) rewritten line by line, and
 //! [GeomDef::eval] draws it with the same guide evaluator as `a:custGeom`.
-use super::geom_paths::{fill_mode, GeomCmd, GeomDef, GeomPath, GeomResult};
+use super::geom_paths::{fill_mode, GeomCmd, GeomDef, GeomPath, GeomResult, Guides};
 use std::{collections::HashMap, sync::OnceLock};
 
 /// The preset's paths and text rectangle in points, or None for a name outside
@@ -25,21 +25,42 @@ fn table() -> &'static HashMap<&'static str, GeomDef<'static>> {
     TABLE.get_or_init(|| parse(PRESETS))
 }
 
-/// The constant lower and upper limits the guides of preset `name` pin `adjust` to; None for
-/// a limit that depends on the shape's size or its other adjusts.
-pub(crate) fn adjust_limits(name: &str, adjust: &str) -> Vec<(Option<f64>, Option<f64>)> {
-    let guides = table().get(name).map_or(&[][..], |def| &def.gd);
-    (guides.iter())
-        .filter_map(|(_, formula)| {
-            let mut words = formula.split_whitespace();
-            let (Some("pin"), Some(lo), Some(value)) = (words.next(), words.next(), words.next())
-            else {
-                return None;
+/// The lower and upper limits the guides of preset `name` pin `adjust` to in a shape of `w` by
+/// `h` EMU with the adjusts `av_lst`. A limit that needs the size of a shape without one is
+/// infinite.
+pub(crate) fn adjust_limits(
+    name: &str,
+    av_lst: &[(String, String)],
+    adjust: &str,
+    [w, h]: [f64; 2],
+) -> Vec<(f64, f64)> {
+    let Some(def) = table().get(name) else {
+        return vec![];
+    };
+    let mut guides = Guides::new(w, h);
+    for &(key, default) in &def.av {
+        let own = av_lst.iter().find(|(k, _)| k == key);
+        guides.define(key, own.map_or(default, |(_, v)| v));
+    }
+    let sized = w > 0. && h > 0.;
+    let mut limits = vec![];
+    for &(key, formula) in &def.gd {
+        let words: Vec<_> = formula.split_whitespace().collect();
+        if let ["pin", lo, value, hi] = words[..] {
+            let limit = |v: &str, open| {
+                if sized || v.parse::<f64>().is_ok() {
+                    guides.value(v)
+                } else {
+                    open
+                }
             };
-            let hi = words.next()?;
-            (value == adjust).then(|| (lo.parse().ok(), hi.parse().ok()))
-        })
-        .collect()
+            if value == adjust {
+                limits.push((limit(lo, f64::NEG_INFINITY), limit(hi, f64::INFINITY)));
+            }
+        }
+        guides.define(key, formula);
+    }
+    limits
 }
 
 fn args<const N: usize>(words: &mut impl Iterator<Item = &'static str>) -> [&'static str; N] {

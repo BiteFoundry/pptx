@@ -34,7 +34,10 @@ use crate::{
     audit::{plain, SlideAudit},
     cli::{ProtocolArg, UiFlags},
     ops::{OpsError, PathScope},
-    render::{load_embedded_fonts, EmbeddedFontStatus, MediaCache, PlaceholderGuide, SlideScene},
+    render::{
+        fonts::NO_FONTS, load_embedded_fonts, EmbeddedFontStatus, MediaCache, PlaceholderGuide,
+        SlideScene,
+    },
     session::{DeckSession, SaveOptions},
 };
 use anyhow::{Context, Result};
@@ -55,7 +58,7 @@ use bitefoundry_theme::{builtin_theme, editorial_dark, SemanticStyles, ThemePick
 use bitefoundry_tui_chrome::{
     event_invalidates_hitmap, is_safe_terminal_area, refresh_cell_px_paused, ConfirmSpec, Editor,
     EventReader, FramePacer, PaletteState, SyncGuard, TermEventBacklog, TerminalGuard,
-    TerminalOptions, ToastQueue, BATCH_EVENT_CAP, BATCH_TIME_CAP,
+    TerminalOptions, ToastLevel, ToastQueue, BATCH_EVENT_CAP, BATCH_TIME_CAP,
 };
 use bitefoundry_tui_mouse::{ClickTracker, HitMap};
 use dialogs::{DialogField, DialogKind, DialogOutcome, DialogState};
@@ -126,6 +129,19 @@ fn shapes_hangul(fonts: &mut cosmic_text::FontSystem) -> bool {
         .layout_runs()
         .any(|r| r.glyphs.iter().any(|g| g.glyph_id != 0));
     found
+}
+
+/// What the status bar says while text on the canvas shows as empty boxes.
+fn missing_glyphs_banner(scene: &SlideScene, ko: bool) -> Option<(String, ToastLevel)> {
+    let warnings = scene.missing_glyphs.warnings();
+    let w = warnings.first()?;
+    let (count, chars) = (w.count, sanitize_terminal_inline(&w.sample_chars));
+    let message = if ko {
+        format!("글꼴에 없는 글자 {count}개 ({chars}) — 글꼴을 설치하거나 --font-dir를 지정하세요")
+    } else {
+        format!("{count} characters have no font ({chars}) — install one or use --font-dir")
+    };
+    Some((message, ToastLevel::Warning))
 }
 
 impl StudioFonts {
@@ -321,8 +337,8 @@ pub struct StudioApp {
     find_corpus: Option<FindCorpus>,
     f6_locked: bool,
     ko_font_checked: bool,
-    /// Whether this deck's missing glyphs were announced.
-    missing_glyphs_shown: bool,
+    /// The status bar message last painted.
+    painted_toast: Option<(String, ToastLevel)>,
     pub theme_picker: Option<ThemePickerState>,
     /// The master view's part, keyed by `master_epoch`.
     pub(super) master_scene: Option<(u64, String, SlideScene)>,
@@ -360,6 +376,13 @@ macro_rules! frame_view {
                 ),
             }
         };
+        let scene = $app
+            .scene
+            .as_ref()
+            .filter(|(epoch, id, _)| {
+                *epoch == $app.deck_epoch && slide.is_some_and(|s| s.slide_id == *id)
+            })
+            .map(|(_, _, scene)| scene);
         StudioFrameView {
             deck,
             deck_epoch: $app.deck_epoch,
@@ -369,15 +392,17 @@ macro_rules! frame_view {
             toast: $app
                 .toasts
                 .current()
-                .map(|t| (sanitize_terminal_inline(&t.message).into_owned(), t.level)),
+                .map(|t| (sanitize_terminal_inline(&t.message).into_owned(), t.level))
+                .or_else(|| {
+                    // A hovered control's tooltip shares the place. Text view draws with the
+                    // terminal's fonts.
+                    let (undo, redo) = ($app.session.undo_label(), $app.session.redo_label());
+                    let tip = chrome::tooltip_for_hit($app.ui.hover, $app.ui.ko, undo, redo);
+                    let scene = scene.filter(|_| !$app.text_ui && tip.is_none())?;
+                    missing_glyphs_banner(scene, $app.ui.ko)
+                }),
             preedit: $app.preedit(),
-            scene: $app
-                .scene
-                .as_ref()
-                .filter(|(epoch, id, _)| {
-                    *epoch == $app.deck_epoch && slide.is_some_and(|s| s.slide_id == *id)
-                })
-                .map(|(_, _, scene)| scene),
+            scene,
             deck_title: $app.deck_title(),
             dirty: $app.dirty,
             ui: &$app.ui,
@@ -520,7 +545,7 @@ impl StudioApp {
             find_corpus: None,
             f6_locked: false,
             ko_font_checked: false,
-            missing_glyphs_shown: false,
+            painted_toast: None,
             theme_picker: None,
             master_scene: None,
             master_shapes_cache: None,
@@ -775,7 +800,6 @@ impl StudioApp {
             )?;
             self.set_scene(slide_id, scene);
         }
-        self.warn_missing_glyphs();
         Ok(&self.scene.as_ref().unwrap().2)
     }
 
@@ -1008,7 +1032,6 @@ impl StudioApp {
         self.fonts.reset_embedded_if_loaded();
         self.fonts.trim_swash();
         self.ko_font_checked = false;
-        self.missing_glyphs_shown = false;
         self.media_epoch = self.media_epoch.wrapping_add(1);
         self.next_slide_epoch += 1;
         self.slide_epoch_base = self.next_slide_epoch;
@@ -1998,8 +2021,10 @@ impl StudioApp {
         if area.is_empty() || cell.0 == 0 || cell.1 == 0 {
             return None;
         }
-        self.ensure_system_fonts();
-        self.ensure_embedded_fonts();
+        if let Err(e) = self.require_fonts() {
+            self.toasts.error(e.to_string());
+            return None;
+        }
         let fg = self.fonts.font_gen();
         let fonts_ref = &mut self.fonts;
         self.media.sync_fonts(fg, || fonts_ref.shared_db());
@@ -2092,6 +2117,11 @@ impl StudioApp {
             return Some(None);
         }
 
+        // An edit on the canvas may change what the status bar says.
+        if view.toast != self.painted_toast {
+            slots |= DirtySlots::STATUS;
+            self.painted_toast = view.toast.clone();
+        }
         let top_overlay = self.ui.active_popover.is_some()
             || !matches!(
                 self.ui.edit_mode,
@@ -2417,34 +2447,25 @@ impl StudioApp {
         }
     }
 
-    /// Say once per deck that text on the canvas shows as empty boxes. Any other message goes
-    /// first: this one waits for a frame without one.
-    fn warn_missing_glyphs(&mut self) {
-        if self.missing_glyphs_shown || self.text_ui || self.toasts.current().is_some() {
-            return;
+    /// Load the fonts, or say how to get some when there is none: shaping any text, the
+    /// studio's own labels included, panics without a face.
+    fn require_fonts(&mut self) -> Result<()> {
+        self.ensure_system_fonts();
+        self.ensure_embedded_fonts();
+        if self.fonts.fonts.db().is_empty() {
+            return Err(PptxError::Unsupported(NO_FONTS.into()).into());
         }
-        let Some((.., scene)) = &self.scene else {
-            return;
-        };
-        if let Some(w) = scene.missing_glyphs.warnings().first() {
-            let (count, chars) = (w.count, &w.sample_chars);
-            self.toasts.warn(if self.ui.ko {
-                format!("글꼴에 없는 글자 {count}개 ({chars}) — 글꼴을 설치하거나 --font-dir를 지정하세요")
-            } else {
-                format!("{count} characters have no font ({chars}) — install one or use --font-dir")
-            });
-            self.missing_glyphs_shown = true;
-        }
+        Ok(())
     }
 
     /// Warn once when no installed font can shape Hangul.
     fn check_korean_font(&mut self) {
-        if !self.ui.ko || self.ko_font_checked || !self.fonts.is_system_loaded() {
+        let shapes = self.fonts.is_system_loaded() && !self.fonts.fonts.db().is_empty();
+        if !self.ui.ko || self.ko_font_checked || !shapes {
             return;
         }
         self.ko_font_checked = true;
         if !shapes_hangul(&mut self.fonts.fonts) {
-            self.missing_glyphs_shown = true;
             self.toasts
                 .warn("No Korean font found — install fonts-noto-cjk or press F6 for Text View");
         }
@@ -2484,15 +2505,23 @@ impl StudioApp {
         // The text view rebuilt the hit map, so the next pixel frame repaints every slot.
         self.last_paint_key = None;
         self.pending_thumbs = false;
-        let show = self.ui.slideshow.is_some();
+        let mut show = self.ui.slideshow.is_some();
+        if let Some(id) = self.current_slide_id().filter(|_| show) {
+            let fonts = if self.text_ui {
+                Ok(())
+            } else {
+                self.require_fonts()
+            };
+            if let Err(e) = fonts.and_then(|_| self.ensure_scene(id).map(drop)) {
+                // Leaving the show keeps the open deck and its edits.
+                self.exit_slideshow();
+                self.toasts.error(e.to_string());
+                show = false;
+            }
+        }
         self.prepare_layout(frame.area(), (1, 2));
         self.prepare_active_slide();
         self.prepare_master_part(false);
-        if show {
-            if let Some(id) = self.current_slide_id() {
-                self.ensure_scene(id)?;
-            }
-        }
         let view = frame_view!(self);
         if show && self.text_ui {
             slideshow::render_slideshow_text(
@@ -2642,15 +2671,19 @@ impl Display {
         let proto = self.caps.protocol;
         if !app.text_ui && proto != TerminalImageProtocol::Halfblock {
             let cell = self.caps.cell_px;
-            if let Some(cursor) = app.paint_internal(
-                &mut self.compositor,
-                proto,
-                cell,
-                area,
-                slots,
-                Some(3),
-                false,
-            ) {
+            let fonts = app.require_fonts();
+            let painted = fonts.is_ok().then(|| {
+                app.paint_internal(
+                    &mut self.compositor,
+                    proto,
+                    cell,
+                    area,
+                    slots,
+                    Some(3),
+                    false,
+                )
+            });
+            if let Some(cursor) = painted.flatten() {
                 self.compositor.emit(out, proto, &mut self.tracker, &[])?;
                 if let Some((x, y)) = cursor {
                     write!(out, "\x1b[{};{}H\x1b[?25h", y + 1, x + 1)?;
@@ -2660,8 +2693,12 @@ impl Display {
                 return Ok(());
             }
             self.clear(out)?;
-            app.toasts
-                .warn("Graphics unavailable at this size. Using text view.");
+            match fonts {
+                Ok(()) => app
+                    .toasts
+                    .warn("Graphics unavailable at this size. Using text view."),
+                Err(e) => app.toasts.error(e.to_string()),
+            }
             app.text_ui = true;
         }
         let area = Rect {
@@ -2823,6 +2860,9 @@ pub(crate) fn run_scoped(
     })?;
     let mut display = Display::default();
     display.probe(&mut app, flags.protocol);
+    if !app.text_ui {
+        app.require_fonts()?;
+    }
     let mut mouse_on = app.ui.mouse_capture;
     guard.set_mouse_capture(mouse_on)?;
     let (events, reader) = EventReader::spawn_channel()?;
@@ -4782,7 +4822,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_glyphs_are_announced_once_and_after_other_messages() -> Result<()> {
+    fn missing_glyphs_banner_follows_the_canvas_below_other_messages() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let scope = PathScope::new(Some(dir.path()))?;
         for (op, args) in [
@@ -4795,24 +4835,80 @@ mod tests {
             crate::api::execute(&scope, op, &args, 32000)?;
         }
         let open = || DeckSession::open(dir.path().join("a.pptx"));
+        let (area, cell) = (Rect::new(0, 0, 160, 50), (10, 20));
         let mut app = StudioApp::new(open()?, false, false);
+        let mut compositor = PixelCompositor::default();
+        let mut paint = |app: &mut StudioApp, slots| {
+            let proto = TerminalImageProtocol::Kitty;
+            app.paint_internal(&mut compositor, proto, cell, area, slots, None, false)
+                .unwrap();
+            let status = compositor.region(SLOT_STATUS).present_rgba().to_vec();
+            (app.frame_view().toast.map(|t| t.0), status)
+        };
         app.toasts.error("File changed on disk");
-        app.ensure_scene(256)?;
-        assert_eq!(
-            app.toasts.current().unwrap().message,
-            "File changed on disk"
-        );
-        app.toasts = Default::default();
-        app.ensure_scene(256)?;
-        assert!(app.toasts.current().unwrap().message.contains("--font-dir"));
-        app.toasts = Default::default();
-        app.clear_scene();
-        app.ensure_scene(256)?;
-        assert!(app.toasts.current().is_none());
+        let (message, conflict) = paint(&mut app, DirtySlots::ALL);
+        assert_eq!(message.unwrap(), "File changed on disk");
+        // The toast expires, which repaints the status bar and nothing else.
+        assert!(app.toasts.tick(Instant::now() + Duration::from_secs(3600)));
+        let (message, banner) = paint(&mut app, DirtySlots::STATUS);
+        assert!(message.unwrap().contains("--font-dir"));
+        assert_ne!(banner, conflict);
+        // It stays, except while a tooltip needs its place.
+        assert_eq!(paint(&mut app, DirtySlots::ALL).1, banner);
+        app.ui.hover = Some(StudioHit::Action(OpenPalette));
+        assert!(app.frame_view().toast.is_none());
+        app.ui.hover = None;
+        // Fixing the text clears it, though only the canvas was marked for repainting.
+        let (shapes, inherit) = app.session.deck().shapes_with_inheritance(256)?;
+        let mut fixed = shapes.last().unwrap().clone();
+        let ShapeKind::Shape {
+            text: Some(text), ..
+        } = &mut fixed.kind
+        else {
+            panic!("text box")
+        };
+        text.paragraphs[0].runs[0].text = "fixed".into();
+        let scene = &mut app.scene.as_mut().unwrap().2;
+        let deck = app.session.deck();
+        assert!(scene.rebuild_shape(deck, &mut app.fonts.fonts, &inherit, &fixed)?);
+        let (message, clear) = paint(&mut app, DirtySlots::CANVAS);
+        assert!(message.is_none() && clear != banner);
         // Text view draws with the terminal's fonts.
         let mut app = StudioApp::new(open()?, false, true);
         app.ensure_scene(256)?;
-        assert!(app.toasts.current().is_none());
+        assert!(app.frame_view().toast.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_studio_without_fonts_says_how_to_get_some() -> Result<()> {
+        const KR: &[u8] = include_bytes!("../../tests/fixtures/deck_kr.pptx");
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("kr.pptx");
+        std::fs::write(&path, KR)?;
+        for session in [DeckSession::blank()?, DeckSession::open(&path)?] {
+            let fonts = StudioFonts::with_fonts(empty_font_system(), true);
+            let mut app = StudioApp::new_with_fonts(session, true, false, fonts);
+            let told = |app: &StudioApp| {
+                let message = &app.toasts.current().unwrap().message;
+                assert!(
+                    message.contains("Install a font") && message.contains("--font-dir"),
+                    "{message}"
+                );
+            };
+            app.check_korean_font();
+            assert!(app.toasts.is_empty() && app.require_fonts().is_err());
+            let area = Rect::new(0, 0, 120, 40);
+            assert!(app.render_pixel_rgba(area, (10, 20)).is_none());
+            told(&app);
+            // A slide show in the terminal's cells ends, and the deck stays open.
+            app.toasts.clear();
+            app.start_slideshow(false);
+            let mut term = Terminal::new(ratatui::backend::TestBackend::new(120, 40))?;
+            term.draw(|frame| app.draw_text(frame).unwrap())?;
+            assert!(app.ui.slideshow.is_none());
+            told(&app);
+        }
         Ok(())
     }
 
