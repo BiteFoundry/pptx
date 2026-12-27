@@ -596,6 +596,152 @@ fn text_pasted_into_an_editor_ends_a_slide_move() {
     }
 }
 
+const LINK: &str = "https://example.com/plan";
+
+/// Cut slide 257, whose text is `LINK`, and show slide 256.
+fn cut_link_slide(r: &mut Rig) {
+    let edit = PptxEdit::SetText {
+        slide_id: 257,
+        shape_id: boxes(&r.app, 257)[0],
+        text: body(LINK),
+    };
+    r.app.apply_deck_edits(&[edit], None).unwrap();
+    r.save();
+    r.app.select_slide(257);
+    key(&mut r.app, Char('x'), Mods::CONTROL);
+    r.app.select_slide(256);
+    assert!(r.app.has_active_interaction());
+}
+
+/// The two ways to paste `LINK` after `cut_link_slide`.
+fn paste_link(app: &mut StudioApp, terminal: bool) {
+    if terminal {
+        handle_event(app, Event::Paste(LINK.into()), AREA);
+        frame(app);
+    } else {
+        key(app, Char('v'), Mods::CONTROL);
+    }
+}
+
+#[test]
+fn a_link_pasted_into_the_hyperlink_address_ends_a_slide_move() {
+    for terminal in [true, false] {
+        let mut r = rig(true);
+        cut_link_slide(&mut r);
+        let id = boxes(&r.app, 256)[0];
+        r.app.ui.selected_shape_id = Some(id);
+        r.app.perform_action(ActionId::InsertHyperlink);
+        // The choice of the link type takes no text.
+        paste_link(&mut r.app, terminal);
+        key(&mut r.app, Tab, Mods::NONE);
+        paste_link(&mut r.app, terminal);
+        let EditMode::Dialog(d) = &r.app.ui.edit_mode else {
+            panic!("no dialog: {}", toast(&mut r.app));
+        };
+        assert_eq!(d.text("url"), LINK, "terminal: {terminal}");
+        key(&mut r.app, Enter, Mods::NONE);
+        assert!(matches!(r.app.ui.edit_mode, EditMode::Normal));
+        let shapes = r.app.session.deck().shapes(256).unwrap();
+        let shape = shapes.iter().find(|s| s.id == id).unwrap();
+        assert!(format!("{:?}", shape.kind).contains(LINK));
+        r.save();
+        r.free("saved link");
+        assert!(r.goto(json!({"slide_id":258})).is_ok());
+    }
+}
+
+#[test]
+fn text_pasted_into_any_field_ends_a_slide_move() {
+    type Read = fn(&StudioApp) -> String;
+    let draft: Read = |app| app.draft.clone();
+    let drawer: Read = |app| app.right_drawer.as_ref().unwrap().query.clone();
+    let fields: [(ActionId, Read); 9] = [
+        (ActionId::OpenPalette, |app| match &app.ui.edit_mode {
+            EditMode::Palette(p) => p.query.clone(),
+            _ => String::new(),
+        }),
+        (ActionId::OpenDeck, draft),
+        (ActionId::SaveAs, draft),
+        (ActionId::EditSizePos, draft),
+        (ActionId::ExportPdf, |app| match &app.ui.edit_mode {
+            EditMode::Export(e) => e.output_path.clone(),
+            _ => String::new(),
+        }),
+        (ActionId::OpenThemePicker, |app| {
+            let picker = app.theme_picker.as_ref();
+            picker.map_or(String::new(), |p| p.query.clone())
+        }),
+        (ActionId::FindText, |app| app.ui.find.query.clone()),
+        (ActionId::ReplaceText, |app| app.ui.find.replace.clone()),
+        (ActionId::ToggleReviewDrawer, drawer),
+    ];
+    for (action, read) in fields {
+        for terminal in [true, false] {
+            let why = format!("{action:?}, terminal: {terminal}");
+            let mut r = rig(true);
+            cut_link_slide(&mut r);
+            let open = |app: &mut StudioApp| {
+                app.ui.selected_shape_id = Some(boxes(app, 256)[0]);
+                // F4 on a shape opens one line of numbers, the ribbon a dialog.
+                match action {
+                    ActionId::EditSizePos => key(app, F(4), Mods::NONE),
+                    _ => app.perform_action(action),
+                }
+                if action == ActionId::ReplaceText {
+                    key(app, Tab, Mods::NONE);
+                }
+                frame(app);
+            };
+            // Neither opening and closing the field nor an empty line ends the move.
+            open(&mut r.app);
+            handle_event(&mut r.app, Event::Paste("\n".into()), AREA);
+            key(&mut r.app, Esc, Mods::NONE);
+            r.held(&why);
+            open(&mut r.app);
+            paste_link(&mut r.app, terminal);
+            let text = read(&r.app);
+            assert!(text.contains(LINK), "{why}: {text:?}");
+            key(&mut r.app, Esc, Mods::NONE);
+            if action == ActionId::OpenThemePicker {
+                // The first Esc cleared the filter.
+                key(&mut r.app, Esc, Mods::NONE);
+            }
+            r.free(&why);
+            assert!(r.goto(json!({"slide_id":258})).is_ok(), "{why}");
+        }
+    }
+}
+
+#[test]
+fn an_ignored_paste_keeps_a_slide_move() {
+    for action in [
+        ActionId::DeleteSlide,
+        ActionId::OpenHelp,
+        ActionId::PlayFromCurrent,
+    ] {
+        for terminal in [true, false] {
+            let why = format!("{action:?}, terminal: {terminal}");
+            let mut r = rig(true);
+            key(&mut r.app, Char('x'), Mods::CONTROL);
+            key(&mut r.app, PageDown, Mods::NONE);
+            r.app.perform_action(action);
+            if action == ActionId::DeleteSlide {
+                assert!(matches!(r.app.ui.edit_mode, EditMode::Confirm(_)));
+            }
+            paste_link(&mut r.app, terminal);
+            key(&mut r.app, Esc, Mods::NONE);
+            assert!(matches!(r.app.ui.edit_mode, EditMode::Normal), "{why}");
+            assert!(r.app.ui.slideshow.is_none(), "{why}");
+            r.held(&why);
+            key(&mut r.app, Char('v'), Mods::CONTROL);
+            let slides = r.app.session.deck().slides();
+            let ids: Vec<u32> = slides.iter().map(|s| s.slide_id).collect();
+            assert_eq!(ids, [257, 256, 258], "{why}");
+            assert!(!r.app.has_active_interaction(), "{why}");
+        }
+    }
+}
+
 #[test]
 fn format_and_selection_drawers_hold_only_a_focused_item() {
     let mut r = rig(true);

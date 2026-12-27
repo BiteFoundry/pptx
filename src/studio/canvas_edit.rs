@@ -3128,6 +3128,9 @@ fn route(app: &mut StudioApp, event: &Event) -> Result<bool> {
             ..
         } => {
             if app.inline_target.is_none() {
+                if let Event::Paste(s) = event {
+                    clipboard::text_pasted(s, false);
+                }
                 return popovers::handle(app, event);
             }
             // Shapes created via the ribbon already have the shared inline editor open.
@@ -3139,7 +3142,11 @@ fn route(app: &mut StudioApp, event: &Event) -> Result<bool> {
             let handled = if let Event::Mouse(m) = event {
                 mouse(app, *m)?
             } else {
-                text_input(app, event)?;
+                let typed = text_input(app, event);
+                if let Event::Paste(s) = event {
+                    clipboard::text_pasted(s, true);
+                }
+                typed?;
                 true
             };
             settle_typing(app);
@@ -3197,7 +3204,10 @@ fn route(app: &mut StudioApp, event: &Event) -> Result<bool> {
         }
     }
     match event {
-        Event::Paste(s) => clipboard::paste_text_box(app, s)?,
+        Event::Paste(s) => {
+            clipboard::paste_text_box(app, s)?;
+            clipboard::cancel_slide_move();
+        }
         Event::Mouse(m) => return mouse(app, *m),
         Event::Key(k)
             if k.modifiers.contains(KeyModifiers::CONTROL) && matches!(k.code, Char('a' | 'A')) =>
@@ -3272,16 +3282,7 @@ fn route(app: &mut StudioApp, event: &Event) -> Result<bool> {
 }
 
 pub fn handle_event(app: &mut StudioApp, event: &Event) -> Option<InputOutcome> {
-    let typing = !matches!(app.ui.edit_mode, EditMode::Normal);
-    let routed = route(app, event);
-    // Terminal text pasted on the canvas or into an open editor ends a pending slide move, like
-    // every paste.
-    if matches!(event, Event::Paste(s) if !s.is_empty())
-        && routed.as_ref().is_ok_and(|done| *done || typing)
-    {
-        clipboard::cancel_slide_move();
-    }
-    match routed {
+    match route(app, event) {
         Ok(false) => return None,
         Err(e) => app.toasts.error(e.to_string()),
         Ok(true) => {}
