@@ -3,7 +3,7 @@ use crate::{
     audit::{plain, resolve_part},
     export::{self, ExportOptions},
     index,
-    ops::{self, bad, PathScope, Result},
+    ops::{self, bad, OpsError, PathScope, Result},
     session::{DeckSession, SaveOptions},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -12,10 +12,10 @@ use bitefoundry_pptx::{
     tables, AddPart, AddedPart, AnimationClass, AnimationNode, AnimationTrigger, BulletSpec,
     ChartDataLabelSpec, ChartEditPayload, ChartGrouping, ChartKind, ChartLegendSpec,
     ChartSeriesData, ColorSpec, CommentAnchor, CropRect, EditOptions, FillSpec, HyperlinkAction,
-    LineEndSpec, LineSpec, MediaInput, MediaKind, PictureEffects, PptxDeck, PptxEdit, RawSet,
-    SectionInfo, ShapeGeom, ShapeKind, ShapeLock, ShapeNode, SlideSize, TableCell, TableData,
-    TableRow, TextAlign, TextAnchor, TextBody, TextParagraph, TextRun, TextStyle, Transform2D,
-    WorkingParts,
+    LineEndSpec, LineSpec, MediaInput, MediaKind, PictureEffects, PptxDeck, PptxEdit, PptxError,
+    RawAction, RawSet, SectionInfo, ShapeGeom, ShapeKind, ShapeLock, ShapeNode, SlideSize,
+    TableCell, TableData, TableRow, TextAlign, TextAnchor, TextBody, TextParagraph, TextRun,
+    TextStyle, Transform2D, WorkingParts,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -1131,6 +1131,41 @@ fn raw_edit(op: &str, a: &Value, batch: &Batch) -> Result<PptxEdit> {
     Ok(PptxEdit::RawSet(raw))
 }
 
+/// The edit, `from` or later, since which the first slide list entry that leads to no slide after
+/// `edits` has been broken. The engine words that failure alike for every such entry, so an edit
+/// put after the batch asks about one: the engine refuses to change the ID of any entry, naming
+/// it, and the relationship of an entry that does lead to a slide.
+fn broken_entry_since(
+    deck: &PptxDeck,
+    edits: &[PptxEdit],
+    opts: &EditOptions,
+    from: usize,
+) -> Option<usize> {
+    let ask = |count: usize, entry: &str, attr: &str| {
+        let xpath = format!("/p:presentation/p:sldIdLst/p:sldId[{entry}]");
+        let mut raw = RawSet::new(deck.main_part(), &xpath, RawAction::SetAttr);
+        raw.attr_name = Some(attr.into());
+        raw.attr_value = Some("?".into());
+        let mut asked = edits[..count].to_vec();
+        asked.push(PptxEdit::RawSet(raw));
+        deck.apply_edits(&asked, opts).err()
+    };
+    let all = edits.len();
+    let leads = |n: &usize| {
+        let refused = ask(all, &n.to_string(), "r:id");
+        matches!(refused, Some(PptxError::Unsupported(_)))
+    };
+    let first = (1..).find(|n| !leads(n))?;
+    let Some(PptxError::Unsupported(why)) = ask(all, &first.to_string(), "id") else {
+        return None;
+    };
+    let id = why.split_once("detach slide ")?.1.split(';').next()?;
+    let entry = format!("@id='{id}'");
+    let broken = |n: &usize| matches!(ask(*n, &entry, "r:id"), Some(PptxError::NotFound(_)));
+    let since = (from + 1..=all).rev().take_while(broken).last()?;
+    Some(since - 1)
+}
+
 /// Applies `batch` as one engine batch, which is what ties `attr_value_from_op` to its part.
 /// It replaces the shorter batch `applied` says is the latest step of `session`. On failure
 /// `failed` gets the index of the op.
@@ -1162,6 +1197,9 @@ fn run_batch(
             Err(e) if e.to_string() == message => last = n - 1,
             Err(_) => {}
         }
+    }
+    if matches!(error, OpsError::NotFound(_)) {
+        last = broken_entry_since(session.deck(), &edits, opts, last).unwrap_or(last);
     }
     *failed = Some(batch[last].0);
     if let PptxEdit::RawSet(RawSet {

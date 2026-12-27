@@ -550,6 +550,10 @@ async fn assert_no_macros(root: &Path, path: &str) {
     let deck = PptxDeck::open(root.join(path)).unwrap();
     let names = deck.package().entry_names();
     assert!(!names.iter().any(|n| n.contains("vba")), "{names:?}");
+    for rels in names.iter().filter(|n| n.ends_with(".rels")) {
+        let xml = deck.package().read_part_xml_utf8(rels).unwrap();
+        assert!(!xml.contains("vba"), "{rels}: {xml}");
+    }
     let types = deck.package().read_part_xml_utf8("[Content_Types].xml");
     let types = types.unwrap();
     assert!(
@@ -607,7 +611,20 @@ async fn stripping_macros_leaves_none_that_raw_ops_unlinked() {
     let on_slide = json!({"op":"add_part","params":{"parent_part":SLIDE,"part_path":"ppt/vba2.bin",
         "content_type":"application/vnd.ms-office.vbaProject","rel_type":REL_VBA_PROJECT,
         "bytes_base64":"AQID"}});
+    let slide_link = |kind: &str, target: &str| {
+        let rel = format!(r#"<Relationship Id="rId70" Type="{kind}" Target="../{target}"/>"#);
+        append(SLIDE_RELS, "/rel:Relationships", &rel)
+    };
+    let as_image = |part: &str| {
+        let added = format!("//rel:Relationship[@Target='{part}']");
+        retype(SLIDE_RELS, &added, "Type", &image)
+    };
     for ops in [
+        json!([on_slide, as_image("../vba2.bin")]),
+        json!([slide_link(REL_VBA_PROJECT, "vbaProject.bin")]),
+        json!([slide_link(&image, "vbaProject.bin")]),
+        json!([slide_link(data_rel, "vbaData.xml")]),
+        json!([slide_link(&image, "vbaData.xml"), unlink]),
         json!([unlink]),
         json!([unlink_data]),
         json!([unlink_data, unlink, hidden(true)]),
@@ -626,6 +643,85 @@ async fn stripping_macros_leaves_none_that_raw_ops_unlinked() {
             assert_no_macros(root, out).await;
             let _ = fs::remove_file(root.join("out.pptx"));
             fs::write(root.join("macro.pptm"), &macros).unwrap();
+        }
+    }
+}
+
+/// Another .bin part keeps its own type when the macro default for .bin goes.
+#[tokio::test]
+async fn stripping_macros_keeps_an_ole_part_and_drops_the_macro_default() {
+    let d = blank_dir();
+    let root = d.path();
+    let macros = macro_deck(false);
+    fs::write(root.join("macro.pptm"), &macros).unwrap();
+    let ole_type = "application/vnd.openxmlformats-officedocument.oleObject";
+    let ole_part = "ppt/embeddings/oleObject1.bin";
+    let ole = json!({"op":"add_part","params":{"parent_part":SLIDE,"part_path":ole_part,
+        "content_type":ole_type,"rel_type":format!("{REL}/oleObject"),"bytes_base64":"BAUG"}});
+    let unlink = json!({"op":"raw_set","params":{"part_path":"ppt/_rels/presentation.xml.rels",
+        "xpath":"//rel:Relationship[@Target='vbaProject.bin']","action":"remove"}});
+    for ops in [json!([ole]), json!([ole, unlink])] {
+        for extra in [
+            json!({"strip_macros":true,"output_path":"out.pptx"}),
+            json!({"strip_macros":true}),
+        ] {
+            let result = edit_both(root, "macro.pptm", ops.clone(), extra.clone()).await;
+            assert_ne!(result["isError"], true, "{result}");
+            let added = result["structuredContent"]["added_parts"].as_array();
+            assert_eq!(added.unwrap().len(), 1, "{result}");
+            let out = extra["output_path"].as_str().unwrap_or("macro.pptm");
+            assert_no_macros(root, out).await;
+            let deck = PptxDeck::open(root.join(out)).unwrap();
+            assert_eq!(deck.package().read_part(ole_part).unwrap(), [4, 5, 6]);
+            let kind = WorkingParts::new(deck.package()).content_type(ole_part);
+            assert_eq!(kind.unwrap(), Some((ole_type.into(), true)));
+            let _ = fs::remove_file(root.join("out.pptx"));
+            fs::write(root.join("macro.pptm"), &macros).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_added_macro_part_is_stripped_whatever_links_to_it() {
+    let d = blank_dir();
+    let root = d.path();
+    let blank = fs::read(root.join("a.pptx")).unwrap();
+    let image = format!("{REL}/image");
+    for (parent, rels, target, from_slide) in [
+        (
+            MAIN,
+            "ppt/_rels/presentation.xml.rels",
+            "vbaProject.bin",
+            "../vbaProject.bin",
+        ),
+        (
+            SLIDE,
+            SLIDE_RELS,
+            "../vbaProject.bin",
+            "/ppt/vbaProject.bin",
+        ),
+    ] {
+        let project = json!({"op":"add_part","params":{"parent_part":parent,
+            "part_path":"ppt/vbaProject.bin","content_type":"application/vnd.ms-office.vbaProject",
+            "rel_type":REL_VBA_PROJECT,"bytes_base64":"AQID"}});
+        let retype = json!({"op":"raw_set","params":{"part_path":rels,"action":"set_attr",
+            "xpath":format!("//rel:Relationship[@Target='{target}']"),
+            "attr_name":"Type","attr_value":image}});
+        let rel = format!(r#"<Relationship Id="rId70" Type="{image}" Target="{from_slide}"/>"#);
+        let second = append(SLIDE_RELS, "/rel:Relationships", &rel);
+        for ops in [json!([project, retype]), json!([project, second])] {
+            for extra in [
+                json!({"strip_macros":true,"output_path":"out.pptx"}),
+                json!({"strip_macros":true}),
+            ] {
+                let result = edit_both(root, "a.pptx", ops.clone(), extra.clone()).await;
+                let content = &result["structuredContent"];
+                assert_eq!(content, &json!({"saved":true,"slide_count":1}), "{result}");
+                let out = extra["output_path"].as_str().unwrap_or("a.pptx");
+                assert_no_macros(root, out).await;
+                let _ = fs::remove_file(root.join("out.pptx"));
+                fs::write(root.join("a.pptx"), &blank).unwrap();
+            }
         }
     }
 }
@@ -693,6 +789,24 @@ async fn a_repaired_step_is_not_blamed_for_a_later_failure() {
     let missing = append(SLIDE, "//a:nothing", PIC);
     assert_eq!(blamed(json!([ops[0], ops[1], missing])).await, 2);
     assert_eq!(blamed(json!([missing, ops[0]])).await, 0);
+    // Several entries wait for their slide at once: the first that never gets one is to blame.
+    let mut other = ops[0].clone();
+    other["params"]["part_path"] = json!("ppt/slides/slide8.xml");
+    let bind = &ops[2];
+    let (first, second, third) = (list(900), list(901), list(902));
+    let after = json!({"op":"raw_set","params":{"part_path":MAIN,"xpath":"//p:sldId[@id='900']",
+        "action":"insert_after","xml_fragment":r#"<p:sldId id="901"/>"#}});
+    for (rest, at) in [
+        (json!([first, second, bind]), 3),
+        (json!([first, second, third, bind]), 3),
+        (json!([first, hidden_raw(), second, bind]), 4),
+        (json!([first, after, bind]), 3),
+        (json!([second, first, bind]), 2),
+    ] {
+        let mut ops = vec![ops[0].clone(), other.clone()];
+        ops.extend(rest.as_array().unwrap().clone());
+        assert_eq!(blamed(json!(ops)).await, at, "{rest}");
+    }
 }
 
 #[tokio::test]
