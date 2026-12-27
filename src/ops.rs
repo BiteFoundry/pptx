@@ -210,6 +210,9 @@ pub fn raw(scope: &PathScope, path: &str, a: &Value, max: usize) -> Result<Value
         number("offset"),
         a["part_path"].as_str().unwrap_or_default(),
     );
+    if number("limit") == Some(0) {
+        return Err(bad("limit must be at least 1"));
+    }
     let raw = (session.deck()).raw_xml(part, a["xpath"].as_str(), offset, number("limit"))?;
     let chars: Vec<char> = raw.xml.chars().collect();
     let page = |n: usize| {
