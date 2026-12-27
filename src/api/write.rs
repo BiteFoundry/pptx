@@ -1,6 +1,6 @@
 use super::Extras;
 use crate::{
-    audit::plain,
+    audit::{plain, resolve_part},
     export::{self, ExportOptions},
     index,
     ops::{self, bad, PathScope, Result},
@@ -9,12 +9,13 @@ use crate::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bitefoundry_pptx::{
     media::{mime_for, sniff_image, sniff_media},
-    tables, AddPart, AnimationClass, AnimationNode, AnimationTrigger, BulletSpec,
+    tables, AddPart, AddedPart, AnimationClass, AnimationNode, AnimationTrigger, BulletSpec,
     ChartDataLabelSpec, ChartEditPayload, ChartGrouping, ChartKind, ChartLegendSpec,
     ChartSeriesData, ColorSpec, CommentAnchor, CropRect, EditOptions, FillSpec, HyperlinkAction,
     LineEndSpec, LineSpec, MediaInput, MediaKind, PictureEffects, PptxDeck, PptxEdit, RawSet,
     SectionInfo, ShapeGeom, ShapeKind, ShapeLock, ShapeNode, SlideSize, TableCell, TableData,
     TableRow, TextAlign, TextAnchor, TextBody, TextParagraph, TextRun, TextStyle, Transform2D,
+    WorkingParts,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -1151,13 +1152,17 @@ fn run_batch(
         }
         Err(e) => e,
     };
-    // The engine does not tell the edit: it ends the shortest batch that fails the same way.
+    // The engine does not tell the edit. A later edit may repair what an earlier one broke, so it
+    // is the first to fail this way after the longest batch that passes.
     let message = error.to_string();
-    let same = |n: &usize| {
-        let result = session.deck().apply_edits(&edits[..*n], opts);
-        result.is_err_and(|e| e.to_string() == message)
-    };
-    let last = (1..edits.len()).find(same).unwrap_or(edits.len()) - 1;
+    let mut last = edits.len() - 1;
+    for n in (1..edits.len()).rev() {
+        match session.deck().apply_edits(&edits[..n], opts) {
+            Ok(_) => break,
+            Err(e) if e.to_string() == message => last = n - 1,
+            Err(_) => {}
+        }
+    }
     *failed = Some(batch[last].0);
     if let PptxEdit::RawSet(RawSet {
         attr_value_from_op: Some(from),
@@ -1361,24 +1366,10 @@ pub fn run(
     }
     extras.failed = None;
     let added = if applied {
-        session.last_added_parts()
+        session.last_added_parts().to_vec()
     } else {
-        &[]
+        Vec::new()
     };
-    let added: Vec<Value> = (added.iter())
-        .map(|part| {
-            let adds = |e: &PptxEdit| match e {
-                PptxEdit::AddPart(a) => {
-                    let path = a.part_path.trim_start_matches('/');
-                    path.eq_ignore_ascii_case(&part.part_path)
-                }
-                _ => false,
-            };
-            let op = batch.iter().rev().find(|(_, e)| adds(e)).map(|(i, _)| i);
-            json!({"op_index":op,"parent_part":part.parent_part,"part_path":part.part_path,
-                "r_id":part.rel_id})
-        })
-        .collect();
     let target = a["output_path"]
         .as_str()
         .unwrap_or(a["path"].as_str().unwrap());
@@ -1397,9 +1388,33 @@ pub fn run(
             ..Default::default()
         },
     )?;
+    // Saving may have stripped macro parts.
+    let kept = |part: &AddedPart| -> Result<bool> {
+        let saved = WorkingParts::new(session.deck().package());
+        let rels = saved.read_rels(&part.parent_part)?;
+        let mut targets = (rels.iter().filter(|r| r.id == part.rel_id))
+            .map(|r| resolve_part(&part.parent_part, &r.target));
+        Ok(saved.has_part(&part.part_path)
+            && targets.any(|t| t.eq_ignore_ascii_case(&part.part_path)))
+    };
+    let mut added_parts = Vec::new();
+    for part in &added {
+        let adds = |e: &PptxEdit| match e {
+            PptxEdit::AddPart(a) => {
+                let path = a.part_path.trim_start_matches('/');
+                path.eq_ignore_ascii_case(&part.part_path)
+            }
+            _ => false,
+        };
+        if kept(part)? {
+            let op = batch.iter().rev().find(|(_, e)| adds(e)).map(|(i, _)| i);
+            added_parts.push(json!({"op_index":op,"parent_part":part.parent_part,
+                "part_path":part.part_path,"r_id":part.rel_id}));
+        }
+    }
     let mut out = json!({"saved":true,"slide_count":session.deck().slides().len()});
-    if !added.is_empty() {
-        out["added_parts"] = json!(added);
+    if !added_parts.is_empty() {
+        out["added_parts"] = json!(added_parts);
     }
     Ok(out)
 }

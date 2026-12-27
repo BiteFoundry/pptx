@@ -1,6 +1,8 @@
+use crate::audit::resolve_part;
 use crate::ops::{OpsError, Result};
 use bitefoundry_pptx::{
-    AddedPart, EditOptions, EditReplay, PackagePatch, PptxDeck, PptxEdit, PptxError,
+    xml_util::REL_VBA_PROJECT, AddedPart, EditOptions, EditReplay, PackagePatch, PptxDeck,
+    PptxEdit, PptxError, WorkingParts,
 };
 use bitefoundry_runtime::{write_atomic_no_follow, FileStamp};
 use same_file::Handle;
@@ -82,6 +84,65 @@ fn stream_matches(mut reader: impl Read, expected: &[u8]) -> io::Result<bool> {
         }
         offset += n;
     }
+}
+
+/// `deck` with every macro part that raw edits unlinked tied to the main part again, and to nothing
+/// else: the engine strips the macros it finds from there. `base` is the deck before the edits.
+/// `None` when no macro part is left.
+fn relink_macros(
+    base: &PptxDeck,
+    deck: &PptxDeck,
+    strip_signatures: bool,
+) -> Result<Option<PptxDeck>> {
+    let strip = EditOptions {
+        strip_signatures: true,
+        strip_macros: true,
+        force_unprotect: true,
+    };
+    let known = base.apply_edits(&[], &strip)?.0.removed;
+    let is_vba = |kind: &str| kind.to_ascii_lowercase().contains("vba");
+    let mut w = WorkingParts::new(deck.package());
+    let names = w.part_names();
+    let mut links = Vec::new();
+    for source in names.iter().map(String::as_str).chain([""]) {
+        for rel in w.read_rels(source)?.iter().filter(|r| !r.is_external()) {
+            let name = rel.rel_type.rsplit('/').next().unwrap_or_default();
+            let part = resolve_part(source, &rel.target);
+            links.push((source, rel.id.clone(), part, is_vba(name)));
+        }
+    }
+    let typed = is_vba(&w.read_utf8("[Content_Types].xml")?);
+    let mut macros = Vec::new();
+    for name in names.iter().filter(|n| !n.ends_with(".rels")) {
+        let mut to = (links.iter()).filter(|l| l.2.eq_ignore_ascii_case(name));
+        // A default type for .bin also covers parts that are no macros: those have a link.
+        if known.iter().any(|k| k.eq_ignore_ascii_case(name))
+            || to.clone().any(|l| l.3)
+            || (typed
+                && to.next().is_none()
+                && w.content_type(name)?.is_some_and(|(kind, _)| is_vba(&kind)))
+        {
+            macros.push(name);
+        }
+    }
+    if macros.is_empty() {
+        return Ok(None);
+    }
+    for (source, id, part, _) in &links {
+        if macros.iter().any(|m| m.eq_ignore_ascii_case(part)) {
+            w.remove_rel(source, id)?;
+        }
+    }
+    for part in macros {
+        w.ensure_rel(
+            deck.main_part(),
+            REL_VBA_PROJECT,
+            &format!("/{part}"),
+            false,
+        )?;
+    }
+    let (patch, _) = w.into_patch_and_replay(strip_signatures)?;
+    Ok(Some(deck.apply_patch_in_memory(&patch)?))
 }
 
 impl DeckSession {
@@ -345,13 +406,21 @@ impl DeckSession {
             strip_macros: opts.strip_macros || (pptx && macro_source),
             ..Default::default()
         };
-        let (patch, replay) = self.deck.apply_edits(&[], &options)?;
+        let relinked = if options.strip_macros {
+            let package = self.deck.package();
+            let base = PptxDeck::from_bytes(package.source_bytes().to_vec(), package.config())?;
+            relink_macros(&base, &self.deck, options.strip_signatures)?
+        } else {
+            None
+        };
+        let deck = relinked.as_ref().unwrap_or(&self.deck);
+        let (patch, replay) = deck.apply_edits(&[], &options)?;
         let content_changed = !replay.deltas.is_empty();
         // In-memory edits are written as a compact archive the deck then reopens,
         // so its base bytes match the file again and the overlay is released.
-        let package = self.deck.package();
+        let package = deck.package();
         let rebased = if content_changed {
-            Some(self.deck.save_patched_to_bytes(&patch)?)
+            Some(deck.save_patched_to_bytes(&patch)?)
         } else if package.has_overlay() {
             Some(package.to_zip_bytes().map_err(PptxError::from)?)
         } else {
@@ -405,7 +474,7 @@ impl DeckSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bitefoundry_pptx::{PartDelta, WorkingParts};
+    use bitefoundry_pptx::PartDelta;
     use std::io::Cursor;
 
     /// Reads at most `step` bytes per call and is interrupted once first.

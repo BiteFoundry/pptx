@@ -136,7 +136,7 @@ fn drawn_token(s: &ShapeNode) -> bool {
 }
 
 /// The part a relationship target names, relative to its source part.
-fn resolve_part(source: &str, target: &str) -> String {
+pub(crate) fn resolve_part(source: &str, target: &str) -> String {
     let mut parts: Vec<&str> = if target.starts_with('/') {
         vec![]
     } else {

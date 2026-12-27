@@ -91,6 +91,25 @@ async fn edit_with(root: &Path, path: &str, ops: Value, extra: Value) -> Value {
     reply["result"].clone()
 }
 
+/// Edits `path` over HTTP and stdio from the same start: the same reply and the same file.
+async fn edit_both(root: &Path, path: &str, ops: Value, extra: Value) -> Value {
+    let out = root.join(extra["output_path"].as_str().unwrap_or(path));
+    let before = fs::read(root.join(path)).unwrap();
+    let mut args = json!({"path":path,"ops":ops});
+    args.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    let msg = tool("pptx_edit", args);
+    let reply = http(&app(root, false), &msg).await;
+    let written = fs::read(&out).ok();
+    let _ = fs::remove_file(&out);
+    fs::write(root.join(path), before).unwrap();
+    assert_eq!(stdio(root, false, &msg).trim_end(), reply.trim_end());
+    assert!(fs::read(&out).ok() == written);
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    reply["result"].clone()
+}
+
 async fn saved(root: &Path, ops: Value) -> Value {
     let result = edit_with(root, "a.pptx", ops, json!({})).await;
     assert_ne!(result["isError"], true, "{result}");
@@ -123,6 +142,12 @@ fn append(part: &str, xpath: &str, xml: &str) -> Value {
 fn embed(from: usize) -> Value {
     json!({"op":"raw_set","params":{"part_path":SLIDE,"xpath":"//p:pic[1]/p:blipFill/a:blip",
         "action":"set_attr","attr_name":"r:embed","attr_value_from_op":from}})
+}
+
+/// A raw op that breaks nothing.
+fn hidden_raw() -> Value {
+    json!({"op":"raw_set","params":{"part_path":SLIDE,"xpath":"/p:sld","action":"set_attr",
+        "attr_name":"show","attr_value":"0"}})
 }
 
 fn hidden(on: bool) -> Value {
@@ -267,6 +292,25 @@ async fn the_help_example_puts_its_png_on_a_blank_deck() {
             json!([{"op_index":0,"parent_part":SLIDE,"part_path":part_path,"r_id":"rId2"}])
         );
         assert_eq!(part(root, part_path).unwrap(), bytes);
+        // A picture that is there already keeps its image.
+        fs::write(
+            root.join("a.pptx"),
+            blank::blank_presentation_bytes().unwrap(),
+        )
+        .unwrap();
+        saved(
+            root,
+            json!([
+                add("ppt/media/raw.png", PNG),
+                append(SLIDE, TREE, PIC),
+                embed(0)
+            ]),
+        )
+        .await;
+        saved(root, spec["full_request_example"]["ops"].clone()).await;
+        let slide = String::from_utf8(part(root, SLIDE).unwrap()).unwrap();
+        let images: Vec<_> = slide.split("r:embed=\"").skip(1).map(|s| &s[..4]).collect();
+        assert_eq!(images, ["rId2", "rId3"]);
     }
 }
 
@@ -499,6 +543,178 @@ async fn raw_ops_keep_signature_macro_slide_and_root_rules() {
     let mut ops = picture().as_array().unwrap().clone();
     ops.push(json!({"op":"slide","action":"delete","params":{"slide_id":256}}));
     refused(root, json!(ops), 3, "confirm: true").await;
+}
+
+/// No macro part, type or relationship is left in `path`, which is a valid presentation.
+async fn assert_no_macros(root: &Path, path: &str) {
+    let deck = PptxDeck::open(root.join(path)).unwrap();
+    let names = deck.package().entry_names();
+    assert!(!names.iter().any(|n| n.contains("vba")), "{names:?}");
+    let types = deck.package().read_part_xml_utf8("[Content_Types].xml");
+    let types = types.unwrap();
+    assert!(
+        !types.contains("vba") && !types.contains("macro"),
+        "{types}"
+    );
+    assert!(types.contains(blank::PPTX_CT));
+    let report = inspect(root, json!({"op":"validate","path":path})).await;
+    assert_eq!(report, json!({"valid":true,"errors":[]}));
+}
+
+#[tokio::test]
+async fn stripping_macros_leaves_none_that_raw_ops_unlinked() {
+    let d = blank_dir();
+    let root = d.path();
+    // The project has data of its own, as Office writes it.
+    let deck = PptxDeck::from_bytes(macro_deck(false), Default::default()).unwrap();
+    let mut w = WorkingParts::new(deck.package());
+    let data_rel = "http://schemas.microsoft.com/office/2006/relationships/pptVbaData";
+    w.ensure_rel("ppt/vbaProject.bin", data_rel, "vbaData.xml", false)
+        .unwrap();
+    w.ensure_ct_override("ppt/vbaData.xml", "application/vnd.ms-office.vbaData+xml")
+        .unwrap();
+    w.stage("ppt/vbaData.xml", "<vba/>");
+    let (patch, _) = w.into_patch_and_replay(false).unwrap();
+    let macros = deck.save_patched_to_bytes(&patch).unwrap();
+    fs::write(root.join("macro.pptm"), &macros).unwrap();
+
+    let raw = |part: &str, xpath: &str, more: Value| {
+        let mut params = json!({"part_path":part,"xpath":xpath});
+        let params_map = params.as_object_mut().unwrap();
+        params_map.extend(more.as_object().unwrap().clone());
+        json!({"op":"raw_set","params":params})
+    };
+    let main_rels = "ppt/_rels/presentation.xml.rels";
+    let project = "//rel:Relationship[@Target='vbaProject.bin']";
+    let remove = json!({"action":"remove"});
+    let unlink = raw(main_rels, project, remove.clone());
+    let unlink_data = raw(
+        "ppt/_rels/vbaProject.bin.rels",
+        "//rel:Relationship",
+        remove,
+    );
+    let retype = |part: &str, xpath: &str, name: &str, value: &str| {
+        raw(
+            part,
+            xpath,
+            json!({"action":"set_attr","attr_name":name,"attr_value":value}),
+        )
+    };
+    let image = format!("{REL}/image");
+    let bin = "//ct:Default[@Extension='bin']";
+    let octets = "application/octet-stream";
+    let untyped = retype("[Content_Types].xml", bin, "ContentType", octets);
+    let on_slide = json!({"op":"add_part","params":{"parent_part":SLIDE,"part_path":"ppt/vba2.bin",
+        "content_type":"application/vnd.ms-office.vbaProject","rel_type":REL_VBA_PROJECT,
+        "bytes_base64":"AQID"}});
+    for ops in [
+        json!([unlink]),
+        json!([unlink_data]),
+        json!([unlink_data, unlink, hidden(true)]),
+        json!([untyped, unlink]),
+        json!([retype(main_rels, project, "Type", &image)]),
+        json!([on_slide]),
+    ] {
+        for extra in [
+            json!({"strip_macros":true,"output_path":"out.pptx"}),
+            json!({"strip_macros":true}),
+        ] {
+            let result = edit_both(root, "macro.pptm", ops.clone(), extra.clone()).await;
+            assert_ne!(result["isError"], true, "{result}");
+            assert_eq!(result["structuredContent"]["added_parts"], Value::Null);
+            let out = extra["output_path"].as_str().unwrap_or("macro.pptm");
+            assert_no_macros(root, out).await;
+            let _ = fs::remove_file(root.join("out.pptx"));
+            fs::write(root.join("macro.pptm"), &macros).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn added_parts_leaves_out_what_saving_stripped() {
+    let d = blank_dir();
+    let root = d.path();
+    let project = json!({"op":"add_part","params":{"parent_part":MAIN,"part_path":"ppt/vbaProject.bin",
+        "content_type":"application/vnd.ms-office.vbaProject","rel_type":REL_VBA_PROJECT,
+        "bytes_base64":"AQID"}});
+    let extra = json!({"allow_macro_loss":true});
+    let result = edit_both(root, "a.pptx", json!([project]), extra.clone()).await;
+    let content = &result["structuredContent"];
+    assert_eq!(content, &json!({"saved":true,"slide_count":1}));
+    assert_no_macros(root, "a.pptx").await;
+    // A part next to it stays listed, and a macro part a .pptm keeps is listed too.
+    let ops = json!([project, add("ppt/media/raw.png", PNG)]);
+    for (extra, indexes) in [
+        (extra, json!([1])),
+        (json!({"output_path":"out.pptm"}), json!([0, 1])),
+    ] {
+        let result = edit_both(root, "a.pptx", ops.clone(), extra).await;
+        let added = result["structuredContent"]["added_parts"].as_array();
+        let listed: Vec<_> = (added.unwrap().iter())
+            .map(|p| p["op_index"].clone())
+            .collect();
+        assert_eq!(json!(listed), indexes, "{result}");
+        fs::write(
+            root.join("a.pptx"),
+            blank::blank_presentation_bytes().unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_repaired_step_is_not_blamed_for_a_later_failure() {
+    let d = blank_dir();
+    let root = d.path();
+    let slide = STANDARD.encode(part(root, SLIDE).unwrap());
+    let list = |id: u32| {
+        let entry = format!(r#"<p:sldId id="{id}"/>"#);
+        append(MAIN, "/p:presentation/p:sldIdLst", &entry)
+    };
+    let ops = json!([
+        {"op":"add_part","params":{"parent_part":MAIN,"part_path":"ppt/slides/slide7.xml",
+            "content_type":"application/vnd.openxmlformats-officedocument.presentationml.slide+xml",
+            "rel_type":format!("{REL}/slide"),"bytes_base64":slide}},
+        list(900),
+        {"op":"raw_set","params":{"part_path":MAIN,"xpath":"//p:sldId[@id='900']",
+            "action":"set_attr","attr_name":"r:id","attr_value_from_op":0}},
+        list(901)
+    ]);
+    let before = fs::read(root.join("a.pptx")).unwrap();
+    let blamed = |ops: Value| async {
+        let result = edit_both(root, "a.pptx", ops, json!({})).await;
+        assert_eq!(result["isError"], true, "{result}");
+        assert_eq!(fs::read(root.join("a.pptx")).unwrap(), before);
+        result["structuredContent"]["error"]["op_index"].clone()
+    };
+    assert_eq!(blamed(ops.clone()).await, 3);
+    // Never repaired: the step that broke it, unless a later one fails for a reason of its own.
+    assert_eq!(blamed(json!([ops[0], ops[1], hidden_raw()])).await, 1);
+    let missing = append(SLIDE, "//a:nothing", PIC);
+    assert_eq!(blamed(json!([ops[0], ops[1], missing])).await, 2);
+    assert_eq!(blamed(json!([missing, ops[0]])).await, 0);
+}
+
+#[tokio::test]
+async fn raw_refuses_a_page_of_no_characters() {
+    let d = blank_dir();
+    let root = d.path();
+    let args = |limit: u32| {
+        let params = json!({"part_path":MAIN,"offset":13,"limit":limit});
+        tool(
+            "pptx_inspect",
+            json!({"op":"raw","path":"a.pptx","params":params}),
+        )
+    };
+    let reply = both(root, false, args(0)).await;
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(reply.to_string().contains("limit"), "{reply}");
+    let page = both(root, false, args(1)).await;
+    assert_eq!(page["result"]["structuredContent"]["next_offset"], 14);
+    let scope = PathScope::new(Some(root)).unwrap();
+    let params = json!({"part_path":MAIN,"limit":0});
+    let error = pptx_cli::ops::raw(&scope, "a.pptx", &params, 1000).unwrap_err();
+    assert!(error.to_string().contains("limit must be at least 1"));
 }
 
 #[tokio::test]

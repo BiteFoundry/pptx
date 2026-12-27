@@ -184,6 +184,7 @@ fn params(op: &str, action: &str, fields: &'static str) -> (Value, Value) {
     let mut schema = object(fields().map(|f| f.trim_end_matches('+')), actions);
     let needs = |key: &str| json!({"required":[key]});
     match (op, action) {
+        ("raw", _) => schema["properties"]["limit"]["minimum"] = json!(1),
         ("sanitize", _) => schema["properties"]["confirm"]["const"] = json!(true),
         ("import_markdown", _) => {
             schema["oneOf"] = json!([needs("markdown"), needs("markdown_path")])
@@ -213,13 +214,13 @@ fn params(op: &str, action: &str, fields: &'static str) -> (Value, Value) {
 /// Puts a 1x1 PNG on the first slide: the picture gets the relationship ID of the added part.
 fn raw_example() -> Value {
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
-    const PIC: &str = r#"<p:pic><p:nvPicPr><p:cNvPr id="90" name="Logo"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="914400" y="914400"/><a:ext cx="914400" cy="914400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>"#;
+    const PIC: &str = r#"<p:pic><p:nvPicPr><p:cNvPr id="90" name="Logo"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="new"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="914400" y="914400"/><a:ext cx="914400" cy="914400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>"#;
     const SLIDE: &str = "ppt/slides/slide1.xml";
     json!([
         {"op":"add_part","params":{"parent_part":SLIDE,"part_path":"ppt/media/image9.png","content_type":"image/png",
             "rel_type":"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image","bytes_base64":PNG}},
         {"op":"raw_set","params":{"part_path":SLIDE,"xpath":"/p:sld/p:cSld/p:spTree","action":"append","xml_fragment":PIC}},
-        {"op":"raw_set","params":{"part_path":SLIDE,"xpath":"//p:pic[1]/p:blipFill/a:blip","action":"set_attr",
+        {"op":"raw_set","params":{"part_path":SLIDE,"xpath":"//a:blip[@r:embed='new']","action":"set_attr",
             "attr_name":"r:embed","attr_value_from_op":0}}
     ])
 }
