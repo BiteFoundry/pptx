@@ -1,5 +1,6 @@
 //! Display list in points (top left origin, Y down). Rectangles are [x, y, width, height].
 use super::{
+    fonts::{MissingGlyphs, NO_FONTS},
     geom_paths::{self as geom, PathCmd, PathFillMode},
     text_layout::TextBoxMeasure,
     ImageEffects, ImageTile, Reflection,
@@ -203,6 +204,8 @@ pub struct SlideScene {
     pub shape_op_ranges: HashMap<u32, Range<usize>>,
     /// Shapes with `p:cNvPr/@hidden`: no ops, an empty op range and no hit bounds.
     pub hidden_shapes: BTreeSet<u32>,
+    /// Text of the final layout that is drawn as empty boxes.
+    pub missing_glyphs: MissingGlyphs,
 }
 
 pub(super) fn pt(v: i64) -> f32 {
@@ -364,7 +367,7 @@ impl SlideScene {
                 .shape_op_ranges
                 .insert(shape.id, start..b.scene.ops.len());
         }
-        Ok(b.scene)
+        b.finish()
     }
 
     /// Rebuild the ops of top-level `shape` in place, as a full build would draw it
@@ -419,7 +422,7 @@ impl SlideScene {
             is_master_decor,
         };
         b.shape(shape, Affine2D::identity(), &inherit.part_path);
-        let new = b.scene;
+        let new = b.finish()?;
         if !new.links.is_empty() || new.hit_bounds.len() != 1 || !new.table_cells.is_empty() {
             return Ok(false);
         }
@@ -445,6 +448,7 @@ impl SlideScene {
         };
         let at = self.overflows.iter().take_while(|o| z(o) < Some(i)).count();
         self.overflows.splice(at..at, new.overflows);
+        self.missing_glyphs.merge(&new.missing_glyphs);
         Ok(true)
     }
 
@@ -498,7 +502,7 @@ impl SlideScene {
                 .shape_op_ranges
                 .insert(shape.id, start..b.scene.ops.len());
         }
-        Ok(b.scene)
+        b.finish()
     }
 }
 
@@ -633,6 +637,14 @@ pub(super) struct Builder<'a> {
 }
 
 impl Builder<'_> {
+    /// The scene, unless it had text and there is no font to draw it with.
+    fn finish(self) -> Result<SlideScene> {
+        if self.scene.missing_glyphs.no_fonts {
+            return Err(PptxError::Unsupported(NO_FONTS.into()));
+        }
+        Ok(self.scene)
+    }
+
     pub(super) fn color(&self, spec: &ColorSpec) -> Option<Color> {
         self.inherit
             .theme

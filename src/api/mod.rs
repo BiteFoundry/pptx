@@ -2,8 +2,11 @@ mod read;
 pub mod schemas;
 mod write;
 
+pub(crate) use read::preview_images;
+
 use crate::ops::{bad, PathScope, Result};
 use bitefoundry_mcp::{McpToolDef, ToolCallOutput};
+use bitefoundry_media::contact_sheet::GridCols;
 use serde_json::Value;
 use std::sync::LazyLock;
 
@@ -16,20 +19,42 @@ pub(crate) fn parse_field(schema: &Value, key: &str, raw: &str) -> Result<Value>
     }
 }
 
+/// What a call asks for and leaves behind beyond the arguments and JSON all transports share.
+#[derive(Default)]
+pub(crate) struct Extras {
+    /// The 0-based index of the edit that failed. Errors from opening or saving the deck leave
+    /// it `None`.
+    pub failed: Option<usize>,
+    /// Export PNG slides as one contact sheet.
+    pub grid: Option<GridCols>,
+    /// Keep the exported PNGs in `images`.
+    pub inline_image: bool,
+    pub images: Vec<Vec<u8>>,
+}
+
+/// `grid`: `"auto"` or a number of columns.
+pub(crate) fn grid(v: &Value) -> Result<GridCols> {
+    match v.as_u64() {
+        Some(cols) => GridCols::from_usize(cols as usize).map_err(bad),
+        None if v == "auto" => Ok(GridCols::Auto),
+        None => Err(bad(
+            "grid must be \"auto\" or a whole number of columns, 1 or more",
+        )),
+    }
+}
+
 const MIN_WRITE_RESPONSE_CHARS: usize = r#"{"ok":true,"truncated":true}"#.len();
 
 pub fn execute(scope: &PathScope, name: &str, a: &Value, max: usize) -> Result<ToolCallOutput> {
-    execute_tracked(scope, name, a, max, &mut None)
+    execute_with(scope, name, a, max, &mut Extras::default())
 }
 
-/// [`execute`], leaving the 0-based index of the edit that failed in `failed`. Errors from
-/// opening or saving the deck leave it `None`.
-pub(crate) fn execute_tracked(
+pub(crate) fn execute_with(
     scope: &PathScope,
     name: &str,
     a: &Value,
     max: usize,
-    failed: &mut Option<usize>,
+    extras: &mut Extras,
 ) -> Result<ToolCallOutput> {
     let i = schemas::SPECS
         .iter()
@@ -50,7 +75,7 @@ pub(crate) fn execute_tracked(
         )));
     }
     let value = if write {
-        write::run(scope, &path, name, a, failed)?
+        write::run(scope, &path, name, a, extras)?
     } else {
         read::run(&path, name, a, max)?
     };
@@ -62,8 +87,14 @@ pub(crate) fn execute_tracked(
         if inline_markdown {
             return Err(bad(MARKDOWN_LIMIT));
         }
-        return ToolCallOutput::json_structured(&serde_json::json!({"ok":true,"truncated":true}))
-            .map_err(bad);
+        let mut cut = serde_json::json!({"ok":true,"truncated":true});
+        if let Some(warnings) = value.get("warnings") {
+            cut["warnings"] = warnings.clone();
+            if cut.to_string().chars().count() > max {
+                cut.as_object_mut().unwrap().remove("warnings");
+            }
+        }
+        return ToolCallOutput::json_structured(&cut).map_err(bad);
     }
     Ok(output)
 }

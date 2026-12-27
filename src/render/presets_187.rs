@@ -12,13 +12,34 @@ pub fn preset_shape_geom(
     h: f32,
     av_lst: &[(String, String)],
 ) -> Option<GeomResult> {
-    static TABLE: OnceLock<HashMap<&'static str, GeomDef<'static>>> = OnceLock::new();
-    let def = TABLE.get_or_init(|| parse(PRESETS)).get(name)?;
+    let def = table().get(name)?;
     let adj: Vec<_> = av_lst
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
     Some(def.eval(&adj, w, h))
+}
+
+fn table() -> &'static HashMap<&'static str, GeomDef<'static>> {
+    static TABLE: OnceLock<HashMap<&'static str, GeomDef<'static>>> = OnceLock::new();
+    TABLE.get_or_init(|| parse(PRESETS))
+}
+
+/// The constant lower and upper limits the guides of preset `name` pin `adjust` to; None for
+/// a limit that depends on the shape's size or its other adjusts.
+pub(crate) fn adjust_limits(name: &str, adjust: &str) -> Vec<(Option<f64>, Option<f64>)> {
+    let guides = table().get(name).map_or(&[][..], |def| &def.gd);
+    (guides.iter())
+        .filter_map(|(_, formula)| {
+            let mut words = formula.split_whitespace();
+            let (Some("pin"), Some(lo), Some(value)) = (words.next(), words.next(), words.next())
+            else {
+                return None;
+            };
+            let hi = words.next()?;
+            (value == adjust).then(|| (lo.parse().ok(), hi.parse().ok()))
+        })
+        .collect()
 }
 
 fn args<const N: usize>(words: &mut impl Iterator<Item = &'static str>) -> [&'static str; N] {

@@ -1,5 +1,6 @@
 //! Presentation display lists and their CPU raster sink.
 pub mod chart_bridge;
+pub mod fonts;
 pub mod geom_paths;
 pub mod omml_layout;
 pub mod presets_187;
@@ -382,6 +383,7 @@ fn svg_pixmap(tree: &usvg::Tree, [w, h]: [u32; 2]) -> Option<Pixmap> {
 static SYSTEM_FONTS: LazyLock<Arc<fontdb::Database>> = LazyLock::new(|| {
     let mut db = fontdb::Database::new();
     db.load_system_fonts();
+    fonts::load_font_dir(&mut db);
     Arc::new(db)
 });
 

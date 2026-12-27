@@ -148,7 +148,7 @@ pub(crate) fn object(fields: impl Iterator<Item = &'static str>, actions: &str) 
             | "strip_signatures" | "strip_macros" | "allow_macro_loss" | "force_unprotect"
             | "flip_h" | "flip_v" | "advance_on_click" | "italic" | "underline" | "strike"
             | "lock" | "grayscale" | "header_row" | "band_rows" | "slide_number"
-            | "skip_hidden" | "landscape" | "data_labels" | "detail" => {
+            | "skip_hidden" | "landscape" | "data_labels" | "detail" | "inline_image" => {
                 json!({"type":"boolean"})
             }
             "level" => json!({"type":"integer","minimum":0,"maximum":8}),
@@ -163,6 +163,7 @@ pub(crate) fn object(fields: impl Iterator<Item = &'static str>, actions: &str) 
             k if is_u32(k) => json!({"type":"integer","minimum":0}),
             "off_x" | "off_y" | "rot_60k" => json!({"type":"integer"}),
             "ext_cx" | "ext_cy" => json!({"type":"integer","minimum":0}),
+            "grid" => json!({"anyOf":[choices("auto"),{"type":"integer","minimum":1}]}),
             "dpi" => json!({"type":"integer","minimum":1,"maximum":600}),
             "size_pt" => json!({"type":"number","minimum":1,"maximum":4000}),
             "xfrm" => object(
@@ -290,6 +291,9 @@ pub(crate) fn validate_edit(item: &Value) -> Result<()> {
 }
 
 pub fn validate(key: &str, v: &Value, s: &Value) -> Result<()> {
+    if key == "grid" {
+        return super::grid(v).map(|_| ());
+    }
     let valid = match s["type"].as_str() {
         Some("object") => {
             let map = v

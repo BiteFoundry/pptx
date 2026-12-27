@@ -3,10 +3,13 @@ pub mod html_svg;
 pub mod markdown;
 pub mod pdf_png;
 
+pub(crate) use html_svg::base64;
 pub use html_svg::{export_html_deck, export_svg_slides, HtmlExportResult, SvgExportResult};
 pub use markdown::{export_markdown, import_markdown_edits};
+pub(crate) use pdf_png::{export_contact_sheet, export_pngs_with, render_pngs, selected};
 pub use pdf_png::{export_pdf, export_pngs, print_deck_pdf};
 
+use crate::render::fonts::RenderWarning;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -63,6 +66,15 @@ pub struct PdfExportResult {
     pub bytes: usize,
     pub layout: PdfLayout,
     pub substituted_fonts: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<RenderWarning>,
+}
+
+/// Columns and rows of a contact sheet.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct SheetGrid {
+    pub cols: usize,
+    pub rows: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -71,6 +83,11 @@ pub struct PngExportResult {
     pub dpi: u32,
     pub width_px: u32,
     pub height_px: u32,
+    /// Set when `files` is one contact sheet, whose size `width_px` and `height_px` give.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grid: Option<SheetGrid>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<RenderWarning>,
 }
 
 #[derive(Debug, Clone, Serialize)]

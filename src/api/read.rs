@@ -1,13 +1,14 @@
 use crate::{
-    audit::{plain, SlideAudit},
+    audit::{self, plain, AuditReport, SlideAudit},
+    export::{self, ExportOptions},
     index,
     ops::{bad, OpsError, Result},
     session::DeckSession,
 };
 use bitefoundry_pptx::{
     media::{mime_for, sniff_image, sniff_media},
-    CommentEntry, CommentFormat, GraphicFrameKind, MediaKind, PptxDeck, ShapeKind, ShapeLock,
-    ShapeNode, SlideInfo, Theme, WorkingParts,
+    CommentEntry, CommentFormat, GraphicFrameKind, MediaKind, OpcPackage, PptxDeck, ShapeKind,
+    ShapeLock, ShapeNode, SlideInfo, Theme, WorkingParts,
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -272,9 +273,100 @@ fn preview(
     Ok(page)
 }
 
+/// `slide-preview` for MCP: metadata of the slides at `slide_id` or `slide_ids` (all without
+/// either), and PNGs in `images` with `inline_image` or `grid`. Nothing is written to disk.
+pub(crate) fn preview_images(
+    path: &Path,
+    a: &Value,
+    max: usize,
+    images: &mut Vec<Vec<u8>>,
+) -> Result<Value> {
+    let session = DeckSession::open(path)?;
+    let deck = session.deck();
+    let id = a["slide_id"].as_u64();
+    let options = ExportOptions {
+        dpi: a["dpi"].as_u64().map_or(150, |n| n as u32),
+        slide_ids: match id {
+            Some(id) => Some(vec![id as u32]),
+            None => serde_json::from_value(a["slide_ids"].clone()).map_err(bad)?,
+        },
+        ..Default::default()
+    };
+    let grid = a.get("grid").map(super::grid).transpose()?;
+    let (mut extra, mut drawn) = (json!({}), vec![]);
+    if grid.is_some() || a["inline_image"] == true {
+        let sheet = export::render_pngs(deck, &options, grid)?;
+        if let Some(grid) = sheet.grid {
+            extra["grid"] = json!({"cols":grid.cols,"rows":grid.rows,"width_px":sheet.width_px,"height_px":sheet.height_px});
+        }
+        if !sheet.warnings.is_empty() {
+            extra["warnings"] = json!(sheet.warnings);
+        }
+        drawn = sheet.images;
+    }
+    let slides = export::selected(deck, &options)?;
+    let (offset, limit) = (page_arg(a, "offset", 0), page_arg(a, "limit", 50));
+    let dpi = u64::from(options.dpi);
+    let mut out = if id.is_some() {
+        let max = max.saturating_sub(extra.to_string().chars().count());
+        preview(deck, slides[0], dpi, offset, limit, max)?
+    } else {
+        let mut out = json!({"dpi":dpi,"slides":[]});
+        for slide in slides {
+            let mut page = preview(deck, slide, dpi, 0, 0, max)?;
+            let page = page.as_object_mut().unwrap();
+            for key in ["width_px", "height_px"] {
+                out[key] = page[key].take();
+            }
+            page.retain(|k, _| {
+                matches!(
+                    k.as_str(),
+                    "slide_id" | "index" | "title" | "hidden" | "shape_count"
+                )
+            });
+            out["slides"].as_array_mut().unwrap().push(json!(page));
+        }
+        out
+    };
+    out.as_object_mut()
+        .unwrap()
+        .append(extra.as_object_mut().unwrap());
+    *images = drawn;
+    Ok(out)
+}
+
+fn page_arg(a: &Value, key: &str, default: usize) -> usize {
+    a[key].as_u64().map_or(default, |n| n as usize)
+}
+
+/// The audit report. When the slides cannot be read, broken relationships, which are found in
+/// the package itself, still return with the reason in `audit_error`.
+fn audit(path: &Path) -> Result<Value> {
+    let package = OpcPackage::open(path).map(|p| audit::package_findings(&p));
+    let slides = DeckSession::open(path).and_then(|s| Ok(SlideAudit::run(s.deck())?));
+    let package_findings = package.unwrap_or_default();
+    match slides {
+        Err(e) if package_findings.is_empty() => Err(e),
+        slides => {
+            let (mut report, error) = match slides {
+                Ok(report) => (report, None),
+                Err(e) => (AuditReport::default(), Some(e.to_string())),
+            };
+            report.package_findings = package_findings;
+            let mut out = json!(report);
+            if let Some(error) = error {
+                out["audit_error"] = json!(error);
+            }
+            Ok(out)
+        }
+    }
+}
+
 pub fn run(path: &Path, name: &str, a: &Value, max: usize) -> Result<Value> {
-    let offset = a["offset"].as_u64().unwrap_or(0) as usize;
-    let limit = a["limit"].as_u64().unwrap_or(50) as usize;
+    let (offset, limit) = (page_arg(a, "offset", 0), page_arg(a, "limit", 50));
+    if name == "audit" {
+        return audit(path);
+    }
     if name == "search" {
         let Some(db) = index::open_index_ro(&index::default_db_path())? else {
             return Ok(json!(index::SearchPage::default()));
@@ -344,7 +436,6 @@ pub fn run(path: &Path, name: &str, a: &Value, max: usize) -> Result<Value> {
             return Ok(json!({"sections":deck.sections(),"custom_shows":deck.custom_shows()}))
         }
         "list-media" => return media(deck),
-        "audit" => return Ok(json!(SlideAudit::run(deck)?)),
         _ => {}
     }
     let filter = a["slide_id"].as_u64();

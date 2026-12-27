@@ -108,7 +108,7 @@ fn work(shared: &Shared, latest: &AtomicU64) {
         if fonts.as_ref().is_none_or(|(k, _)| *k != job.font_key) {
             let system = match &job.fontdb {
                 Some(db) => FontSystem::new_with_locale_and_db(job.locale.clone(), (**db).clone()),
-                None => FontSystem::new(),
+                None => crate::render::fonts::font_system(),
             };
             fonts = Some((job.font_key, system));
         }

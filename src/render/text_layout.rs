@@ -1,5 +1,6 @@
 //! Shape once in point space. Both painting and overflow use the same lines.
 use super::{
+    fonts::MissingGlyphs,
     geom_paths::PathCmd,
     omml_layout::{layout_omml, translate, MathLayout},
     scene::*,
@@ -880,6 +881,7 @@ struct Look<'a> {
     effects: Option<&'a EffectSpec>,
     /// Baseline shift in points, up.
     rise: f32,
+    lang: Option<&'a str>,
 }
 
 /// Underlines other than single, the words-only underline and the double strike.
@@ -1034,6 +1036,7 @@ struct Painted {
     /// Styled underlines and strikes, glyph outlines and equation strokes.
     over: Vec<SceneOp>,
     links: Vec<LinkRegion>,
+    missing: MissingGlyphs,
 }
 
 impl Painted {
@@ -1066,6 +1069,7 @@ impl Painted {
         self.under.extend(other.under);
         self.over.extend(other.over);
         self.links.extend(other.links);
+        self.missing.merge(&other.missing);
     }
 }
 
@@ -1287,6 +1291,7 @@ impl<'b> Builder<'b> {
                     .and_then(|ln| Some((self.ink(&ln.fill)?, ln.width_emu.map_or(0.75, pt)))),
                 effects: styles.iter().find_map(|s| s.effects.as_deref()),
                 rise,
+                lang: styles.iter().find_map(|s| s.lang.as_deref()),
             },
         }
     }
@@ -1430,8 +1435,10 @@ impl<'b> Builder<'b> {
             under,
             over,
             links,
+            missing,
         } = l.paint;
         self.scene.links.extend(links);
+        self.scene.missing_glyphs.merge(&missing);
         let ops = &mut self.scene.ops;
         ops.extend(l.transform.map(SceneOp::PushTransform));
         ops.extend(under);
@@ -1443,6 +1450,13 @@ impl<'b> Builder<'b> {
         });
         ops.extend(over);
         ops.extend(l.transform.map(|_| SceneOp::PopTransform));
+    }
+
+    /// Whether text can be shaped, which panics without any face. If not, the build fails.
+    fn has_fonts(&mut self) -> bool {
+        let any = !self.fonts.db().is_empty();
+        self.scene.missing_glyphs.no_fonts |= !any;
+        any
     }
 
     /// The size `text` would lay the body out at, without painting it.
@@ -1476,6 +1490,9 @@ impl<'b> Builder<'b> {
             .flat_map(|p| &p.runs)
             .any(|r| !r.text.trim().is_empty() || r.equation.is_some())
         {
+            return None;
+        }
+        if !self.has_fonts() {
             return None;
         }
         let props = &body.props;
@@ -1711,7 +1728,7 @@ impl<'b> Builder<'b> {
                 } else {
                     shape_line(self.fonts, &text, &attrs)
                 };
-                (text, glyphs, width, size, color, blip)
+                (text, glyphs, width, size, color, blip, family)
             });
 
             // Line 0 starts after the bullet, at marL + indent without one. Room on
@@ -1894,6 +1911,9 @@ impl<'b> Builder<'b> {
                         Piece::Math(i) => {
                             let (ox, at) = (x0 + g0.x, span.src.start);
                             for r in &eqs[i].runs {
+                                let base = r.glyphs.iter().map(|g| g.start).min().unwrap_or(0);
+                                let line = (r.text.as_str(), base);
+                                paint.missing.add(line, &r.glyphs, span.attrs.family, None);
                                 paint.runs.push(ShapedTextRun {
                                     baseline: [ox + r.origin[0], r.origin[1]],
                                     glyphs: r.glyphs.clone(),
@@ -1920,6 +1940,8 @@ impl<'b> Builder<'b> {
                         }
                         Piece::Text => {}
                     }
+                    let look = &span.look;
+                    (paint.missing).add((line.text, 0), glyphs, span.attrs.family, look.lang);
                     let start = glyphs.iter().map(|g| g.start).min().unwrap();
                     let end = glyphs.iter().map(|g| g.end).max().unwrap();
                     let into_span =
@@ -1971,7 +1993,7 @@ impl<'b> Builder<'b> {
                     paint.runs.push(run);
                 }
                 if li == 0 && draw {
-                    if let Some((text, glyphs, width, size, color, blip)) = &bullet {
+                    if let Some((text, glyphs, width, size, color, blip, family)) = &bullet {
                         let x = match spacer_x {
                             Some(x) if !from_start => x,
                             _ if rtl => bx + col_w - margin - indent - width,
@@ -2004,6 +2026,7 @@ impl<'b> Builder<'b> {
                             }
                         });
                         paint.runs.splice(0..0, runs);
+                        (paint.missing).add((text, 0), glyphs, *family, lead_fmt.lang);
                     }
                 }
                 lines.push(Line {
@@ -2026,6 +2049,9 @@ impl<'b> Builder<'b> {
         let mut paint = Painted::default();
         let (mut widest, mut height) = (0f32, 0f32);
         if let Some(from_right) = stacked {
+            lines
+                .iter()
+                .for_each(|l| paint.missing.merge(&l.paint.missing));
             let (runs, w, h) = stack(lines, [bx, by, bw, bh], from_right);
             (paint.runs, widest, height) = (runs, w, h);
         } else {
@@ -2092,6 +2118,9 @@ impl<'b> Builder<'b> {
         size: f32,
         color: Color,
     ) {
+        if !self.has_fonts() {
+            return;
+        }
         let mut buffer = Buffer::new_empty(Metrics::new(size, size));
         buffer.set_wrap(Wrap::None);
         buffer.set_size(Some(box_pt[2]), None);
@@ -2101,6 +2130,8 @@ impl<'b> Builder<'b> {
         let mut width_pt = 0f32;
         for line in buffer.layout_runs() {
             width_pt = width_pt.max(line.line_w);
+            let missing = &mut self.scene.missing_glyphs;
+            missing.add((line.text, 0), line.glyphs, Family::SansSerif, None);
             for group in line.glyphs.chunk_by(|a, b| a.font_id == b.font_id) {
                 let start = group.iter().map(|g| g.start).min().unwrap();
                 let end = group.iter().map(|g| g.end).max().unwrap();

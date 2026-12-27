@@ -1,11 +1,17 @@
 //! Replay the same point-space display list used by Studio for both file formats.
-use super::{ExportOptions, PaperSize, PdfExportResult, PdfLayout, PngExportResult};
+use super::{ExportOptions, PaperSize, PdfExportResult, PdfLayout, PngExportResult, SheetGrid};
 use crate::{
     ops::{bad, OpsError, Result},
     render::{
-        self, Color, ImageEffects, MediaCache, PathCmd, SceneFill, SceneOp, SlideScene, StrokeCap,
+        self,
+        fonts::{font_system, MissingGlyphs, RenderWarning},
+        Color, ImageEffects, MediaCache, PathCmd, SceneFill, SceneOp, SlideScene, StrokeCap,
         StrokeJoin,
     },
+};
+use bitefoundry_media::contact_sheet::{
+    encode_contact_sheet_streaming, ContactSheetLayout, ContactSheetOptions, GridCols,
+    DEFAULT_BAND_BUDGET_BYTES,
 };
 use bitefoundry_pixel_ui::PixelSurface;
 use bitefoundry_pptx::{
@@ -14,7 +20,8 @@ use bitefoundry_pptx::{
 };
 use bitefoundry_runtime::desktop;
 use cosmic_text::{
-    fontdb, Attrs, Buffer, FontSystem, LayoutGlyph, Metrics, Shaping, Style, SwashCache, Weight,
+    fontdb, Attrs, Buffer, Family, FontSystem, LayoutGlyph, Metrics, Shaping, Style, SwashCache,
+    Weight,
 };
 use krilla::{
     action::{Action, LinkAction},
@@ -49,7 +56,7 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-pub(super) fn selected<'a>(
+pub(crate) fn selected<'a>(
     deck: &'a PptxDeck,
     options: &ExportOptions,
 ) -> Result<Vec<&'a SlideInfo>> {
@@ -277,6 +284,7 @@ struct PdfFonts {
     families: HashSet<String>,
     known: usize,
     substituted: BTreeSet<String>,
+    missing: MissingGlyphs,
     /// Whether each face may be embedded, read once per face.
     embeddable: HashMap<fontdb::ID, bool>,
     /// Raster state of filtered groups, kept apart from `svg_db`.
@@ -305,7 +313,7 @@ impl PdfFonts {
         }
         if db.faces().next().is_none() {
             return Err(bad(
-                "Install a font that permits PDF embedding and subsetting, then export again",
+                "Install a font that permits PDF embedding and subsetting, or start pptx with --font-dir DIR or BITEFOUNDRY_FONT_DIR, then export again",
             ));
         }
         let families = db
@@ -319,6 +327,7 @@ impl PdfFonts {
             cache: HashMap::new(),
             families,
             substituted: BTreeSet::new(),
+            missing: MissingGlyphs::default(),
             embeddable: memo,
             media: MediaCache::new(),
             swash: SwashCache::new(),
@@ -536,6 +545,8 @@ impl PdfFonts {
             buffer.shape_until_scroll(&mut self.system, false);
             let mut height: f32 = 0.;
             for run in buffer.layout_runs() {
+                let lang = para.style.lang.as_deref();
+                (self.missing).add((run.text, 0), run.glyphs, Family::SansSerif, lang);
                 lines.push(NoteLine {
                     para: k,
                     x: indent,
@@ -1300,12 +1311,13 @@ fn section_runs<'a>(
     runs
 }
 
-/// The PDF, its page count and the fonts it substitutes. Tests inspect uncompressed streams.
+/// The PDF, its page count, and the fonts with what they replaced or lacked. Tests inspect
+/// uncompressed streams.
 fn render_pdf(
     deck: &PptxDeck,
     options: &ExportOptions,
     compress: bool,
-) -> Result<(Vec<u8>, usize, Vec<String>)> {
+) -> Result<(Vec<u8>, usize, PdfFonts)> {
     let slides = selected(deck, options)?;
     if slides.is_empty() {
         return Err(bad("Select at least one slide"));
@@ -1331,7 +1343,7 @@ fn render_pdf(
     };
     let [pw, ph] = page_size;
     let settings = || PageSettings::from_wh(pw, ph).ok_or_else(|| bad("Invalid page size"));
-    let mut fonts = PdfFonts::new(FontSystem::new())?;
+    let mut fonts = PdfFonts::new(font_system())?;
     let mut images = HashMap::new();
     // Notes are laid out first, so that links know the pages that long notes add.
     let notes_box = [32., ph / 2. + 8., pw - 64., ph / 2. - 40.];
@@ -1417,6 +1429,7 @@ fn render_pdf(
             let inherit = deck.slide_resolved(id)?.slide;
             let shapes = deck.shapes(id)?;
             let scene = SlideScene::from_parts(deck, id, &mut fonts.system, &inherit, &shapes)?;
+            fonts.missing.merge(&scene.missing_glyphs);
             fonts.learn_deck_faces();
             fonts.record_families(&inherit, &shapes);
             let roles = roles(&scene, &shapes, &slide_title(slide));
@@ -1524,7 +1537,7 @@ fn render_pdf(
     }
     doc.set_tag_tree(tree);
     let bytes = doc.finish().map_err(bad)?;
-    Ok((bytes, pages, fonts.substituted.into_iter().collect()))
+    Ok((bytes, pages, fonts))
 }
 
 pub fn export_pdf(
@@ -1533,14 +1546,15 @@ pub fn export_pdf(
     options: &ExportOptions,
 ) -> Result<PdfExportResult> {
     check_target(output, options.overwrite)?;
-    let (bytes, pages, substituted_fonts) = render_pdf(deck, options, true)?;
+    let (bytes, pages, fonts) = render_pdf(deck, options, true)?;
     write_atomic(output, &bytes, options.overwrite)?;
     Ok(PdfExportResult {
         output_path: output.into(),
         pages,
         bytes: bytes.len(),
         layout: options.layout,
-        substituted_fonts,
+        substituted_fonts: fonts.substituted.into_iter().collect(),
+        warnings: fonts.missing.warnings(),
     })
 }
 
@@ -1563,6 +1577,7 @@ struct Raster<'a> {
     media: MediaCache,
     fonts: FontSystem,
     swash: SwashCache,
+    missing: MissingGlyphs,
 }
 
 impl<'a> Raster<'a> {
@@ -1570,9 +1585,39 @@ impl<'a> Raster<'a> {
         Self {
             deck,
             media: MediaCache::new(),
-            fonts: FontSystem::new(),
+            fonts: font_system(),
             swash: SwashCache::new(),
+            missing: MissingGlyphs::default(),
         }
+    }
+
+    fn scene(&mut self, id: u32) -> Result<SlideScene> {
+        let scene = SlideScene::build(self.deck, id, &mut self.fonts)?;
+        self.missing.merge(&scene.missing_glyphs);
+        Ok(scene)
+    }
+
+    /// Rows `y..y + rows` of the slide at `width` by `height` pixels, as straight RGBA.
+    fn band(
+        &mut self,
+        scene: &SlideScene,
+        [width, height]: [u32; 2],
+        y: u32,
+        rows: u32,
+    ) -> Result<Vec<u8>> {
+        let mut pix = tiny_skia::Pixmap::new(width, rows)
+            .ok_or_else(|| bad("Invalid PNG band dimensions"))?;
+        render::render_scene_to_surface(
+            scene,
+            self.deck,
+            0,
+            &mut self.media,
+            &mut self.fonts,
+            &mut self.swash,
+            &mut PixelSurface::new(pix.data_mut(), width, rows),
+            [0., -(y as f32), width as f32, height as f32],
+        );
+        Ok(pix.take_demultiplied())
     }
 
     fn encode(
@@ -1583,7 +1628,7 @@ impl<'a> Raster<'a> {
         height: u32,
         rows: u32,
     ) -> Result<()> {
-        let scene = SlideScene::build(self.deck, id, &mut self.fonts)?;
+        let scene = self.scene(id)?;
         let mut encoder = png::Encoder::new(out, width, height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_compression(png::Compression::Fast);
@@ -1591,22 +1636,31 @@ impl<'a> Raster<'a> {
         let mut stream = writer.stream_writer().map_err(bad)?;
         for y in (0..height).step_by(rows as usize) {
             let h = rows.min(height - y);
-            let mut pix = tiny_skia::Pixmap::new(width, h)
-                .ok_or_else(|| bad("Invalid PNG band dimensions"))?;
-            render::render_scene_to_surface(
-                &scene,
-                self.deck,
-                0,
-                &mut self.media,
-                &mut self.fonts,
-                &mut self.swash,
-                &mut PixelSurface::new(pix.data_mut(), width, h),
-                [0., -(y as f32), width as f32, height as f32],
-            );
-            stream.write_all(&pix.take_demultiplied())?;
+            stream.write_all(&self.band(&scene, [width, height], y, h)?)?;
         }
         stream.finish().map_err(bad)?;
         writer.finish().map_err(bad)
+    }
+
+    /// The slides as one PNG, painted in bands of pixel rows, labelled with their deck numbers.
+    fn sheet(
+        &mut self,
+        slides: &[&SlideInfo],
+        size: [u32; 2],
+        grid: GridCols,
+    ) -> Result<(Vec<u8>, ContactSheetLayout)> {
+        let scenes = (slides.iter().map(|s| self.scene(s.slide_id))).collect::<Result<Vec<_>>>()?;
+        let labels: Vec<_> = slides.iter().map(|s| (s.index + 1).to_string()).collect();
+        let options = ContactSheetOptions::default();
+        let layout =
+            ContactSheetLayout::new(slides.len(), size[0], size[1], grid, &options).map_err(bad)?;
+        let budget = DEFAULT_BAND_BUDGET_BYTES;
+        let png = encode_contact_sheet_streaming(&layout, &labels, budget, |i, y, rows, rgba| {
+            rgba.copy_from_slice(&self.band(&scenes[i], size, y, rows)?);
+            Ok(())
+        })
+        .map_err(|e| bad(format!("{e:#}")))?;
+        Ok((png, layout))
     }
 }
 
@@ -1698,11 +1752,11 @@ pub(super) fn write_batch(
     result
 }
 
-pub fn export_pngs(
-    deck: &PptxDeck,
-    output_dir: &Path,
+/// The selected slides and their size in pixels at `options.dpi`.
+fn png_slides<'a>(
+    deck: &'a PptxDeck,
     options: &ExportOptions,
-) -> Result<PngExportResult> {
+) -> Result<(Vec<&'a SlideInfo>, [u32; 2])> {
     let slides = selected(deck, options)?;
     if slides.is_empty() {
         return Err(bad("Select at least one slide"));
@@ -1722,6 +1776,92 @@ pub fn export_pngs(
             "PNG exceeds 16384 pixels per side or 64000000 pixels total; lower dpi",
         ));
     }
+    Ok((slides, [width_px, height_px]))
+}
+
+/// Slides drawn in memory: a PNG each, or one contact sheet with `grid`.
+pub(crate) struct RenderedPngs {
+    pub images: Vec<Vec<u8>>,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub grid: Option<SheetGrid>,
+    pub warnings: Vec<RenderWarning>,
+}
+
+pub(crate) fn render_pngs(
+    deck: &PptxDeck,
+    options: &ExportOptions,
+    grid: Option<GridCols>,
+) -> Result<RenderedPngs> {
+    let (slides, size) = png_slides(deck, options)?;
+    let mut raster = Raster::new(deck);
+    let ([width_px, height_px], mut images) = (size, Vec::new());
+    if let Some(grid) = grid {
+        let (png, layout) = raster.sheet(&slides, size, grid)?;
+        return Ok(RenderedPngs {
+            images: vec![png],
+            width_px: layout.sheet_w,
+            height_px: layout.sheet_h,
+            grid: Some(SheetGrid {
+                cols: layout.cols,
+                rows: layout.rows,
+            }),
+            warnings: raster.missing.warnings(),
+        });
+    }
+    let rows = band_rows(width_px, height_px)?;
+    for slide in slides {
+        let mut png = Vec::new();
+        raster.encode(&mut png, slide.slide_id, width_px, height_px, rows)?;
+        images.push(png);
+    }
+    Ok(RenderedPngs {
+        images,
+        width_px,
+        height_px,
+        grid: None,
+        warnings: raster.missing.warnings(),
+    })
+}
+
+/// The selected slides as one contact sheet in the file `output`, and its PNG bytes.
+pub(crate) fn export_contact_sheet(
+    deck: &PptxDeck,
+    output: &Path,
+    options: &ExportOptions,
+    grid: GridCols,
+) -> Result<(PngExportResult, Vec<u8>)> {
+    check_target(output, options.overwrite)?;
+    let mut sheet = render_pngs(deck, options, Some(grid))?;
+    let png = sheet.images.remove(0);
+    write_atomic(output, &png, options.overwrite)?;
+    let result = PngExportResult {
+        files: vec![output.into()],
+        dpi: options.dpi,
+        width_px: sheet.width_px,
+        height_px: sheet.height_px,
+        grid: sheet.grid,
+        warnings: sheet.warnings,
+    };
+    Ok((result, png))
+}
+
+pub fn export_pngs(
+    deck: &PptxDeck,
+    output_dir: &Path,
+    options: &ExportOptions,
+) -> Result<PngExportResult> {
+    export_pngs_with(deck, output_dir, options, None)
+}
+
+/// [`export_pngs`], also keeping each file's bytes in `images`.
+pub(crate) fn export_pngs_with(
+    deck: &PptxDeck,
+    output_dir: &Path,
+    options: &ExportOptions,
+    mut images: Option<&mut Vec<Vec<u8>>>,
+) -> Result<PngExportResult> {
+    let (slides, [width_px, height_px]) = png_slides(deck, options)?;
     let rows = band_rows(width_px, height_px)?;
     let single = slides.len() == 1
         && output_dir
@@ -1740,25 +1880,35 @@ pub fn export_pngs(
         .collect();
     let mut raster = Raster::new(deck);
     write_batch(&files, options.overwrite, !single, |i, tmp| {
-        raster.encode(tmp, slides[i].slide_id, width_px, height_px, rows)
+        let id = slides[i].slide_id;
+        let Some(images) = images.as_deref_mut() else {
+            return raster.encode(tmp, id, width_px, height_px, rows);
+        };
+        let mut png = Vec::new();
+        raster.encode(&mut png, id, width_px, height_px, rows)?;
+        tmp.write_all(&png)?;
+        images.push(png);
+        Ok(())
     })?;
     Ok(PngExportResult {
         files,
-        dpi,
+        dpi: options.dpi,
         width_px,
         height_px,
+        grid: None,
+        warnings: raster.missing.warnings(),
     })
 }
 
 /// Keep the file available for asynchronous print handlers after the CLI exits.
-pub fn print_deck_pdf(deck: &PptxDeck, options: &ExportOptions) -> Result<PathBuf> {
+pub fn print_deck_pdf(deck: &PptxDeck, options: &ExportOptions) -> Result<PdfExportResult> {
     let dir = std::env::temp_dir().join("pptx-cli-print");
     let pdf = spool_pdf(deck, options, &dir)?;
-    desktop::print_pdf(&pdf).map_err(bad)?;
+    desktop::print_pdf(&pdf.output_path).map_err(bad)?;
     Ok(pdf)
 }
 
-fn spool_pdf(deck: &PptxDeck, options: &ExportOptions, dir: &Path) -> Result<PathBuf> {
+fn spool_pdf(deck: &PptxDeck, options: &ExportOptions, dir: &Path) -> Result<PdfExportResult> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
@@ -1787,7 +1937,7 @@ fn spool_pdf(deck: &PptxDeck, options: &ExportOptions, dir: &Path) -> Result<Pat
         .suffix(".pdf")
         .tempfile_in(dir)?
         .into_temp_path();
-    export_pdf(
+    let mut result = export_pdf(
         deck,
         &path,
         &ExportOptions {
@@ -1795,7 +1945,8 @@ fn spool_pdf(deck: &PptxDeck, options: &ExportOptions, dir: &Path) -> Result<Pat
             ..options.clone()
         },
     )?;
-    path.keep().map_err(|e| e.error.into())
+    result.output_path = path.keep().map_err(|e| e.error)?;
+    Ok(result)
 }
 
 #[test]
@@ -1803,7 +1954,7 @@ fn spool_survives_return_and_expires_only_old_print_jobs() -> anyhow::Result<()>
     use std::time::{Duration, SystemTime};
     let dir = tempfile::tempdir()?;
     let deck = PptxDeck::blank()?;
-    let spool = || spool_pdf(&deck, &Default::default(), dir.path());
+    let spool = || spool_pdf(&deck, &Default::default(), dir.path()).map(|pdf| pdf.output_path);
     let first = spool()?;
     assert!(first
         .file_name()
@@ -1892,7 +2043,7 @@ fn three_slide_handouts_rule_note_lines_beside_each_slide() -> anyhow::Result<()
         layout: PdfLayout::Handout3,
         ..Default::default()
     };
-    let (bytes, pages, _) = render_pdf(&deck, &options, false)?;
+    let (bytes, pages, ..) = render_pdf(&deck, &options, false)?;
     assert_eq!(pages, deck.slides().len().div_ceil(3));
     // Six light 0.5 pt rules beside each slide, in the right half of the page.
     let pdf = String::from_utf8_lossy(&bytes);

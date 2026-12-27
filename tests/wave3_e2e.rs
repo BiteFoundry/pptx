@@ -226,7 +226,7 @@ fn verify_untouched_parts(edited: &Path) -> Result<()> {
         ) {
             continue;
         }
-        let mut after = saved.by_name_raw(name.as_bytes())?;
+        let mut after = saved.get_raw_by_raw_name(name.as_bytes())?;
         assert_eq!(before.crc32(), after.crc32(), "{name}");
         let mut a = Vec::new();
         let mut b = Vec::new();

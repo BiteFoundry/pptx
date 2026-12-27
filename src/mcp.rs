@@ -8,13 +8,15 @@ pub mod catalog;
 use std::path::Path;
 
 use crate::{
-    api::{self, schemas},
+    api::{self, schemas, Extras},
+    export::base64,
     ops::{self, bad, OpsError, PathScope},
 };
 use anyhow::Result;
 use bitefoundry_mcp::{
     invalid_op_params_error, op_failed_error, run_stdio, BoxFuture, McpError, McpHandler,
-    McpServerConfig, McpToolDef, OpSpec, ToolCallOutput, DEFAULT_MAX_OUTPUT_CHARS,
+    McpServerConfig, McpToolDef, OpSpec, ToolCallOutput, ToolCallResponse,
+    DEFAULT_MAX_OUTPUT_CHARS,
 };
 use catalog::{CATALOG, TOOLS};
 use serde_json::{json, Map, Value};
@@ -41,9 +43,22 @@ impl PptxMcp {
         self
     }
 
-    fn call(&self, name: &str, mut args: Value) -> Result<ToolCallOutput, McpError> {
+    /// The tool's JSON, and the PNGs it drew as image blocks.
+    fn call(&self, name: &str, args: Value) -> Result<ToolCallResponse, McpError> {
+        let mut images = Vec::new();
+        let output = self.run(name, args, &mut images)?;
+        let add = |r: ToolCallResponse, png: &Vec<u8>| r.with_image("image/png", base64(png));
+        Ok(images.iter().fold(output.into(), add))
+    }
+
+    fn run(
+        &self,
+        name: &str,
+        mut args: Value,
+        images: &mut Vec<Vec<u8>>,
+    ) -> Result<ToolCallOutput, McpError> {
         match name {
-            "pptx_inspect" => return Ok(self.fit_error(self.inspect(&args))),
+            "pptx_inspect" => return Ok(self.fit_error(self.inspect(&args, images))),
             "pptx_edit" => return Ok(self.fit_error(self.edit(args))),
             _ => {}
         }
@@ -64,7 +79,18 @@ impl PptxMcp {
             }
             _ => name.trim_start_matches("pptx_"),
         };
-        match api::execute(&self.scope, op, &args, self.max_output_chars) {
+        let mut call = || {
+            let mut extras = if op == "export" {
+                export_extras(&mut args)?
+            } else {
+                Extras::default()
+            };
+            let max = self.max_output_chars;
+            let output = api::execute_with(&self.scope, op, &args, max, &mut extras)?;
+            *images = extras.images;
+            Ok(output)
+        };
+        match call() {
             Err(OpsError::BadRequest(message)) => Ok(ToolCallOutput::error(message)),
             other => other.map_err(Into::into),
         }
@@ -86,13 +112,20 @@ impl PptxMcp {
             .with_error(true)
     }
 
-    fn inspect(&self, args: &Value) -> ToolCallOutput {
+    fn inspect(&self, args: &Value, images: &mut Vec<Vec<u8>>) -> ToolCallOutput {
         let spec = match CATALOG.validate_inspect_request(args) {
             Ok(spec) => spec,
             Err(output) => return output,
         };
         let mut flat = flat_params(spec, &args["params"]);
-        let result = if spec.op == "diff" {
+        let draws = ["slide_ids", "inline_image", "grid"];
+        let result = if spec.op == "slide_preview" && draws.iter().any(|k| flat.contains_key(*k)) {
+            let path = self
+                .scope
+                .resolve(args["path"].as_str().unwrap_or_default());
+            path.and_then(|p| api::preview_images(&p, &json!(flat), self.max_output_chars, images))
+                .and_then(|v| ToolCallOutput::json_structured(&v).map_err(bad))
+        } else if spec.op == "diff" {
             let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
             let (path, other) = (text(&args["path"]), text(&flat["other"]));
             ops::diff(
@@ -160,15 +193,21 @@ impl PptxMcp {
             root.insert("edits".into(), items.into());
             "edit".into()
         };
-        let mut at = None;
+        let mut extras = Extras::default();
         let args = Value::Object(root);
-        api::execute_tracked(&self.scope, &name, &args, self.max_output_chars, &mut at)
-            .unwrap_or_else(|e| {
-                // A direct op is the whole request, so any failure is its own.
-                let at = if direct { Some(0) } else { at };
-                let only = (specs.len() == 1).then_some(0);
-                failed(at, at.or(only).map(|i| specs[i]), &e)
-            })
+        api::execute_with(
+            &self.scope,
+            &name,
+            &args,
+            self.max_output_chars,
+            &mut extras,
+        )
+        .unwrap_or_else(|e| {
+            // A direct op is the whole request, so any failure is its own.
+            let at = if direct { Some(0) } else { extras.failed };
+            let only = (specs.len() == 1).then_some(0);
+            failed(at, at.or(only).map(|i| specs[i]), &e)
+        })
     }
 
     fn is_missing(&self, path: &Value) -> bool {
@@ -198,6 +237,24 @@ fn apply_defaults(args: &mut Value) {
 }
 
 /// The arguments [`api::execute`] takes for a validated `action` and `params`.
+/// Takes the arguments of `pptx_export` that the CLI and HTTP operation does not have.
+fn export_extras(args: &mut Value) -> ops::Result<Extras> {
+    let mut take = |key: &str| args.as_object_mut().and_then(|a| a.remove(key));
+    let grid = take("grid").map(|v| api::grid(&v)).transpose()?;
+    let inline_image = match take("inline_image") {
+        None => false,
+        Some(v) => (v.as_bool()).ok_or_else(|| bad("inline_image must be true or false"))?,
+    };
+    if (grid.is_some() || inline_image) && args["format"] != "png" {
+        return Err(bad("grid and inline_image need format png"));
+    }
+    Ok(Extras {
+        grid,
+        inline_image,
+        ..Default::default()
+    })
+}
+
 fn flat_params(spec: &OpSpec, params: &Value) -> Map<String, Value> {
     let mut flat = params.as_object().cloned().unwrap_or_default();
     if let Some(Value::Object(vars)) = flat.remove("vars") {
@@ -250,6 +307,17 @@ impl McpHandler for PptxMcp {
         name: &'a str,
         raw: Value,
     ) -> BoxFuture<'a, Result<ToolCallOutput, McpError>> {
+        Box::pin(async move {
+            let response = self.call_tool_response(name, raw).await;
+            response.map(ToolCallResponse::into_output)
+        })
+    }
+
+    fn call_tool_response<'a>(
+        &'a self,
+        name: &'a str,
+        raw: Value,
+    ) -> BoxFuture<'a, Result<ToolCallResponse, McpError>> {
         Box::pin(async move {
             let this = self.clone();
             let name = name.to_owned();

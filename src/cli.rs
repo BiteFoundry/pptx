@@ -5,6 +5,7 @@ use crate::{
     },
     mcp,
     ops::{self, PathScope},
+    render::fonts::set_font_dir,
     serve,
 };
 use anyhow::{bail, Result};
@@ -236,6 +237,14 @@ impl CommandFactory for Cli {
                     .value_parser(clap::value_parser!(PathBuf)),
             )
             .arg(
+                Arg::new("font-dir")
+                    .long("font-dir")
+                    .value_name("DIR")
+                    .help("Also load the fonts in this directory [env: BITEFOUNDRY_FONT_DIR]")
+                    .global(true)
+                    .value_parser(clap::value_parser!(PathBuf)),
+            )
+            .arg(
                 Arg::new("max-output-chars")
                     .long("max-output-chars")
                     .help("Limit each tool response to this many characters")
@@ -306,6 +315,11 @@ impl CommandFactory for Cli {
 pub async fn run(cli: ArgMatches) -> Result<()> {
     if cli.subcommand().is_some() && cli.contains_id("file") {
         bail!("use a file or a subcommand")
+    }
+    let env = || std::env::var_os("BITEFOUNDRY_FONT_DIR").filter(|dir| !dir.is_empty());
+    let font_dir = cli.get_one::<PathBuf>("font-dir").cloned();
+    if let Some(dir) = font_dir.or_else(|| env().map(PathBuf::from)) {
+        set_font_dir(&dir)?;
     }
     let root = cli.get_one::<PathBuf>("root").map(PathBuf::as_path);
     let ro = cli.get_flag("read-only");
