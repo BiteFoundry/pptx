@@ -709,7 +709,18 @@ async fn an_added_macro_part_is_stripped_whatever_links_to_it() {
             "attr_name":"Type","attr_value":image}});
         let rel = format!(r#"<Relationship Id="rId70" Type="{image}" Target="{from_slide}"/>"#);
         let second = append(SLIDE_RELS, "/rel:Relationships", &rel);
-        for ops in [json!([project, retype]), json!([project, second])] {
+        let unlink = json!({"op":"raw_set","params":{"part_path":rels,"action":"remove",
+            "xpath":format!("//rel:Relationship[@Target='{target}']")}});
+        let untype = json!({"op":"raw_set","params":{"part_path":"[Content_Types].xml",
+            "xpath":"//ct:Override[@PartName='/ppt/vbaProject.bin']","action":"set_attr",
+            "attr_name":"ContentType","attr_value":"application/octet-stream"}});
+        for ops in [
+            json!([project, retype]),
+            json!([project, second]),
+            json!([project, unlink, untype]),
+            json!([project, untype, unlink, hidden(true)]),
+            json!([project, retype, untype]),
+        ] {
             for extra in [
                 json!({"strip_macros":true,"output_path":"out.pptx"}),
                 json!({"strip_macros":true}),
@@ -806,6 +817,41 @@ async fn a_repaired_step_is_not_blamed_for_a_later_failure() {
         let mut ops = vec![ops[0].clone(), other.clone()];
         ops.extend(rest.as_array().unwrap().clone());
         assert_eq!(blamed(json!(ops)).await, at, "{rest}");
+    }
+}
+
+/// A relationship of another type, or to a part that is not there, leads to no slide either.
+#[tokio::test]
+async fn a_slide_entry_with_a_wrong_relationship_is_blamed_itself() {
+    let d = blank_dir();
+    let root = d.path();
+    let main_rels = "ppt/_rels/presentation.xml.rels";
+    let list = |entry: &str| append(MAIN, "//p:sldIdLst", entry);
+    let master = list(r#"<p:sldId id="900" r:id="rId1"/>"#);
+    let bare = list(r#"<p:sldId id="901"/>"#);
+    let rel = format!(r#"<Relationship Id="rId70" Type="{REL}/slide" Target="slides/gone.xml"/>"#);
+    let dangling = append(main_rels, "/rel:Relationships", &rel);
+    let gone = list(r#"<p:sldId id="902" r:id="rId70"/>"#);
+    let retype = json!({"op":"raw_set","params":{"part_path":main_rels,"action":"set_attr",
+        "xpath":format!("//rel:Relationship[@Type='{REL}/slide']"),"attr_name":"Type",
+        "attr_value":format!("{REL}/image")}});
+    let before = fs::read(root.join("a.pptx")).unwrap();
+    for (ops, at, reason) in [
+        (json!([master]), 0, "not found: rId1"),
+        (json!([master, bare]), 0, "not found: rId1"),
+        (json!([hidden_raw(), master, bare]), 1, "not found: rId1"),
+        (json!([bare, master]), 0, "not found: "),
+        (json!([retype, bare]), 0, "not found: rId"),
+        (json!([dangling, gone, hidden_raw()]), 1, "slides/gone.xml"),
+    ] {
+        let result = edit_both(root, "a.pptx", ops.clone(), json!({})).await;
+        let error = &result["structuredContent"]["error"];
+        assert_eq!(error["op_index"], at, "{ops}: {result}");
+        assert!(
+            error["message"].as_str().unwrap().contains(reason),
+            "{result}"
+        );
+        assert_eq!(fs::read(root.join("a.pptx")).unwrap(), before);
     }
 }
 
