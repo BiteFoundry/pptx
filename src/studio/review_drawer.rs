@@ -2,7 +2,8 @@ use super::{
     audit_drawer, canvas_edit,
     chrome::{columns, rows, trailing, Chrome},
     input::InputOutcome,
-    ActionId, DrawerKind, EditMode, StudioApp, StudioFrameView, StudioHit, StudioUiState,
+    ActionId, DrawerKind, EditMode, RightDrawerState, StudioApp, StudioFrameView, StudioHit,
+    StudioUiState,
 };
 use crate::{
     index::{self, IndexStats, SearchHit, SearchMatchKind},
@@ -131,7 +132,6 @@ fn quick_open(app: &mut StudioApp, key: KeyCode) -> Result<()> {
         if let Some(id) = hit.and_then(|h| h.slide_id) {
             app.select_slide(id)
         }
-        app.right_drawer = None;
     } else {
         // The frame has no filesystem scope. Only pass presentation labels to
         // the painter, and resolve the selected hit again when opening.
@@ -427,6 +427,72 @@ pub fn comment_rows(deck: &PptxDeck, ui: &StudioUiState, active: usize) -> Resul
     Ok(rows)
 }
 
+/// Pick comment row `i` for the next key.
+pub(super) fn pick_row(app: &mut StudioApp, i: usize) {
+    let rows = comment_rows(app.session.deck(), &app.ui, app.current_slide_index());
+    let id = (rows.ok()).and_then(|rows| Some(rows.get(i)?.comment.id.clone()));
+    if let Some(d) = app.right_drawer.as_mut() {
+        d.selected = i;
+        d.row_selected = id.is_some();
+        d.row_comment = id;
+    }
+}
+
+/// The comment being edited, unless it is the author name.
+fn edited_comment(ui: &StudioUiState) -> Option<&str> {
+    (ui.editing_comment_id.as_deref()).filter(|id| *id != AUTHOR_EDIT)
+}
+
+/// The edited comment left the list and no other row was picked, so `selected` is only an old
+/// position that no command may use.
+fn edit_orphaned(app: &StudioApp, rows: &[CommentRow]) -> bool {
+    !app.right_drawer.as_ref().is_some_and(|d| d.row_selected)
+        && edited_comment(&app.ui).is_some_and(|id| rows.iter().all(|r| r.comment.id != id))
+}
+
+/// Keys return from the canvas to the drawer: pick the comment being edited again.
+pub(super) fn refocus(app: &mut StudioApp) {
+    let review = |d: &RightDrawerState| d.kind == DrawerKind::Review && !d.row_selected;
+    let (true, Some(id)) = (
+        app.right_drawer.as_ref().is_some_and(review),
+        edited_comment(&app.ui),
+    ) else {
+        return;
+    };
+    let rows = comment_rows(app.session.deck(), &app.ui, app.current_slide_index());
+    if let Some(i) = (rows.ok()).and_then(|rows| rows.iter().position(|r| r.comment.id == id)) {
+        pick_row(app, i);
+    }
+}
+
+/// Drop a picked comment or animation row that the changed deck or slide no longer shows.
+pub(super) fn recheck_row(app: &mut StudioApp, slide_changed: bool) {
+    let Some(d) = app.right_drawer.as_ref().filter(|d| d.row_selected) else {
+        return;
+    };
+    let deck = app.session.deck();
+    let mut comment = None;
+    let keep = match d.kind {
+        DrawerKind::Review if slide_changed && !app.ui.comment_deck_wide => false,
+        DrawerKind::Review => {
+            let rows = comment_rows(deck, &app.ui, app.current_slide_index()).unwrap_or_default();
+            comment = rows.get(d.selected).map(|r| r.comment.id.clone());
+            // A later row can move into the place of a vanished comment.
+            let edited = edited_comment(&app.ui).filter(|id| d.row_comment.as_deref() == Some(*id));
+            comment.is_some() && edited.is_none_or(|id| rows.iter().any(|r| r.comment.id == id))
+        }
+        DrawerKind::Animations => {
+            let list = deck.slide_animations(app.ui.selected_slide_id);
+            !slide_changed && app.ui.anim_selected < list.map_or(0, |l| l.len())
+        }
+        _ => true,
+    };
+    if let Some(d) = app.right_drawer.as_mut() {
+        d.row_selected = keep;
+        d.row_comment = comment;
+    }
+}
+
 fn finish_edit(app: &mut StudioApp) {
     app.ui.editing_comment_id = None;
     if let Some(d) = app.right_drawer.as_mut() {
@@ -450,9 +516,7 @@ fn edit_comment(app: &mut StudioApp, i: usize) -> Result<()> {
     let c = &rows.get(i).context("Select a comment")?.comment;
     let (id, text) = (c.id.clone(), c.text.clone());
     begin_edit(app, id, text);
-    if let Some(d) = app.right_drawer.as_mut() {
-        d.selected = i
-    }
+    pick_row(app, i);
     Ok(())
 }
 
@@ -470,9 +534,7 @@ fn jump_to_comment(app: &mut StudioApp, i: usize) {
     {
         canvas_edit::select(app, [id])
     }
-    if let Some(d) = app.right_drawer.as_mut() {
-        d.selected = i
-    }
+    pick_row(app, i);
 }
 
 /// Clicks on the drawer's own controls; `None` leaves the rest to the list.
@@ -481,6 +543,7 @@ fn drawer_click(app: &mut StudioApp, kind: DrawerKind, hit: StudioHit) -> Option
         if let Some(d) = app.right_drawer.as_mut() {
             d.selected = 0;
             d.scroll = 0;
+            d.row_selected = false;
         }
     };
     let result = match (kind, hit) {
@@ -536,8 +599,12 @@ fn review(app: &mut StudioApp, key: KeyEvent) -> Result<()> {
     let drawer = app.right_drawer.as_mut().unwrap();
     navigate(&mut drawer.selected, comments.len(), key.code);
     if matches!(key.code, Up | Down) {
+        let selected = drawer.selected;
+        pick_row(app, selected);
         return Ok(());
     }
+    let orphaned = edit_orphaned(app, &comments);
+    let drawer = app.right_drawer.as_mut().unwrap();
     let text = drawer.query.trim().to_owned();
     let editing = app
         .ui
@@ -558,6 +625,13 @@ fn review(app: &mut StudioApp, key: KeyEvent) -> Result<()> {
             "writes disabled by --read-only"
         }
     );
+    let missing = if ko {
+        "댓글을 찾을 수 없습니다"
+    } else {
+        "Comment not found"
+    };
+    let plain_enter = key.code == Enter && !key.modifiers.contains(KeyModifiers::CONTROL);
+    ensure!(!orphaned || plain_enter, "{missing}");
     let current = || {
         comments.get(drawer.selected).context(if ko {
             "댓글을 선택하세요"
@@ -582,11 +656,7 @@ fn review(app: &mut StudioApp, key: KeyEvent) -> Result<()> {
             let row = comments
                 .iter()
                 .find(|r| r.comment.id == id)
-                .context(if ko {
-                    "댓글을 찾을 수 없습니다"
-                } else {
-                    "Comment not found"
-                })?;
+                .context(missing)?;
             PptxEdit::EditComment {
                 slide_id: row.slide_id,
                 id,
@@ -628,11 +698,12 @@ fn review(app: &mut StudioApp, key: KeyEvent) -> Result<()> {
                 .map_or(CommentAnchor::Slide, CommentAnchor::Shape),
         },
     };
-    app.apply_deck_edits(std::slice::from_ref(&edit), None)?;
-    let drawer = app.right_drawer.as_mut().unwrap();
-    if matches!(edit, PptxEdit::AddComment { .. }) {
-        drawer.selected = comments.iter().filter(|r| r.slide_index <= active).count()
+    let changed = app.apply_labeled_edits(std::slice::from_ref(&edit), None, None)?;
+    if changed && matches!(edit, PptxEdit::AddComment { .. }) {
+        let row = comments.iter().filter(|r| r.slide_index <= active).count();
+        pick_row(app, row);
     }
+    let drawer = app.right_drawer.as_mut().unwrap();
     if matches!(edit, PptxEdit::DeleteComment { .. }) {
         drawer.selected = drawer.selected.min(comments.len().saturating_sub(2))
     }
@@ -687,11 +758,18 @@ pub fn handle_event(app: &mut StudioApp, event: &Event) -> Option<InputOutcome> 
     }
     let kind = app.right_drawer.as_ref()?.kind;
     if matches!(event,Event::Key(k) if k.code==Esc) && app.ui.editing_comment_id.is_some() {
+        let rows = comment_rows(app.session.deck(), &app.ui, app.current_slide_index());
+        let orphaned = edit_orphaned(app, &rows.unwrap_or_default());
         finish_edit(app);
+        if orphaned {
+            // The next Delete must not reach another comment or an earlier selected shape.
+            app.leave_drawer();
+            canvas_edit::select(app, []);
+        }
         return Some(InputOutcome::Base);
     }
     if matches!(event,Event::Key(k) if k.code==Esc) {
-        app.right_drawer = None;
+        app.close_drawer();
         app.editor = Editor::new(app.ui.ime_hangul);
         return Some(InputOutcome::Base);
     }
@@ -957,7 +1035,12 @@ fn scroll_to_selection(app: &mut StudioApp, area: Rect, wheel: bool) {
     if wheel {
         let visible = &list.rows[d.scroll..list.rows.len().min(d.scroll + height)];
         if let (Some(first), Some(last)) = (visible.first(), visible.last()) {
-            d.selected = d.selected.clamp(first.0, last.0);
+            let row = d.selected.clamp(first.0, last.0);
+            let moved = row != d.selected;
+            d.selected = row;
+            if moved && d.kind == DrawerKind::Review && app.drawer_focus {
+                pick_row(app, row);
+            }
         }
     } else if let Some(start) = list.rows.iter().position(|(i, _)| *i == d.selected) {
         let end = list.rows.partition_point(|(i, _)| *i <= d.selected);

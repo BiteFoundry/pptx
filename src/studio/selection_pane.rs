@@ -514,7 +514,7 @@ pub fn handle_key(app: &mut StudioApp, key: KeyEvent) -> InputOutcome {
 fn pane_key(app: &mut StudioApp, key: KeyEvent) -> Result<bool> {
     use KeyCode::*;
     if key.code == Esc {
-        app.drawer_focus = false;
+        app.leave_drawer();
         return Ok(true);
     }
     let alt = key.modifiers.contains(KeyModifiers::ALT);

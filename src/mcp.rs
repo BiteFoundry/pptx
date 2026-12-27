@@ -18,6 +18,9 @@ use bitefoundry_mcp::{
     McpServerConfig, McpToolDef, OpSpec, ToolCallOutput, ToolCallResponse,
     DEFAULT_MAX_OUTPUT_CHARS,
 };
+use bitefoundry_serve::studio_bridge::{
+    fetch_selection, post_goto, trim_text_preview, StudioClientError,
+};
 use catalog::{CATALOG, TOOLS};
 use serde_json::{json, Map, Value};
 
@@ -135,6 +138,8 @@ impl PptxMcp {
                 flat.get("detail") == Some(&json!(true)),
             )
             .and_then(|v| ToolCallOutput::json_structured(&v).map_err(bad))
+        } else if spec.op == "selection" {
+            self.selection(&args["path"])
         } else {
             let path = args.get("dir").unwrap_or(&args["path"]);
             flat.insert("path".into(), path.clone());
@@ -144,12 +149,32 @@ impl PptxMcp {
         result.unwrap_or_else(|e| failed(None, Some(spec), &e))
     }
 
+    /// What the Studio that has `path` open shows. Over the output budget only the text shrinks.
+    fn selection(&self, path: &Value) -> ops::Result<ToolCallOutput> {
+        let path = self.scope.resolve(path.as_str().unwrap_or_default())?;
+        let snapshot = fetch_selection("pptx", &path).map_err(studio_error)?;
+        let mut value = serde_json::to_value(snapshot).map_err(bad)?;
+        trim_text_preview(&mut value, self.max_output_chars);
+        ToolCallOutput::json_structured(&value).map_err(bad)
+    }
+
+    /// Move the view of the Studio that has `path` open. The file is neither read nor saved.
+    fn goto(&self, path: &Value, target: &Value) -> ops::Result<ToolCallOutput> {
+        let path = self.scope.resolve(path.as_str().unwrap_or_default())?;
+        let shown = post_goto("pptx", &path, target).map_err(studio_error)?;
+        ToolCallOutput::json_structured(&shown).map_err(bad)
+    }
+
     fn edit(&self, mut args: Value) -> ToolCallOutput {
         apply_defaults(&mut args);
         let specs = match CATALOG.validate_edit_request(&args) {
             Ok(specs) => specs,
             Err(output) => return output,
         };
+        if specs[0].op == "goto" {
+            let result = self.goto(&args["path"], &args["ops"][0]["params"]);
+            return result.unwrap_or_else(|e| failed(Some(0), Some(specs[0]), &e));
+        }
         let mut root = args.as_object().cloned().unwrap_or_default();
         let ops = root.remove("ops").unwrap_or_default();
         let mut edits: Vec<_> = (specs.iter().zip(ops.as_array().into_iter().flatten()))
@@ -214,6 +239,10 @@ impl PptxMcp {
         let path = self.scope.resolve(path.as_str().unwrap_or_default());
         path.is_ok_and(|p| matches!(p.try_exists(), Ok(false)))
     }
+}
+
+fn studio_error(err: StudioClientError) -> OpsError {
+    OpsError::Conflict(err.to_string())
 }
 
 fn kebab(name: &str) -> String {

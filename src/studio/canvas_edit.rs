@@ -363,7 +363,7 @@ fn snap(
 }
 
 /// Every shape with the children of each group after it.
-fn flat(shapes: &[ShapeNode]) -> Vec<&ShapeNode> {
+pub(super) fn flat(shapes: &[ShapeNode]) -> Vec<&ShapeNode> {
     let mut out = vec![];
     for s in shapes {
         out.push(s);
@@ -2095,7 +2095,7 @@ fn caret_at(scene: &SlideScene, id: u32, cell: Option<Cell>, p: Pt) -> Option<us
         .map(|(at, _)| at)
 }
 
-fn owns(s: &ShapeNode, id: u32) -> bool {
+pub(super) fn owns(s: &ShapeNode, id: u32) -> bool {
     s.id == id
         || matches!(&s.kind, ShapeKind::Group { children, .. } if children.iter().any(|c| owns(c, id)))
 }
@@ -2557,6 +2557,25 @@ fn zoom_at(app: &mut StudioApp, px: Pt, factor: f32) {
     let s = app.viewport.scale_px_per_pt.max(1e-6);
     app.ui.pan_pt = [(at[0] - px[0]) / s, (at[1] - px[1]) / s];
     place(app);
+}
+
+/// Center a zoomed view on `shape` when its center is outside the canvas.
+pub(super) fn reveal(app: &mut StudioApp, shape: &ShapeNode) {
+    let Some(x) = transform(shape).filter(|_| !app.ui.zoom_fit) else {
+        return;
+    };
+    place(app);
+    let v = app.viewport;
+    let center = [
+        (x.off_x + x.ext_cx / 2) as f32 / EMU,
+        (x.off_y + x.ext_cy / 2) as f32 / EMU,
+    ];
+    let px = v.pt_to_px(center);
+    let inside = |i: usize| (v.canvas_px[i]..v.canvas_px[i] + v.canvas_px[i + 2]).contains(&px[i]);
+    if !(inside(0) && inside(1)) {
+        app.ui.pan_pt = [center[0] - v.slide_w_pt / 2., center[1] - v.slide_h_pt / 2.];
+        place(app);
+    }
 }
 
 fn pan_by(app: &mut StudioApp, axis: usize, d: f32) {

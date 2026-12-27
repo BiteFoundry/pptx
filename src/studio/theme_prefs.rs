@@ -764,8 +764,7 @@ pub(super) fn handle_drawer_event(app: &mut StudioApp, event: &Event) -> Option<
             Some(InputOutcome::Base)
         }
         Event::Key(k) if k.code == KeyCode::Esc => {
-            app.right_drawer = None;
-            app.drawer_focus = false;
+            app.close_drawer();
             Some(InputOutcome::Base)
         }
         Event::Key(k) if app.drawer_focus && k.kind != KeyEventKind::Release => {
@@ -918,8 +917,17 @@ fn select_animation(app: &mut StudioApp, i: usize) -> Result<()> {
     if let Some(a) = list.get(i) {
         app.ui.anim_selected = i;
         canvas_edit::select(app, [a.target_shape_id]);
+        pick_animation(app);
     }
     Ok(())
+}
+
+/// The focused drawer's keys now act on the animation the user chose.
+fn pick_animation(app: &mut StudioApp) {
+    let drawer = app.right_drawer.as_mut();
+    if let Some(d) = drawer.filter(|d| app.drawer_focus && d.kind == DrawerKind::Animations) {
+        d.row_selected = true;
+    }
 }
 
 /// The animation the ribbon acts on: the selected row, unless a shape the
@@ -998,6 +1006,7 @@ fn move_animation(app: &mut StudioApp, ctn_id: u32, delta: isize) -> Result<()> 
     };
     if app.apply_labeled_edits(&[edit], Some(action.label(app.ui.ko)), None)? {
         app.ui.anim_selected = order;
+        pick_animation(app);
     }
     Ok(())
 }

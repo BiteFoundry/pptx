@@ -2036,14 +2036,15 @@ fn mcp_maps_all_operations_without_losing_fields() {
         let lost: Vec<_> = want.difference(&have).collect();
         assert!(lost.is_empty(), "{}: {lost:?}", spec.name);
     }
-    ops.insert("diff".into());
+    // Only MCP has these: `diff` is a package command on the CLI, the others talk to a Studio.
+    ops.extend(["diff", "selection", "goto"].map(String::from));
     let listed: BTreeSet<_> = CATALOG.specs().iter().map(|s| s.op.clone()).collect();
     assert_eq!(listed, ops);
     let reads = CATALOG
         .specs()
         .iter()
         .filter(|s| s.mode == OpMode::ReadOnly);
-    assert_eq!(reads.count(), 13);
+    assert_eq!(reads.count(), 14);
 }
 
 #[tokio::test]

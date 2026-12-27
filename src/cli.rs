@@ -49,6 +49,9 @@ pub struct UiFlags {
     /// Use Korean menus and input
     #[arg(long)]
     pub ko: bool,
+    /// Do not let local agents read the selection or move the view
+    #[arg(long)]
+    pub no_bridge: bool,
 }
 
 fn interactive(cmd: Command) -> Command {
@@ -338,12 +341,7 @@ pub async fn run(cli: ArgMatches) -> Result<()> {
             if ro || root.is_some() {
                 return crate::studio::run_scoped(file.as_deref(), flags, scope, ro);
             }
-            return crate::studio::run_studio(
-                file.as_deref(),
-                flags.protocol,
-                flags.text_ui,
-                flags.ko,
-            );
+            return crate::studio::run_studio(file.as_deref(), flags);
         }
         Some(("mcp", _)) => return mcp::run(ro, root, max).await,
         Some(("serve", s)) => {

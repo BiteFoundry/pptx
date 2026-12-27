@@ -31,6 +31,7 @@ const READS: &[(&str, &str, &str, &str)] = &[
     ("list_charts", "objects", "Charts with slide_id, shape_id, kind, title and series", "slide-id?"),
     ("list_media", "objects", "Embedded media with MIME type, size and referencing slides", ""),
     ("list_sections", "slides", "Sections and custom shows with their slide IDs", ""),
+    ("selection", "studio", "Slide and shapes the user has selected in the open Studio; dirty means unsaved edits are on screen", ""),
 ];
 
 /// `(op, action, category, summary, params)` for `pptx_edit`. `@name` expands to a field group.
@@ -105,6 +106,7 @@ const EDITS: &[(&str, &str, &str, &str, &str)] = &[
     ("theme", "", "design", "Apply DrawingML theme XML to the slides of a master_part from list_themes", "master-part theme-xml"),
     ("sanitize", "", "deck", "Remove the selected properties, thumbnail, comments, notes or hidden slides", "confirm doc-props?+ thumbnail? comments?+ notes? hidden-slides?"),
     ("index", "", "search", "Build or refresh the local search index of the decks under dir", ""),
+    ("goto", "", "studio", "Show a slide, and select shape_id, in the open Studio. Saves nothing; refused while the user is editing", "slide-id shape-id?+"),
 ];
 
 fn sample(op: &str, key: &str) -> Value {
@@ -227,6 +229,9 @@ pub static CATALOG: LazyLock<OpCatalog> = LazyLock::new(|| {
             let (mode, root, example) = if op == "index" {
                 let example = json!({"dir":"decks","ops":[item]});
                 (StandaloneEdit, root("dir"), example)
+            } else if op == "goto" {
+                let example = json!({"path":"deck.pptx","ops":[item]});
+                (StandaloneEdit, root("path"), example)
             } else {
                 let fields = std::iter::once("path").chain(SAVE.split_whitespace());
                 let mode = match op {
@@ -316,7 +321,7 @@ pub static TOOLS: LazyLock<Vec<McpToolDef>> = LazyLock::new(|| {
         ),
         destructive(
             "pptx_edit",
-            "Apply ops to one deck in order and save once; if any op fails the file stays unchanged and the error names its op_index. Example: {\"path\":\"deck.pptx\",\"ops\":[{\"op\":\"shape\",\"action\":\"add\",\"params\":{\"slide_id\":256,\"text\":\"Q4\"}}]}. Saves in place or to output_path. sanitize and index (takes dir) must be the only op. Deleting a slide with content and sanitize need confirm: true. A signed deck needs a new output_path and strip_signatures. Saving .pptm as .pptx needs strip_macros or allow_macro_loss. pptx_help gives actions and params.",
+            "Apply ops to one deck in order and save once; if any op fails the file stays unchanged and the error names its op_index. Example: {\"path\":\"deck.pptx\",\"ops\":[{\"op\":\"shape\",\"action\":\"add\",\"params\":{\"slide_id\":256,\"text\":\"Q4\"}}]}. Saves in place or to output_path. sanitize, goto and index (takes dir) must be the only op. Deleting a slide with content and sanitize need confirm: true. A signed deck needs a new output_path and strip_signatures. Saving .pptm as .pptx needs strip_macros or allow_macro_loss. pptx_help gives actions and params.",
             edit,
         ),
         destructive(
