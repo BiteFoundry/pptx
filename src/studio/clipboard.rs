@@ -800,13 +800,24 @@ pub(super) fn copy_text(text: String) -> Result<()> {
     CLIP.with_borrow_mut(|clip| clip.write(text, None, None))
 }
 
-/// The text to paste into an open editor. Like every paste, it ends a pending slide move.
+/// The clipboard's text.
+pub(super) fn text() -> String {
+    CLIP.with_borrow_mut(|clip| clip.read().to_owned())
+}
+
+/// The text to paste into an open editor of several lines.
 pub(super) fn paste_text() -> String {
-    CLIP.with_borrow_mut(|clip| {
-        let text = clip.read().to_owned();
-        clip.moving_slide &= text.is_empty();
-        text
-    })
+    let text = text();
+    text_pasted(&text, true);
+    text
+}
+
+/// A field took `text`. Like every paste, that ends a pending slide move, unless nothing went in:
+/// a field of one line drops the line breaks.
+pub(super) fn text_pasted(text: &str, multiline: bool) {
+    if text.contains(|c| multiline || !matches!(c, '\r' | '\n')) {
+        cancel_slide_move();
+    }
 }
 
 fn escape(s: &str) -> String {

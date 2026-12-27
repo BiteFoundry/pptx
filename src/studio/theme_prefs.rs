@@ -1992,6 +1992,9 @@ pub fn handle_theme_picker_paste(app: &mut StudioApp, text: &str) -> InputOutcom
         return InputOutcome::Base;
     };
     let outcome = picker.handle_paste(text);
+    if !matches!(outcome, ThemePickerOutcome::None) {
+        super::clipboard::cancel_slide_move();
+    }
     apply_picker_outcome(app, outcome)
 }
 

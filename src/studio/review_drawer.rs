@@ -868,6 +868,7 @@ pub fn handle_event(app: &mut StudioApp, event: &Event) -> Option<InputOutcome> 
         }
         Event::Paste(text) => {
             app.editor.paste(&mut drawer.query, text, false);
+            super::clipboard::text_pasted(text, false);
             KeyEvent::new(Null, KeyModifiers::NONE)
         }
         _ => return None,

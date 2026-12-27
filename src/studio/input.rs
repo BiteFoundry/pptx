@@ -1,6 +1,6 @@
 //! Translate terminal events into Studio actions and the smallest necessary repaint.
 use super::{
-    actions,
+    actions, clipboard,
     dialogs::{self, DialogOutcome},
     selection_pane, slideshow, theme_prefs, ActionId, DirtySlots, DrawerKind, EditMode,
     FormatPainterMode, RibbonPopover, RibbonTabId, StudioApp, StudioHit, ViewMode,
@@ -282,6 +282,22 @@ fn route(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome {
             _ => Ignored,
         };
     }
+    let ev = match ev {
+        // Ctrl+V pastes into the focused field like the terminal does.
+        Event::Key(k)
+            if k.modifiers == KeyModifiers::CONTROL
+                && matches!(k.code, KeyCode::Char('v' | 'V'))
+                && field_focused(app) =>
+        {
+            let text = clipboard::text();
+            if text.is_empty() {
+                app.toasts.error("Clipboard is empty");
+                return Base;
+            }
+            Event::Paste(text)
+        }
+        ev => ev,
+    };
     if matches!(app.ui.edit_mode, EditMode::ThemePicker) {
         return match ev {
             Event::Key(k) => theme_prefs::handle_theme_picker_key(app, k),
@@ -301,6 +317,9 @@ fn route(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome {
         };
     }
     if let Some(outcome) = super::export_dialog::handle_event(app, &ev) {
+        if let Event::Paste(s) = &ev {
+            clipboard::text_pasted(s, false);
+        }
         return outcome;
     }
     if app.ui.active_popover.is_some() {
@@ -329,6 +348,9 @@ fn route(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome {
     // The open find bar takes its clicks, and its keys and pastes while focused.
     if matches!(app.ui.edit_mode, EditMode::Normal) {
         if let Some(outcome) = super::chrome::handle_find_event(app, &ev) {
+            if let Event::Paste(s) = &ev {
+                clipboard::text_pasted(s, false);
+            }
             return outcome;
         }
     }
@@ -374,6 +396,7 @@ fn route(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome {
         Event::Paste(s) => match &mut app.ui.edit_mode {
             EditMode::Palette(state) => {
                 app.editor.paste(&mut state.query, &s, false);
+                clipboard::text_pasted(&s, false);
                 state.selected = 0;
                 Base
             }
@@ -384,6 +407,7 @@ fn route(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome {
             | EditMode::InsertLinkUrl => {
                 let multiline = matches!(app.ui.edit_mode, EditMode::InlineText { .. });
                 app.editor.paste(&mut app.draft, &s, multiline);
+                clipboard::text_pasted(&s, multiline);
                 draft_damage(app)
             }
             _ => Ignored,
@@ -392,12 +416,29 @@ fn route(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome {
     }
 }
 
+/// The comment or search field of a drawer has the keyboard.
+fn drawer_typing(app: &StudioApp) -> bool {
+    app.drawer_focus
+        && (app.right_drawer.as_ref())
+            .is_some_and(|d| matches!(d.kind, DrawerKind::Review | DrawerKind::Files))
+}
+
+/// A text field has the keyboard. The notes and shape text editors read the clipboard themselves.
+fn field_focused(app: &StudioApp) -> bool {
+    match &app.ui.edit_mode {
+        EditMode::Normal => (app.ui.find.open && app.ui.find.focused) || drawer_typing(app),
+        EditMode::InlineText {
+            shape_id, is_notes, ..
+        } => !is_notes && (shape_id.is_none() || app.inline_target.is_none()),
+        EditMode::Confirm(_) | EditMode::Help => false,
+        _ => true,
+    }
+}
+
 /// R and K answer the changed-on-disk banner, unless something else takes the key.
 fn banner_key(app: &mut StudioApp, k: KeyEvent) -> bool {
     // An empty comment or search field takes its first letter.
-    let typing = app.drawer_focus
-        && (app.right_drawer.as_ref())
-            .is_some_and(|d| matches!(d.kind, DrawerKind::Review | DrawerKind::Files));
+    let typing = drawer_typing(app);
     let command = (k.modifiers).intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
     if !app.external_changed || typing || command || app.has_active_interaction() {
         return false;
@@ -610,7 +651,7 @@ fn shortcut(app: &mut StudioApp, k: KeyEvent) -> InputOutcome {
                 app.manip = Default::default();
                 app.ui.drag_reorder = None;
                 app.ui.notes_drag = None;
-                super::clipboard::cancel_slide_move();
+                clipboard::cancel_slide_move();
                 return Base;
             }
             _ => return Ignored,

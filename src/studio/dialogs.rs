@@ -1135,6 +1135,7 @@ pub fn handle_dialog_event(
             match field.kind.buffer_mut() {
                 Some(value) => {
                     editor.paste(value, s, multiline);
+                    super::clipboard::text_pasted(s, multiline);
                     Redraw
                 }
                 None => Ignored,
