@@ -1,7 +1,7 @@
 # pptx
 
 A pure-Rust terminal presentation studio for ISO/IEC 29500 files (`.pptx` and `.pptm`).
-Author, format, present (`F5` slideshow, `P`/`H` Presenter View), audit, and export slide decks interactively—or drive the same 37 typed operations from the CLI, local HTTP API, and both MCP transports (`stdio` and Streamable HTTP).
+Author, format, present (`F5` slideshow, `P`/`H` Presenter View), audit, and export slide decks interactively—or drive the same 37 typed operations from the CLI, local HTTP API, and 7 MCP tools over `stdio` and Streamable HTTP.
 
 [![BiteFoundry/pptx MCP server](https://glama.ai/mcp/servers/BiteFoundry/pptx/badges/score.svg)](https://glama.ai/mcp/servers/BiteFoundry/pptx)
 
@@ -87,15 +87,28 @@ Updating chart series also updates the embedded workbook.
 | --- | --- |
 | Read (13) | `info`, `outline`, `get`, `find`, `audit`, `list-layouts`, `list-themes`, `list-comments`, `list-charts`, `list-media`, `list-sections`, `slide-preview`, `search` |
 | Write (24) | `new`, `edit`, `slide`, `shape`, `text`, `group`, `align`, `connector`, `picture`, `table`, `chart`, `notes`, `comment`, `hyperlink`, `section`, `transition`, `theme`, `replace`, `fill`, `sanitize`, `import-markdown`, `export`, `print`, `index` |
-| CLI-only (5) | `merge`, `split`, `diff`, `core-properties`, `custom-show` (kebab-case flags; outside MCP/HTTP to keep the 37-tool schema compact) |
+| CLI-only (5) | `merge`, `split`, `diff`, `core-properties`, `custom-show` (kebab-case flags; `diff` is also a `pptx_inspect` op) |
 
 The loopback server prints its address and bearer token to stderr. Send `Authorization: Bearer <token>`.
 All operations accept JSON at `POST /api/<operation>`. Reads also accept query parameters such as
-`GET /api/get?path=review.pptx&slide_id=256`. Streamable HTTP at `POST /mcp` and stdio via `pptx mcp`
-expose tools named `pptx_<operation>`.
+`GET /api/get?path=review.pptx&slide_id=256`.
 
-- `--root DIR` confines file arguments to `DIR`. `--read-only` exposes the 13 reads and blocks writes.
+Streamable HTTP at `POST /mcp` and stdio via `pptx mcp` expose the operations through 7 tools:
+
+| Tool | Use |
+| --- | --- |
+| `pptx_help` | List ops, or return the schema and a full example for one `op` and `action` |
+| `pptx_get` | Read the whole deck in pages, or one slide with `slide_id` |
+| `pptx_inspect` | Run one read-only op: `{"op":"find","path":"deck.pptx","params":{"query":"revenue"}}` |
+| `pptx_new` | Create a blank deck at `output_path` |
+| `pptx_edit` | Apply `ops` in order and save once: `{"path":"deck.pptx","ops":[{"op":"notes","action":"set","params":{"slide_id":256,"text":"Forecast"}}]}` |
+| `pptx_export`, `pptx_print` | Export to files, or print with `confirm` |
+
+MCP names use snake_case, such as `list_layouts` and `z_order`. `search` and `index` take `dir`, and `fill` takes a `vars` object. A failed `pptx_edit` leaves the file unchanged and names the zero-based `op_index`.
+
+- `--root DIR` confines file arguments to `DIR`. `--read-only` exposes the 13 reads (`pptx_help`, `pptx_get` and `pptx_inspect` over MCP) and blocks writes.
 - Printing, sanitizing and deleting a non-empty slide require `--confirm` or `"confirm": true`. An `edit` batch saves once.
+- Importing Markdown appends slides. It replaces the first slide of a deck that is still blank and unedited.
 - Edits check for external changes before replacing the source. Reopen the changed file or use `--output-path` for a new copy. Signed decks require a distinct destination and `--strip-signatures`. Saving macro-enabled content as `.pptx` requires `--allow-macro-loss` or `--strip-macros`.
 - The output budget defaults to 32000 characters. Continue `get` with `next_offset` as `offset`. For split slides also pass `next_char_offset` as `char_offset` and concatenate the `fragment` strings before parsing.
 

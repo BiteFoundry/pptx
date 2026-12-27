@@ -7,7 +7,7 @@ use crate::{
         self,
         schemas::{Method, SPECS},
     },
-    mcp::{PptxMcp, SERVER_NAME},
+    mcp::{self, PptxMcp},
     ops::{OpsError, PathScope},
 };
 use anyhow::Result;
@@ -20,9 +20,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use bitefoundry_serve::{
-    bind_and_serve, default_http_mcp_config, mcp_router, ApiError, ServeOptions,
-};
+use bitefoundry_serve::{bind_and_serve, mcp_router, ApiError, ServeOptions};
 use serde_json::Value;
 #[derive(Clone)]
 struct AppState {
@@ -78,9 +76,7 @@ pub fn router(scope: PathScope, read_only: bool) -> Router {
 
 pub fn router_with_budget(scope: PathScope, read_only: bool, max_output_chars: usize) -> Router {
     let mcp = mcp_router(
-        default_http_mcp_config(SERVER_NAME, env!("CARGO_PKG_VERSION"))
-            .with_read_only(read_only)
-            .with_max_output_chars(max_output_chars),
+        mcp::config(read_only).with_max_output_chars(max_output_chars),
         Arc::new(PptxMcp::new(scope.clone()).with_max_output_chars(max_output_chars)),
     );
     let mut app = Router::new();

@@ -25,17 +25,81 @@ pub fn isolated_index(test: &str) -> anyhow::Result<bool> {
     Ok(false)
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Transport {
     Cli,
     Http,
     StdioMcp,
     Stream,
 }
+/// The MCP tool and arguments for a CLI or HTTP operation and its flat arguments.
+pub fn mcp_call(name: &str, args: &Value) -> (String, Value) {
+    const ROOT: [&str; 6] = [
+        "path",
+        "output_path",
+        "strip_signatures",
+        "strip_macros",
+        "allow_macro_loss",
+        "force_unprotect",
+    ];
+    let snake = |s: &str| s.replace('-', "_");
+    let mut args = args.as_object().unwrap().clone();
+    let item = |op: &str, mut params: serde_json::Map<String, Value>| {
+        let mut item = json!({"op":snake(op)});
+        if let Some(action) = params.remove("action") {
+            item["action"] = json!(snake(action.as_str().unwrap()));
+        }
+        if let Some(Value::Array(values)) = params.remove("values") {
+            let vars = values.iter();
+            let vars = vars.map(|v| (v["key"].as_str().unwrap().to_owned(), v["value"].clone()));
+            params.insert("vars".into(), Value::Object(vars.collect()));
+        }
+        if !params.is_empty() {
+            item["params"] = Value::Object(params);
+        }
+        item
+    };
+    let read = pptx_cli::api::TOOLS
+        .iter()
+        .any(|t| t.is_read_only() && t.name == format!("pptx_{name}"));
+    let (tool, args) = match name {
+        "get" | "export" | "print" => (name, Value::Object(args)),
+        "new" => (name, json!({"output_path":args["path"]})),
+        "index" => ("edit", json!({"dir":args["path"],"ops":[{"op":"index"}]})),
+        "edit" => {
+            let edits = args.remove("edits").unwrap_or_default();
+            args.insert(
+                "ops".into(),
+                (edits.as_array().into_iter().flatten())
+                    .map(|edit| {
+                        let mut edit = edit.as_object().unwrap().clone();
+                        let op = edit.remove("op").unwrap();
+                        item(op.as_str().unwrap(), edit)
+                    })
+                    .collect(),
+            );
+            (name, Value::Object(args))
+        }
+        _ if read => {
+            let path = args.remove("path").unwrap();
+            let mut call = item(name, args);
+            call[if name == "search" { "dir" } else { "path" }] = path;
+            ("inspect", call)
+        }
+        _ => {
+            let (root, params) = args.into_iter().partition(|(k, _)| ROOT.contains(&&**k));
+            let mut root = Value::Object(root);
+            root["ops"] = json!([item(name, params)]);
+            ("edit", root)
+        }
+    };
+    (format!("pptx_{tool}"), args)
+}
+
 pub struct Client<'a> {
     root: &'a Path,
     app: Router,
-    transport: Transport,
+    pub transport: Transport,
     read_only: bool,
 }
 
@@ -55,7 +119,8 @@ impl<'a> Client<'a> {
         }
         let mcp = matches!(self.transport, StdioMcp | Stream);
         let body = if mcp {
-            json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":format!("pptx_{name}"),"arguments":args}})
+            let (tool, args) = mcp_call(name, &args);
+            json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":tool,"arguments":args}})
         } else {
             args
         };

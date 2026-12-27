@@ -383,16 +383,25 @@ async fn exercise(root: &Path, transport: Transport) -> anyhow::Result<()> {
         json!({"slide_id":256,"rows":[["A","B"],["C","D"]]}),
     )
     .await;
-    for action in [
-        "insert-row",
-        "insert-col",
-        "delete-row",
-        "delete-col",
-        "merge",
-        "unmerge",
-        "set-cell",
+    let mcp = matches!(transport, Transport::Stream | Transport::StdioMcp);
+    for (action, own) in [
+        ("insert-row", "index"),
+        ("insert-col", "index"),
+        ("delete-row", "index"),
+        ("delete-col", "index"),
+        ("merge", "row_span col_span"),
+        ("unmerge", ""),
+        ("set-cell", "text"),
     ] {
-        api.run("table",json!({"slide_id":256,"shape_id":7,"action":action,"index":1,"row":0,"col":0,"row_span":2,"col_span":2,"text":"Budget"})).await;
+        let mut args = json!({"slide_id":256,"shape_id":7,"action":action,"index":1,"row":0,"col":0,"row_span":2,"col_span":2,"text":"Budget"});
+        if mcp {
+            // MCP rejects the fields an action ignores. The CLI and HTTP API accept them.
+            args.as_object_mut().unwrap().retain(|k, _| {
+                !["index", "row_span", "col_span", "text"].contains(&&**k)
+                    || own.split(' ').any(|f| f == k)
+            });
+        }
+        api.run("table", args).await;
     }
     api.run("chart",json!({"action":"upsert","slide_id":256,"kind":"line","series":[{"name":"A","values":[1,2],"categories":["a","b"]}]})).await;
     api.run(
@@ -516,8 +525,13 @@ async fn exercise(root: &Path, transport: Transport) -> anyhow::Result<()> {
         257
     );
     for op in ["print", "export", "index", "sanitize"] {
-        api.reject("edit", json!({"edits":[{"op":op}]}), "non-internal")
-            .await;
+        let reason = match op {
+            "print" | "export" if mcp => "unknown op",
+            _ if mcp => "must be the only item",
+            _ => "non-internal",
+        };
+        let edits = json!([{"op":op},{"op":"slide","action":"add"}]);
+        api.reject("edit", json!({"edits":edits}), reason).await;
     }
     for name in ["print", "sanitize"] {
         api.reject(name, json!({"confirm":false}), "confirm").await;

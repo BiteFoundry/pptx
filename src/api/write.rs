@@ -1099,7 +1099,38 @@ fn plan(
     })
 }
 
-pub fn run(scope: &PathScope, path: &Path, name: &str, a: &Value) -> Result<Value> {
+/// The only slide of `deck` when it is still exactly the one a new deck starts with. Shapes,
+/// background, transitions and visibility live in the slide part; layout, notes and comments in
+/// its relationships.
+fn untouched_blank_slide(deck: &PptxDeck) -> Result<Option<u32>> {
+    let [slide] = deck.slides() else {
+        return Ok(None);
+    };
+    let blank = PptxDeck::blank()?;
+    let part = &blank.slides()[0].part_path;
+    if slide.part_path != *part || !deck.sections().is_empty() || !deck.custom_shows().is_empty() {
+        return Ok(None);
+    }
+    let rels = part.replace("slides/", "slides/_rels/") + ".rels";
+    for part in [part, &rels] {
+        let (old, new) = (deck.package(), blank.package());
+        if !old.has_part(part)
+            || old.read_part(part).map_err(bad)? != new.read_part(part).map_err(bad)?
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(slide.slide_id))
+}
+
+/// Runs a write op. `failed` holds the index of the edit being applied until all are in.
+pub fn run(
+    scope: &PathScope,
+    path: &Path,
+    name: &str,
+    a: &Value,
+    failed: &mut Option<usize>,
+) -> Result<Value> {
     if matches!(name, "sanitize" | "print") && a["confirm"] != true {
         return Err(bad(format!("{name} requires confirm: true")));
     }
@@ -1168,7 +1199,11 @@ pub fn run(scope: &PathScope, path: &Path, name: &str, a: &Value) -> Result<Valu
                     }
                     _ => return Err(bad("choose markdown or markdown_path")),
                 };
-                export::import_markdown_edits(deck, &markdown)?
+                let mut edits = export::import_markdown_edits(deck, &markdown)?;
+                if let Some(slide_id) = untouched_blank_slide(deck)? {
+                    edits.push(PptxEdit::DeleteSlide { slide_id });
+                }
+                edits
             }
             _ => vec![plan(scope, deck, op, item, a["confirm"] == true)?],
         };
@@ -1179,12 +1214,15 @@ pub fn run(scope: &PathScope, path: &Path, name: &str, a: &Value) -> Result<Valu
         Ok(())
     };
     if name == "edit" {
-        for item in a["edits"].as_array().unwrap() {
+        for (i, item) in a["edits"].as_array().unwrap().iter().enumerate() {
+            *failed = Some(i);
             apply(item["op"].as_str().unwrap(), item)?
         }
     } else if name != "new" {
+        *failed = Some(0);
         apply(name, a)?
     }
+    *failed = None;
     let target = a["output_path"]
         .as_str()
         .unwrap_or(a["path"].as_str().unwrap());

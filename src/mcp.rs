@@ -1,19 +1,28 @@
 //! Presentation tools over stdio and HTTP MCP.
+//!
+//! [`catalog`] publishes 7 tools. This module rewrites their calls as the flat, kebab-case
+//! operations of [`api::execute`], which the CLI and HTTP API share.
+
+pub mod catalog;
 
 use std::path::Path;
 
 use crate::{
-    api,
-    ops::{self, PathScope},
+    api::{self, schemas},
+    ops::{self, bad, OpsError, PathScope},
 };
 use anyhow::Result;
 use bitefoundry_mcp::{
-    run_stdio, BoxFuture, McpError, McpHandler, McpServerConfig, McpToolDef, ToolCallOutput,
-    DEFAULT_MAX_OUTPUT_CHARS,
+    invalid_op_params_error, op_failed_error, run_stdio, BoxFuture, McpError, McpHandler,
+    McpServerConfig, McpToolDef, OpSpec, ToolCallOutput, DEFAULT_MAX_OUTPUT_CHARS,
 };
-use serde_json::Value;
+use catalog::{CATALOG, TOOLS};
+use serde_json::{json, Map, Value};
 
 pub const SERVER_NAME: &str = "pptx";
+const INSTRUCTIONS: &str = "Reads and edits .pptx and .pptm decks. Call pptx_help for the op list, then pptx_help with op and action for a schema and a full example. Read with pptx_get and pptx_inspect; slide IDs come from pptx_inspect op=outline and shape IDs from pptx_get. Send related changes as one pptx_edit ops list, which saves once or not at all. Errors name the failing op_index.";
+
+#[derive(Clone)]
 pub struct PptxMcp {
     scope: PathScope,
     max_output_chars: usize,
@@ -31,12 +40,183 @@ impl PptxMcp {
         self.max_output_chars = max;
         self
     }
+
+    fn call(&self, name: &str, mut args: Value) -> Result<ToolCallOutput, McpError> {
+        match name {
+            "pptx_inspect" => return Ok(self.inspect(&args)),
+            "pptx_edit" => return Ok(self.edit(args)),
+            _ => {}
+        }
+        let tool = TOOLS
+            .iter()
+            .find(|t| t.name == name)
+            .ok_or_else(|| McpError::unknown_tool(name))?;
+        if let Err(e) = schemas::validate("arguments", &args, &tool.input_schema) {
+            return Ok(ToolCallOutput::error(e.to_string()));
+        }
+        let op = match name {
+            "pptx_help" => {
+                return Ok(CATALOG.help(args["op"].as_str(), args["action"].as_str()));
+            }
+            "pptx_new" => {
+                args = json!({"path":args["output_path"]});
+                "new"
+            }
+            _ => name.trim_start_matches("pptx_"),
+        };
+        match api::execute(&self.scope, op, &args, self.max_output_chars) {
+            Err(OpsError::BadRequest(message)) => Ok(ToolCallOutput::error(message)),
+            other => other.map_err(Into::into),
+        }
+    }
+
+    fn inspect(&self, args: &Value) -> ToolCallOutput {
+        let spec = match CATALOG.validate_inspect_request(args) {
+            Ok(spec) => spec,
+            Err(output) => return output,
+        };
+        let mut flat = flat_params(spec, &args["params"]);
+        let result = if spec.op == "diff" {
+            let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+            let (path, other) = (text(&args["path"]), text(&flat["other"]));
+            ops::diff(
+                &self.scope,
+                &path,
+                &other,
+                flat.get("detail") == Some(&json!(true)),
+            )
+            .and_then(|v| ToolCallOutput::json_structured(&v).map_err(bad))
+        } else {
+            let path = args.get("dir").unwrap_or(&args["path"]);
+            flat.insert("path".into(), path.clone());
+            let args = Value::Object(flat);
+            api::execute(&self.scope, &kebab(&spec.op), &args, self.max_output_chars)
+        };
+        result.unwrap_or_else(|e| failed(None, Some(spec), &e))
+    }
+
+    fn edit(&self, mut args: Value) -> ToolCallOutput {
+        apply_defaults(&mut args);
+        let specs = match CATALOG.validate_edit_request(&args) {
+            Ok(specs) => specs,
+            Err(output) => return output,
+        };
+        let mut root = args.as_object().cloned().unwrap_or_default();
+        let ops = root.remove("ops").unwrap_or_default();
+        let mut edits: Vec<_> = (specs.iter().zip(ops.as_array().into_iter().flatten()))
+            .map(|(spec, item)| flat_params(spec, &item["params"]))
+            .collect();
+        // These run as their own operation, the rest through one `edit` batch.
+        let direct = match specs[0].op.as_str() {
+            "index" | "sanitize" => true,
+            "import_markdown" if specs.len() == 1 => self.is_missing(&root["path"]),
+            _ => false,
+        };
+        let name = if direct {
+            if let Some(dir) = root.remove("dir") {
+                root.insert("path".into(), dir);
+            }
+            if specs[0].op == "import_markdown" {
+                root.remove("confirm");
+            }
+            root.append(&mut edits[0]);
+            kebab(&specs[0].op)
+        } else {
+            let mut items = Vec::new();
+            for (i, (spec, mut item)) in specs.iter().zip(edits).enumerate() {
+                item.insert("op".into(), kebab(&spec.op).into());
+                let item = Value::Object(item);
+                if let Err(e) = schemas::validate_edit(&item) {
+                    let action = spec.action.as_deref();
+                    let schema = Some(json!({"params_schema":spec.params_schema}));
+                    let (message, hint) = (e.to_string(), help_hint(spec));
+                    return invalid_op_params_error(
+                        Some(i),
+                        &spec.op,
+                        action,
+                        message,
+                        hint,
+                        schema,
+                    );
+                }
+                items.push(item);
+            }
+            root.insert("edits".into(), items.into());
+            "edit".into()
+        };
+        let mut at = None;
+        let args = Value::Object(root);
+        api::execute_tracked(&self.scope, &name, &args, self.max_output_chars, &mut at)
+            .unwrap_or_else(|e| {
+                let only = (specs.len() == 1).then_some(0);
+                failed(at, at.or(only).map(|i| specs[i]), &e)
+            })
+    }
+
+    fn is_missing(&self, path: &Value) -> bool {
+        let path = self.scope.resolve(path.as_str().unwrap_or_default());
+        path.is_ok_and(|p| matches!(p.try_exists(), Ok(false)))
+    }
 }
 
-impl From<ops::OpsError> for McpError {
-    fn from(err: ops::OpsError) -> Self {
+fn kebab(name: &str) -> String {
+    name.replace('_', "-")
+}
+
+/// `table` without an action means `set`, and a root `confirm` also approves `sanitize`.
+fn apply_defaults(args: &mut Value) {
+    let confirmed = args["confirm"] == true;
+    let ops = args.get_mut("ops").and_then(Value::as_array_mut);
+    for item in ops.into_iter().flatten() {
+        if item["op"] == "table" && item.get("action").is_none() {
+            item["action"] = json!("set");
+        }
+        if confirmed && item["op"] == "sanitize" {
+            if let Some(params) = item.get_mut("params").and_then(Value::as_object_mut) {
+                params.entry("confirm").or_insert(json!(true));
+            }
+        }
+    }
+}
+
+/// The arguments [`api::execute`] takes for a validated `action` and `params`.
+fn flat_params(spec: &OpSpec, params: &Value) -> Map<String, Value> {
+    let mut flat = params.as_object().cloned().unwrap_or_default();
+    if let Some(Value::Object(vars)) = flat.remove("vars") {
+        let values = vars.into_iter();
+        let values = values.map(|(key, value)| json!({"key":key,"value":value}));
+        flat.insert("values".into(), values.collect());
+    }
+    if let Some(action) = &spec.action {
+        flat.insert("action".into(), kebab(action).into());
+    }
+    flat
+}
+
+fn help_hint(spec: &OpSpec) -> String {
+    let mut args = json!({"op":spec.op});
+    if let Some(action) = &spec.action {
+        args["action"] = json!(action);
+    }
+    format!("pptx_help {args} has the schema and a full example.")
+}
+
+/// A valid request that failed while running. Without `spec` a whole batch failed.
+fn failed(op_index: Option<usize>, spec: Option<&OpSpec>, err: &OpsError) -> ToolCallOutput {
+    let Some(spec) = spec else {
+        let hint = "The batch failed while opening or saving, not in one op. Check path, output_path and the save flags. Create a missing deck with pptx_new or a lone import_markdown op.";
+        return op_failed_error(op_index, "edit", None, err.to_string(), hint, None);
+    };
+    let schema =
+        matches!(err, OpsError::BadRequest(_)).then(|| json!({"params_schema":spec.params_schema}));
+    let (action, hint) = (spec.action.as_deref(), help_hint(spec));
+    op_failed_error(op_index, &spec.op, action, err.to_string(), hint, schema)
+}
+
+impl From<OpsError> for McpError {
+    fn from(err: OpsError) -> Self {
         match err {
-            ops::OpsError::Conflict(message) => Self::coded("409", message),
+            OpsError::Conflict(message) => Self::coded("409", message),
             other => Self::invalid_params(other.to_string()),
         }
     }
@@ -44,7 +224,7 @@ impl From<ops::OpsError> for McpError {
 
 impl McpHandler for PptxMcp {
     fn tools(&self) -> &[McpToolDef] {
-        &api::TOOLS
+        &TOOLS
     }
 
     fn call_tool<'a>(
@@ -53,26 +233,20 @@ impl McpHandler for PptxMcp {
         raw: Value,
     ) -> BoxFuture<'a, Result<ToolCallOutput, McpError>> {
         Box::pin(async move {
-            let scope = self.scope.clone();
-            let max = self.max_output_chars;
+            let this = self.clone();
             let name = name.to_owned();
-            tokio::task::spawn_blocking(move || {
-                let op = name
-                    .strip_prefix("pptx_")
-                    .ok_or_else(|| McpError::unknown_tool(&name))?;
-                match api::execute(&scope, op, &raw, max) {
-                    Err(ops::OpsError::BadRequest(message)) => Ok(ToolCallOutput::error(message)),
-                    other => other.map_err(Into::into),
-                }
-            })
-            .await
-            .map_err(|_| McpError::internal("presentation task failed"))?
+            tokio::task::spawn_blocking(move || this.call(&name, raw))
+                .await
+                .map_err(|_| McpError::internal("presentation task failed"))?
         })
     }
 }
 
+/// The server configuration shared by stdio and HTTP `/mcp`.
 pub fn config(read_only: bool) -> McpServerConfig {
-    McpServerConfig::new(SERVER_NAME, env!("CARGO_PKG_VERSION")).with_read_only(read_only)
+    McpServerConfig::new(SERVER_NAME, env!("CARGO_PKG_VERSION"))
+        .with_read_only(read_only)
+        .with_instructions(INSTRUCTIONS)
 }
 
 pub async fn run(read_only: bool, root: Option<&Path>, max_output_chars: usize) -> Result<()> {

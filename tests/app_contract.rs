@@ -1,7 +1,8 @@
 mod common;
 use axum::{body::Body, http::Request, Router};
 use bitefoundry_mcp::{
-    tool_catalog, validate_schema_additional_properties, DEFAULT_MAX_OUTPUT_CHARS,
+    assert_mcp_schema_portable, assert_tool_annotations_contract, tool_catalog,
+    validate_schema_additional_properties, OpMode, DEFAULT_MAX_OUTPUT_CHARS,
 };
 use bitefoundry_pptx::{
     blank, xml_util::REL_VBA_PROJECT, EditOptions, PptxDeck, PptxEdit, WorkingParts,
@@ -13,6 +14,7 @@ use pptx_cli::{
     api,
     audit::SlideAudit,
     cli::{Cli, ProtocolArg},
+    mcp::catalog::{CATALOG, TOOLS},
     ops::{OpsError, PathScope},
     serve,
     session::{DeckSession, SaveOptions},
@@ -1148,11 +1150,7 @@ fn session_history_and_external_replacement() {
     assert!(!s.undo().unwrap());
 }
 
-#[test]
-fn signed_source_and_hard_link_stay_intact_and_macro_loss_is_explicit() {
-    let d = tempdir().unwrap();
-    let src = d.path().join("signed.pptm");
-    let link = d.path().join("link.pptm");
+fn signed_macro_deck() -> Vec<u8> {
     let deck = PptxDeck::blank().unwrap();
     let mut w = WorkingParts::new(deck.package());
     w.ensure_rel(deck.main_part(), REL_VBA_PROJECT, "vbaProject.bin", false)
@@ -1175,9 +1173,16 @@ fn signed_source_and_hard_link_stay_intact_and_macro_loss_is_explicit() {
         "application/vnd.openxmlformats-package.digital-signature-origin",
     )
     .unwrap();
-    let bytes = deck
-        .save_patched_to_bytes(&w.into_patch_and_replay(false).unwrap().0)
-        .unwrap();
+    deck.save_patched_to_bytes(&w.into_patch_and_replay(false).unwrap().0)
+        .unwrap()
+}
+
+#[test]
+fn signed_source_and_hard_link_stay_intact_and_macro_loss_is_explicit() {
+    let d = tempdir().unwrap();
+    let src = d.path().join("signed.pptm");
+    let link = d.path().join("link.pptm");
+    let bytes = signed_macro_deck();
     fs::write(&src, &bytes).unwrap();
     fs::hard_link(&src, &link).unwrap();
     let mut s = DeckSession::open(&src).unwrap();
@@ -1347,8 +1352,13 @@ fn edit_actions_use_current_state_and_rollback_on_error() {
     assert!(copy.to_string().contains("Label"));
 }
 
-fn rpc(name: &str, args: Value) -> Value {
+fn tool(name: &str, args: Value) -> Value {
     json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})
+}
+/// The MCP call for a CLI or HTTP operation and its flat arguments.
+fn rpc(name: &str, args: Value) -> Value {
+    let (name, args) = common::mcp_call(name, &args);
+    tool(&name, args)
 }
 fn stdio(root: &Path, ro: bool, msg: &Value) -> Value {
     let mut cmd = Command::new(BIN);
@@ -1406,9 +1416,11 @@ async fn read_only_http_streamable_and_stdio() {
     )
     .await;
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 13);
+    let names: Vec<_> = tools.iter().map(|t| t["name"].clone()).collect();
+    assert_eq!(names, ["pptx_help", "pptx_get", "pptx_inspect"]);
     for t in api::TOOLS.iter() {
-        let route = format!("/api/{}", t.name.strip_prefix("pptx_").unwrap());
+        let name = t.name.strip_prefix("pptx_").unwrap();
+        let route = format!("/api/{name}");
         let path = if t.name == "pptx_search" {
             "."
         } else {
@@ -1426,9 +1438,11 @@ async fn read_only_http_streamable_and_stdio() {
             }
             _ => "",
         };
-        let reply = mcp_both(root, &app, true, rpc(&t.name, args.clone())).await;
+        let msg = rpc(name, args.clone());
+        let listed = names.contains(&msg["params"]["name"]);
+        assert_eq!(listed, t.is_read_only(), "{name}");
+        let reply = mcp_both(root, &app, true, msg).await;
         if t.is_read_only() {
-            assert!(tools.iter().any(|v| v["name"] == t.name));
             let (status, result) = http(&app, &format!("{route}?path={path}{extra}"), None).await;
             assert_eq!(status, 200, "{}: {result}", t.name);
             assert_eq!(reply["result"]["structuredContent"], result, "{}", t.name);
@@ -1452,7 +1466,7 @@ async fn scoped_paths_nested_keys_and_confirmation_across_transports() {
         json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
     )
     .await;
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 37);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 7);
     let outside = tempdir().unwrap();
     let raw = outside.path().join("new/f.pptx");
     let invalid = [
@@ -1497,7 +1511,7 @@ async fn scoped_paths_nested_keys_and_confirmation_across_transports() {
     for (name, args, code) in invalid {
         let (status, error) = http(&app, &format!("/api/{name}"), Some(args.clone())).await;
         assert_eq!(status, code, "{error}");
-        let reply = mcp_both(root, &app, false, rpc(&format!("pptx_{name}"), args)).await;
+        let reply = mcp_both(root, &app, false, rpc(name, args)).await;
         assert_eq!(reply["result"]["isError"], true, "{reply}");
         for err in [error, reply] {
             assert!(!err
@@ -1513,12 +1527,12 @@ async fn scoped_paths_nested_keys_and_confirmation_across_transports() {
         let (status, error) = http(&app, &format!("/api/{name}"), Some(args.clone())).await;
         assert_eq!(status, 400);
         assert!(error.to_string().contains("confirm"));
-        let reply = mcp_both(root, &app, false, rpc(&format!("pptx_{name}"), args)).await;
+        let reply = mcp_both(root, &app, false, rpc(name, args)).await;
         assert_eq!(reply["result"]["isError"], true);
         assert!(reply.to_string().contains("confirm"));
     }
     delete["confirm"] = json!(true);
-    let saved = stdio(root, false, &rpc("pptx_slide", delete));
+    let saved = stdio(root, false, &rpc("slide", delete));
     assert_eq!(
         saved["result"]["structuredContent"]["slide_count"], 0,
         "{saved}"
@@ -1541,7 +1555,7 @@ async fn markdown_export_and_index_search_across_transports() -> anyhow::Result<
                 json!({"markdown":"## Outlook\nRevenue forecast\n> Check totals"}),
             )
             .await;
-        assert_eq!(imported["slide_count"], 2);
+        assert_eq!(imported["slide_count"], 1);
         let result = api
             .run(
                 "export",
@@ -1800,12 +1814,12 @@ fn strict_schemas_and_token_budgets() {
         assert_eq!(tool.input_schema["type"], "object");
         strict(&tool.input_schema)
     }
-    for (ro, count, max) in [(false, 37, 10000), (true, 13, 3500)] {
-        let tools = tool_catalog(&api::TOOLS, ro);
+    for (ro, count, chars, max) in [(false, 7, 6500, 2000), (true, 3, 2400, 750)] {
+        let tools = tool_catalog(&TOOLS, ro);
         assert_eq!(tools.len(), count);
         let catalog = json!({"tools":tools}).to_string();
-        println!("catalog {count}: {} bytes", catalog.len());
-        assert!(catalog.len() <= max * 4);
+        println!("catalog {count}: {} chars", catalog.chars().count());
+        assert!(catalog.chars().count() <= chars);
         if let Ok(py) = std::env::var("PPTX_TEST_TIKTOKEN_PYTHON") {
             let count_tokens = "import sys, tiktoken
 catalog = sys.stdin.buffer.read().decode('utf8')
@@ -1877,12 +1891,12 @@ async fn confirmed_batch_and_budgeted_reads_cross_transports() {
     let app = serve::router_with_budget(PathScope::new(Some(root)).unwrap(), false, 200);
     let args = json!({"path":"a.pptx","slide_id":256});
     let (_, rest) = http(&app, "/api/get", Some(args.clone())).await;
-    let (status, r) = http(&app, "/mcp", Some(rpc("pptx_get", args))).await;
+    let (status, r) = http(&app, "/mcp", Some(rpc("get", args))).await;
     assert_eq!(status, 200);
     assert_eq!(r["result"]["structuredContent"], rest);
     assert!(rest["next_char_offset"].is_number() && rest.to_string().chars().count() <= 200);
     let batch = json!({"path":"a.pptx","confirm":true,"edits":[{"op":"slide","action":"delete","slide_id":256}]});
-    let (_, r) = http(&app, "/mcp", Some(rpc("pptx_edit", batch))).await;
+    let (_, r) = http(&app, "/mcp", Some(rpc("edit", batch))).await;
     assert_eq!(r["result"]["structuredContent"]["slide_count"], 1, "{r}");
     assert_eq!(
         PptxDeck::open(root.join("a.pptx")).unwrap().slides()[0].slide_id,
@@ -1940,4 +1954,441 @@ fn audit_finds_table_tokens_and_missing_alt() {
     let report = SlideAudit::run(session.deck()).unwrap();
     let names: Vec<_> = report.findings.iter().map(|f| f.check).collect();
     assert_eq!(names, ["missing_alt", "unreplaced_token", "missing_notes"]);
+}
+
+#[test]
+fn mcp_schemas_and_annotations_are_portable() {
+    assert_mcp_schema_portable(&TOOLS, &CATALOG);
+    assert_tool_annotations_contract(
+        &TOOLS,
+        &[
+            ("pptx_help", true, false, Some(true), false),
+            ("pptx_get", true, false, Some(true), false),
+            ("pptx_inspect", true, false, Some(true), false),
+            ("pptx_new", false, false, Some(false), false),
+            ("pptx_edit", false, true, Some(false), false),
+            ("pptx_export", false, true, Some(false), false),
+            ("pptx_print", false, true, Some(false), true),
+        ],
+    );
+    for spec in CATALOG.specs() {
+        validate_schema_additional_properties(&spec.root_requirements).unwrap();
+        validate_schema_additional_properties(&spec.params_schema).unwrap();
+    }
+}
+
+/// Every operation is one of the 7 tools or a catalog op, and keeps each of its fields.
+#[test]
+fn mcp_maps_all_operations_without_losing_fields() {
+    use api::schemas::{fields, SPECS};
+    use std::collections::BTreeSet;
+    let keys = |schema: &Value| -> BTreeSet<String> {
+        let props = schema["properties"].as_object().unwrap();
+        props.keys().cloned().collect()
+    };
+    let published = |name: &str| {
+        let tool = TOOLS.iter().find(|t| t.name == format!("pptx_{name}"));
+        keys(&tool.unwrap().input_schema)
+    };
+    let mut ops = BTreeSet::new();
+    for spec in SPECS {
+        let mut want: BTreeSet<_> = fields(spec)
+            .map(|f| f.trim_end_matches('?').replace('-', "_"))
+            .collect();
+        let mut rename = |from: &str, to: &str| {
+            assert!(want.remove(from));
+            want.insert(to.into());
+        };
+        let have = match spec.name {
+            "get" | "export" | "print" => published(spec.name),
+            "new" => {
+                rename("path", "output_path");
+                published("new")
+            }
+            "edit" => {
+                rename("edits", "ops");
+                published("edit")
+            }
+            name => {
+                match name {
+                    "search" | "index" => rename("path", "dir"),
+                    "fill" => rename("values", "vars"),
+                    _ => {}
+                }
+                want.remove("action");
+                let op = name.replace('-', "_");
+                let specs = CATALOG.find(&op, None);
+                let actions: Vec<_> = (specs.iter())
+                    .filter_map(|s| s.action.as_ref().map(|a| a.replace('_', "-")))
+                    .collect();
+                let old: BTreeSet<_> = spec.actions.split_whitespace().collect();
+                assert_eq!(actions.iter().map(|a| &**a).collect::<BTreeSet<_>>(), old);
+                ops.insert(op);
+                specs
+                    .iter()
+                    .flat_map(|s| [&s.root_requirements, &s.params_schema])
+                    .flat_map(keys)
+                    .collect()
+            }
+        };
+        let lost: Vec<_> = want.difference(&have).collect();
+        assert!(lost.is_empty(), "{}: {lost:?}", spec.name);
+    }
+    ops.insert("diff".into());
+    let listed: BTreeSet<_> = CATALOG.specs().iter().map(|s| s.op.clone()).collect();
+    assert_eq!(listed, ops);
+    let reads = CATALOG
+        .specs()
+        .iter()
+        .filter(|s| s.mode == OpMode::ReadOnly);
+    assert_eq!(reads.count(), 13);
+}
+
+#[tokio::test]
+async fn mcp_help_instructions_and_strict_arguments() {
+    let d = blank_dir();
+    let root = d.path();
+    let app = serve::router(PathScope::new(Some(root)).unwrap(), false);
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}});
+    let reply = mcp_both(root, &app, false, init).await;
+    let text = reply["result"]["instructions"].as_str().unwrap();
+    assert!(text.contains("pptx_help"), "{reply}");
+
+    let call = |name: &str, args: Value| mcp_both(root, &app, false, tool(name, args));
+    let overview = call("pptx_help", json!({})).await;
+    let body = &overview["result"]["structuredContent"];
+    assert!(body["categories"]["slides"].is_array(), "{overview}");
+    let one = call("pptx_help", json!({"op":"shape","action":"z_order"})).await;
+    let spec = &one["result"]["structuredContent"]["specs"][0];
+    assert_eq!(
+        spec["params_schema"]["required"],
+        json!(["slide_id", "shape_id", "index"])
+    );
+    for op in CATALOG.specs() {
+        let reply = CATALOG.help(Some(&op.op), None);
+        assert!(!reply.is_error && reply.text.chars().count() <= DEFAULT_MAX_OUTPUT_CHARS);
+    }
+    let diff = json!({"op":"diff","path":"a.pptx","params":{"other":"a.pptx"}});
+    let diff = call("pptx_inspect", diff).await;
+    assert_eq!(diff["result"]["isError"], false, "{diff}");
+    for (name, args, reason) in [
+        ("pptx_new", json!({"path":"b.pptx"}), "output_path"),
+        (
+            "pptx_new",
+            json!({"output_path":"b.pptx","template":"a"}),
+            "unknown field template",
+        ),
+        (
+            "pptx_new",
+            json!({"output_path":"a.pptx"}),
+            "output already exists",
+        ),
+        ("pptx_help", json!({"op":"z-order"}), "valid ops"),
+        (
+            "pptx_inspect",
+            json!({"op":"info"}),
+            "missing required key 'path'",
+        ),
+        (
+            "pptx_inspect",
+            json!({"op":"index","dir":"."}),
+            "call pptx_edit",
+        ),
+        (
+            "pptx_inspect",
+            json!({"op":"find","path":"a.pptx","params":{"query":""}}),
+            "empty query",
+        ),
+        (
+            "pptx_edit",
+            json!({"path":"a.pptx","ops":[{"op":"info"}]}),
+            "call pptx_inspect",
+        ),
+        (
+            "pptx_edit",
+            json!({"path":"a.pptx","ops":[]}),
+            "non-empty array",
+        ),
+        (
+            "pptx_export",
+            json!({"path":"a.pptx","format":"png","output_path":"x","grid":2}),
+            "unknown field grid",
+        ),
+        ("pptx_print", json!({"path":"a.pptx"}), "confirm"),
+    ] {
+        let reply = call(name, args).await;
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert!(reply.to_string().contains(reason), "{reason}: {reply}");
+    }
+    assert!(!root.join("b.pptx").exists());
+}
+
+#[tokio::test]
+async fn mcp_edit_reports_the_failing_op_and_leaves_the_file_unchanged() {
+    let d = blank_dir();
+    let root = d.path();
+    let app = serve::router(PathScope::new(Some(root)).unwrap(), false);
+    let call = |args: Value| mcp_both(root, &app, false, tool("pptx_edit", args));
+    let add = json!({"op":"shape","action":"add","params":{"slide_id":256,"text":"keep"}});
+    let bytes = fs::read(root.join("a.pptx")).unwrap();
+    for (ops, code, at, reason) in [
+        // Fails in the engine, after the first op was applied in memory.
+        (
+            json!([add, {"op":"shape","action":"delete","params":{"slide_id":256,"shape_id":99}}]),
+            "op_failed",
+            1,
+            "",
+        ),
+        (
+            json!([add, add, {"op":"slide","action":"delete","params":{"slide_id":256}}]),
+            "op_failed",
+            2,
+            "confirm",
+        ),
+        (
+            json!([add, {"op":"notes","action":"set","params":{"slide_id":256}}]),
+            "invalid_params",
+            1,
+            "text",
+        ),
+        (
+            json!([add, {"op":"slide","action":"hidden","params":{"slide_id":4294967296u64,"hidden":true}}]),
+            "invalid_params",
+            1,
+            "slide_id",
+        ),
+        (
+            json!([add, {"op":"sanitize","params":{"notes":true,"confirm":true}}]),
+            "invalid_params",
+            1,
+            "only item",
+        ),
+        (
+            json!([{"op":"sanitize","params":{"notes":true}}]),
+            "invalid_params",
+            0,
+            "confirm",
+        ),
+        (
+            json!([{"op":"import_markdown","params":{"markdown":"## A","markdown_path":"a.md"}}]),
+            "invalid_params",
+            0,
+            "exactly one",
+        ),
+    ] {
+        let reply = call(json!({"path":"a.pptx","ops":ops})).await;
+        let error = &reply["result"]["structuredContent"]["error"];
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert_eq!(
+            (&error["code"], &error["op_index"]),
+            (&json!(code), &json!(at)),
+            "{reply}"
+        );
+        assert!(
+            error["message"].as_str().unwrap().contains(reason),
+            "{reply}"
+        );
+        assert!(
+            error["hint"].as_str().unwrap().contains("pptx_help"),
+            "{reply}"
+        );
+        assert_eq!(fs::read(root.join("a.pptx")).unwrap(), bytes);
+    }
+    // Errors from opening or saving the deck belong to no op.
+    for args in [
+        json!({"path":"missing.pptx","ops":[add, add]}),
+        json!({"path":"a.pptx","output_path":"other.pptx","ops":[add]}),
+    ] {
+        fs::write(root.join("other.pptx"), b"taken").unwrap();
+        let reply = call(args).await;
+        let error = &reply["result"]["structuredContent"]["error"];
+        assert_eq!(error["code"], "op_failed", "{reply}");
+        assert!(error.get("op_index").is_none(), "{reply}");
+    }
+    let vars = json!([
+        {"op":"shape","action":"add","params":{"slide_id":256,"text":"{{who}}"}},
+        {"op":"fill","params":{"vars":{"who":"Alex"}}},
+        {"op":"table","params":{"slide_id":256,"rows":[["x"]]}},
+        {"op":"shape","action":"z_order","params":{"slide_id":256,"shape_id":3,"index":0}},
+        {"op":"chart","action":"upsert","params":{"slide_id":256,"series":[{"name":"n","categories":["a","b"],"values":[1,null]}]}}
+    ]);
+    let reply = http(
+        &app,
+        "/mcp",
+        Some(tool("pptx_edit", json!({"path":"a.pptx","ops":vars}))),
+    )
+    .await
+    .1;
+    assert_eq!(
+        reply["result"]["structuredContent"]["saved"], true,
+        "{reply}"
+    );
+    let slide = &call_get(root)["slides"][0];
+    assert_eq!(slide["shapes"][0]["kind"], "table");
+    assert_eq!(slide["shapes"][1]["text"], "Alex");
+    // A root confirm approves the only op.
+    let args =
+        json!({"path":"a.pptx","confirm":true,"ops":[{"op":"sanitize","params":{"notes":true}}]});
+    assert_eq!(
+        stdio(root, false, &tool("pptx_edit", args))["result"]["isError"],
+        false
+    );
+}
+
+fn call_get(root: &Path) -> Value {
+    call(root, "get", json!({"path":"a.pptx"}))
+}
+
+#[tokio::test]
+async fn mcp_edit_keeps_signature_and_macro_consent() {
+    let d = tempdir().unwrap();
+    let root = d.path();
+    let bytes = signed_macro_deck();
+    fs::write(root.join("signed.pptm"), &bytes).unwrap();
+    let app = serve::router(PathScope::new(Some(root)).unwrap(), false);
+    let ops = json!([{"op":"slide","action":"hidden","params":{"slide_id":256,"hidden":true}}]);
+    let edit = |extra: Value| {
+        let mut args = json!({"path":"signed.pptm","ops":ops});
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        http(&app, "/mcp", Some(tool("pptx_edit", args)))
+    };
+    for (extra, reason) in [
+        (json!({"strip_signatures":true}), "different file"),
+        (json!({"output_path":"out.pptm"}), "sign"),
+        (
+            json!({"strip_signatures":true,"output_path":"out.pptx"}),
+            "macro",
+        ),
+    ] {
+        let reply = edit(extra).await.1;
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert!(reply.to_string().contains(reason), "{reason}: {reply}");
+    }
+    assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+    for (path, flag) in [("a.pptx", "strip_macros"), ("b.pptx", "allow_macro_loss")] {
+        let reply = edit(json!({"strip_signatures":true,"output_path":path,flag:true}))
+            .await
+            .1;
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let deck = PptxDeck::open(root.join(path)).unwrap();
+        assert!(!deck.has_vba_macros() && !deck.is_digitally_signed());
+    }
+    assert_eq!(fs::read(root.join("signed.pptm")).unwrap(), bytes);
+}
+
+#[tokio::test]
+async fn mcp_markdown_import_leaves_no_blank_slide() {
+    let d = blank_dir();
+    let root = d.path();
+    let app = serve::router(PathScope::new(Some(root)).unwrap(), false);
+    let import = json!({"op":"import_markdown","params":{"markdown":"## Results\n- Revenue rose\n> Thank the team\n\n## Outlook\n- Hiring\n> Take questions"}});
+    // A new path and a deck fresh from pptx_new.
+    for path in ["new.pptx", "a.pptx"] {
+        let args = json!({"path":path,"ops":[import]});
+        let reply = http(&app, "/mcp", Some(tool("pptx_edit", args))).await.1;
+        assert_eq!(
+            reply["result"]["structuredContent"]["slide_count"], 2,
+            "{reply}"
+        );
+        let get = mcp_both(root, &app, false, tool("pptx_get", json!({"path":path}))).await;
+        let slides = get["result"]["structuredContent"]["slides"]
+            .as_array()
+            .unwrap();
+        assert_eq!(slides.len(), 2);
+        for (slide, [title, body, notes]) in slides.iter().zip([
+            ["Results", "Revenue rose", "Thank the team"],
+            ["Outlook", "Hiring", "Take questions"],
+        ]) {
+            assert_ne!(slide["slide_id"], 256);
+            assert_eq!(
+                (&slide["title"], &slide["notes"]),
+                (&json!(title), &json!(notes))
+            );
+            assert_eq!(slide["shapes"][1]["text"], body);
+        }
+        let audit = tool("pptx_inspect", json!({"op":"audit","path":path}));
+        let audit = mcp_both(root, &app, false, audit).await;
+        let findings = audit["result"]["structuredContent"]["findings"]
+            .as_array()
+            .unwrap();
+        assert!(
+            findings.iter().all(|f| f["check"] != "empty_slide"),
+            "{audit}"
+        );
+    }
+    // A second import appends.
+    let args = json!({"path":"a.pptx","ops":[import]});
+    let reply = stdio(root, false, &tool("pptx_edit", args));
+    assert_eq!(
+        reply["result"]["structuredContent"]["slide_count"], 4,
+        "{reply}"
+    );
+}
+
+#[test]
+fn markdown_import_keeps_an_edited_first_slide() {
+    let edits = [
+        json!({"op":"shape","action":"add","slide_id":256,"text":"Cover"}),
+        json!({"op":"notes","action":"set","slide_id":256,"text":"Welcome"}),
+        json!({"op":"comment","action":"add","slide_id":256,"author":"Lee","text":"Add a cover"}),
+        json!({"op":"slide","action":"background","slide_id":256,"fill":"102640"}),
+        json!({"op":"transition","slide_id":256,"transition":{"kind":"fade"}}),
+        json!({"op":"slide","action":"hidden","slide_id":256,"hidden":true}),
+        json!({"op":"slide","action":"layout","slide_id":256,"layout_part":"ppt/slideLayouts/slideLayout2.xml"}),
+        json!({"op":"section","action":"upsert","id":"s1","name":"Intro","slide_ids":[256]}),
+        json!({"op":"slide","action":"add"}),
+    ];
+    for edit in edits {
+        let d = blank_dir();
+        call(d.path(), "edit", json!({"path":"a.pptx","edits":[edit]}));
+        let before = call_get(d.path())["slides"].as_array().unwrap().clone();
+        call(
+            d.path(),
+            "import-markdown",
+            json!({"path":"a.pptx","markdown":"## Next"}),
+        );
+        let after = call_get(d.path());
+        let after = after["slides"].as_array().unwrap();
+        assert_eq!(after.len(), before.len() + 1, "{edit}");
+        assert_eq!(after[..before.len()], before, "{edit}");
+        assert_eq!(after.last().unwrap()["title"], "Next");
+        // The same edit earlier in one batch counts too.
+        let d = blank_dir();
+        let batch = json!([edit, {"op":"import-markdown","markdown":"## Next"}]);
+        let saved = call(d.path(), "edit", json!({"path":"a.pptx","edits":batch}));
+        assert_eq!(saved["slide_count"], after.len(), "{edit}");
+    }
+}
+
+#[tokio::test]
+async fn mcp_get_without_slide_id_pages_the_whole_deck() {
+    let d = tempdir().unwrap();
+    let root = d.path();
+    fs::write(root.join("a.pptx"), KR).unwrap();
+    let whole = call_get(root);
+    let largest = whole["slides"].as_array().unwrap().iter();
+    let budget = largest
+        .map(|s| s.to_string().chars().count())
+        .max()
+        .unwrap()
+        + 40;
+    let scope = PathScope::new(Some(root)).unwrap();
+    let app = serve::router_with_budget(scope, false, budget);
+    let mut args = json!({"path":"a.pptx"});
+    let mut slides = Vec::new();
+    for page in 1.. {
+        let reply = http(&app, "/mcp", Some(tool("pptx_get", args.clone())))
+            .await
+            .1;
+        let body = &reply["result"]["structuredContent"];
+        slides.extend(body["slides"].as_array().unwrap().iter().cloned());
+        if body["next_offset"].is_null() {
+            assert!(page > 1, "one page held the whole deck");
+            break;
+        }
+        args["offset"] = body["next_offset"].clone();
+    }
+    assert_eq!(json!(slides), whole["slides"]);
 }
