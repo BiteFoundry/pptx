@@ -1,8 +1,8 @@
 use crate::audit::resolve_part;
 use crate::ops::{OpsError, Result};
 use bitefoundry_pptx::{
-    xml_util::REL_VBA_PROJECT, AddedPart, EditOptions, EditReplay, PackagePatch, PptxDeck,
-    PptxEdit, PptxError, WorkingParts,
+    xml_util, AddedPart, EditOptions, EditReplay, PackagePatch, PptxDeck, PptxEdit, PptxError,
+    WorkingParts,
 };
 use bitefoundry_runtime::{write_atomic_no_follow, FileStamp};
 use same_file::Handle;
@@ -14,6 +14,7 @@ use std::{
     sync::Mutex,
 };
 
+const CONTENT_TYPES: &str = "[Content_Types].xml";
 const MAX_HISTORY_STEPS: usize = 200;
 /// Undo and redo together keep at most this many before and after bytes.
 const MAX_HISTORY_BYTES: usize = 128 * 1024 * 1024;
@@ -48,6 +49,8 @@ pub struct DeckSession {
     /// Parts the latest edit, undo or redo touched; `None` after a load or a
     /// save that changed content.
     last_delta_parts: Option<Vec<String>>,
+    /// Parts that edits added since the last load or save that changed content.
+    added: Vec<String>,
 }
 
 fn load(bytes: Vec<u8>) -> Result<PptxDeck> {
@@ -86,12 +89,14 @@ fn stream_matches(mut reader: impl Read, expected: &[u8]) -> io::Result<bool> {
     }
 }
 
-/// `deck` with every macro part that raw edits unlinked tied to the main part again, and to nothing
-/// else: the engine strips the macros it finds from there. `base` is the deck before the edits.
-/// `None` when no macro part is left.
-fn relink_macros(
+/// `deck` without its macro parts, every relationship to them and their content types; `None` when
+/// it has none of these. Edits may have unlinked or retyped a macro part, or the engine may have
+/// removed it already and left links to it, so `base`, the deck before the edits, and `added`, the
+/// parts edits added, name them too.
+fn strip_macros(
     base: &PptxDeck,
     deck: &PptxDeck,
+    added: &[String],
     strip_signatures: bool,
 ) -> Result<Option<PptxDeck>> {
     let strip = EditOptions {
@@ -99,49 +104,49 @@ fn relink_macros(
         strip_macros: true,
         force_unprotect: true,
     };
-    let known = base.apply_edits(&[], &strip)?.0.removed;
+    let mut macros = base.apply_edits(&[], &strip)?.0.removed;
     let is_vba = |kind: &str| kind.to_ascii_lowercase().contains("vba");
     let mut w = WorkingParts::new(deck.package());
+    macros.extend(added.iter().filter(|p| !w.has_part(p)).cloned());
     let names = w.part_names();
     let mut links = Vec::new();
     for source in names.iter().map(String::as_str).chain([""]) {
-        for rel in w.read_rels(source)?.iter().filter(|r| !r.is_external()) {
-            let name = rel.rel_type.rsplit('/').next().unwrap_or_default();
-            let part = resolve_part(source, &rel.target);
-            links.push((source, rel.id.clone(), part, is_vba(name)));
+        for rel in w.read_rels(source)? {
+            let vba = is_vba(rel.rel_type.rsplit('/').next().unwrap_or_default());
+            let part = (!rel.is_external()).then(|| resolve_part(source, &rel.target));
+            links.push((source, rel.id, part.unwrap_or_default(), vba));
         }
     }
-    let typed = is_vba(&w.read_utf8("[Content_Types].xml")?);
-    let mut macros = Vec::new();
+    let typed = is_vba(&w.read_utf8(CONTENT_TYPES)?);
     for name in names.iter().filter(|n| !n.ends_with(".rels")) {
-        let mut to = (links.iter()).filter(|l| l.2.eq_ignore_ascii_case(name));
-        // A default type for .bin also covers parts that are no macros: those have a link.
-        if known.iter().any(|k| k.eq_ignore_ascii_case(name))
-            || to.clone().any(|l| l.3)
-            || (typed
-                && to.next().is_none()
-                && w.content_type(name)?.is_some_and(|(kind, _)| is_vba(&kind)))
+        if links.iter().any(|l| l.3 && l.2.eq_ignore_ascii_case(name))
+            || (typed && w.content_type(name)?.is_some_and(|(kind, _)| is_vba(&kind)))
         {
-            macros.push(name);
+            macros.insert(name.clone());
         }
     }
-    if macros.is_empty() {
-        return Ok(None);
-    }
-    for (source, id, part, _) in &links {
-        if macros.iter().any(|m| m.eq_ignore_ascii_case(part)) {
+    for (source, id, part, vba) in &links {
+        if *vba || macros.iter().any(|m| m.eq_ignore_ascii_case(part)) {
             w.remove_rel(source, id)?;
         }
     }
-    for part in macros {
-        w.ensure_rel(
-            deck.main_part(),
-            REL_VBA_PROJECT,
-            &format!("/{part}"),
-            false,
-        )?;
+    for part in &macros {
+        let (dir, file) = part.rsplit_once('/').unwrap_or(("", part));
+        w.remove(part);
+        w.remove(format!("{dir}/_rels/{file}.rels").trim_start_matches('/'));
+        w.remove_ct_override(part)?;
     }
-    let (patch, _) = w.into_patch_and_replay(strip_signatures)?;
+    let mut types = w.read_utf8(CONTENT_TYPES)?;
+    for node in xml_util::parse(&types)?.children.iter().rev() {
+        if node.attr("ContentType").is_some_and(is_vba) {
+            types.replace_range(node.range(), "");
+        }
+    }
+    w.stage(CONTENT_TYPES, types);
+    let (patch, replay) = w.into_patch_and_replay(strip_signatures)?;
+    if replay.deltas.is_empty() {
+        return Ok(None);
+    }
     Ok(Some(deck.apply_patch_in_memory(&patch)?))
 }
 
@@ -154,6 +159,7 @@ impl DeckSession {
             redo: VecDeque::new(),
             history_bytes: 0,
             last_delta_parts: None,
+            added: Vec::new(),
         })
     }
 
@@ -178,6 +184,7 @@ impl DeckSession {
             redo: VecDeque::new(),
             history_bytes: 0,
             last_delta_parts: None,
+            added: Vec::new(),
         })
     }
 
@@ -272,7 +279,12 @@ impl DeckSession {
         label: Option<&str>,
     ) -> Result<bool> {
         let (patch, replay) = self.deck.apply_edits(edits, opts)?;
-        self.apply_patch(patch, replay, label)
+        let changed = self.apply_patch(patch, replay, label)?;
+        self.added.extend(edits.iter().filter_map(|e| match e {
+            PptxEdit::AddPart(a) => Some(a.part_path.trim_start_matches('/').to_owned()),
+            _ => None,
+        }));
+        Ok(changed)
     }
 
     /// Applies a package patch built elsewhere (for example a cross-deck
@@ -406,16 +418,16 @@ impl DeckSession {
             strip_macros: opts.strip_macros || (pptx && macro_source),
             ..Default::default()
         };
-        let relinked = if options.strip_macros {
+        let stripped = if options.strip_macros {
             let package = self.deck.package();
             let base = PptxDeck::from_bytes(package.source_bytes().to_vec(), package.config())?;
-            relink_macros(&base, &self.deck, options.strip_signatures)?
+            strip_macros(&base, &self.deck, &self.added, options.strip_signatures)?
         } else {
             None
         };
-        let deck = relinked.as_ref().unwrap_or(&self.deck);
+        let deck = stripped.as_ref().unwrap_or(&self.deck);
         let (patch, replay) = deck.apply_edits(&[], &options)?;
-        let content_changed = !replay.deltas.is_empty();
+        let content_changed = stripped.is_some() || !replay.deltas.is_empty();
         // In-memory edits are written as a compact archive the deck then reopens,
         // so its base bytes match the file again and the overlay is released.
         let package = deck.package();
@@ -465,6 +477,7 @@ impl DeckSession {
             self.redo.clear();
             self.history_bytes = 0;
             self.last_delta_parts = None;
+            self.added.clear();
         }
         self.source = Some(source);
         Ok(())
