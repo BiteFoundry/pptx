@@ -11,7 +11,7 @@ use bitefoundry_serve::studio_bridge::{
 use ratatui::crossterm::event::Event;
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     mem,
     path::{Path, PathBuf},
     sync::{mpsc::Sender, Arc, PoisonError, RwLock},
@@ -47,6 +47,13 @@ impl Drop for InputSender {
 /// (session, deck epoch, slide, shapes, view, slideshow, dirty) of the published selection.
 type ShownKey = (u64, u64, u32, BTreeSet<u32>, ViewMode, bool, bool);
 
+/// A goto that is answered once its target is on the screen.
+struct Moved {
+    request: GotoRequest,
+    slide_id: u32,
+    shape_id: Option<u32>,
+}
+
 #[derive(Default)]
 pub(super) struct Live {
     /// Set while an event loop runs. Without one the file is neither watched nor registered.
@@ -59,7 +66,9 @@ pub(super) struct Live {
     check_disk: bool,
     /// An external version waits until the deck is clean and idle.
     reload_due: bool,
-    gotos: Vec<GotoRequest>,
+    gotos: VecDeque<GotoRequest>,
+    /// The view moved to this target, and no frame has shown it yet.
+    moved: Option<Moved>,
     shared: SharedSelection,
     shown: Option<ShownKey>,
 }
@@ -117,7 +126,8 @@ impl StudioApp {
     }
 
     /// Start watching the open file, and register it for agents when `bridge` is set. Pass what
-    /// arrives on `events` to [`Self::receive`], then call [`Self::settle`].
+    /// arrives on `events` to [`Self::receive`], then call [`Self::settle`], and
+    /// [`Self::frame_drawn`] after each frame.
     pub fn go_live(&mut self, events: Sender<StudioEvent>, bridge: bool) {
         self.live.events = Some(events);
         self.live.bridge_enabled = bridge;
@@ -191,13 +201,14 @@ impl StudioApp {
     pub fn receive(&mut self, ev: StudioEvent) {
         match ev {
             StudioEvent::ExternalChange => self.live.check_disk = true,
-            StudioEvent::Goto(request) => self.live.gotos.push(request),
+            StudioEvent::Goto(request) => self.live.gotos.push_back(request),
             StudioEvent::Terminal(_) | StudioEvent::InputClosed => {}
         }
     }
 
     /// Act on outside changes once every key and click that arrived is handled. Returns true
-    /// when the frame needs a repaint.
+    /// when the frame needs a repaint. After a goto moved the view, the next one waits until
+    /// [`Self::frame_drawn`] has answered it.
     pub fn settle(&mut self) -> bool {
         let mut repaint = self.live.check_disk && self.check_disk();
         if self.live.reload_due && !self.dirty && !self.has_active_interaction() {
@@ -206,21 +217,69 @@ impl StudioApp {
             self.live.reload_due = false;
             let _ = self.reload_deck();
         }
-        for request in mem::take(&mut self.live.gotos) {
+        while self.live.moved.is_none() {
+            let Some(request) = self.live.gotos.pop_front() else {
+                break;
+            };
             if !request.is_active() {
                 continue;
             }
             repaint = true;
             match self.goto(&request.payload) {
-                Ok(target) => {
-                    self.publish_selection();
-                    request.accept(target);
+                Ok((slide_id, shape_id)) => {
+                    self.live.moved = Some(Moved {
+                        request,
+                        slide_id,
+                        shape_id,
+                    })
                 }
                 Err(reason) => request.reject(reason),
             }
         }
         self.publish_selection();
         repaint
+    }
+
+    /// A goto moved the view and waits for its frame.
+    pub(super) fn awaits_frame(&self) -> bool {
+        self.live.moved.is_some()
+    }
+
+    /// Another goto waits for [`Self::settle`].
+    pub(super) fn has_queued_goto(&self) -> bool {
+        !self.live.gotos.is_empty()
+    }
+
+    /// Answer the goto whose target the frame just drawn shows.
+    pub fn frame_drawn(&mut self) {
+        let Some(moved) = self.live.moved.take() else {
+            return;
+        };
+        let (slide_id, shape_id) = (moved.slide_id, moved.shape_id);
+        if self.other_view().is_some()
+            || self.current_slide_id() != Some(slide_id)
+            || !canvas_edit::selection(self).into_iter().eq(shape_id)
+        {
+            return moved.request.reject("active_interaction");
+        }
+        // The text view always shows the whole slide.
+        if let Some(id) = shape_id.filter(|_| !self.text_ui) {
+            let Some(bounds) = canvas_edit::drawn_bounds(self, slide_id, id) else {
+                return moved.request.reject("not_visible");
+            };
+            if !canvas_edit::is_visible(self, &bounds) {
+                // The canvas changed size before this frame, so the next one shows the shape.
+                if !canvas_edit::reveal(self, &bounds) {
+                    return moved.request.reject("not_visible");
+                }
+                self.mark_dirty(DirtySlots::ALL);
+                self.live.moved = Some(moved);
+                return;
+            }
+        }
+        self.publish_selection();
+        let target = json!({"slide_id":slide_id,"shape_id":shape_id});
+        moved.request.accept(target);
     }
 
     /// Compare the file with the loaded deck. Returns true when the banner came or went.
@@ -256,8 +315,8 @@ impl StudioApp {
         }
     }
 
-    /// Show the slide and shape an agent asked for, or say why not without moving anything.
-    fn goto(&mut self, payload: &Value) -> Result<Value, &'static str> {
+    /// Move to the slide and shape an agent asked for, or say why not without moving anything.
+    fn goto(&mut self, payload: &Value) -> Result<(u32, Option<u32>), &'static str> {
         let (slide_id, shape_id) = parse_target(payload).ok_or("invalid_target")?;
         if let Some(view) = self.other_view() {
             return Err(view);
@@ -268,15 +327,19 @@ impl StudioApp {
         if self.has_active_interaction() {
             return Err("active_interaction");
         }
-        // The target may exist only in the version on disk.
+        // The target may exist only in the version on disk. With no edits left to keep, that
+        // includes a version dismissed with [K].
         self.check_disk();
-        if mem::take(&mut self.live.reload_due) && self.reload_deck().is_err() {
+        let tracker = self.live.tracker.as_ref();
+        let stale = mem::take(&mut self.live.reload_due)
+            || tracker.is_some_and(ExternalChangeTracker::save_conflicts);
+        if stale && self.reload_deck().is_err() {
             return Err("reload_failed");
         }
         let deck = self.session.deck();
         let slide = deck.slides().iter().find(|s| s.slide_id == slide_id);
         let part = slide.ok_or("not_found")?.part_path.clone();
-        let mut top = None;
+        let mut group = None;
         if let Some(id) = shape_id {
             let shapes = deck.shapes(slide_id).map_err(|_| "not_found")?;
             let found = shapes.into_iter().find(|s| canvas_edit::owns(s, id));
@@ -285,21 +348,21 @@ impl StudioApp {
             if hidden.contains(&id) || hidden.contains(&found.id) {
                 return Err("hidden_shape");
             }
-            top = Some(found);
+            group = Some(found.id).filter(|g| *g != id);
+            if !self.text_ui {
+                // Only a shape in a hidden group is left out of the scene.
+                let bounds = canvas_edit::drawn_bounds(self, slide_id, id).ok_or("hidden_shape")?;
+                if !canvas_edit::reveal(self, &bounds) {
+                    return Err("not_visible");
+                }
+            }
         }
         self.select_slide(slide_id);
         // A shape inside a group is selected the way a double-click enters the group.
-        self.ui.group_edit_id = top.as_ref().map(|s| s.id).filter(|g| Some(*g) != shape_id);
+        self.ui.group_edit_id = group;
         canvas_edit::select(self, shape_id);
-        if let Some(top) = &top {
-            canvas_edit::reveal(self, top);
-        }
         self.mark_dirty(DirtySlots::ALL);
-        let shown = canvas_edit::selection(self);
-        if self.current_slide_id() != Some(slide_id) || !shown.iter().copied().eq(shape_id) {
-            return Err("not_found");
-        }
-        Ok(json!({"slide_id":slide_id,"shape_id":shape_id}))
+        Ok((slide_id, shape_id))
     }
 
     /// The selection as agents see it.

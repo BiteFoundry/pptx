@@ -6,17 +6,19 @@ use bitefoundry_pptx::{
     CommentAnchor, PptxDeck, PptxEdit, ShapeKind, TextBody, TextParagraph, TextRun,
 };
 use bitefoundry_serve::studio_bridge::{fetch_selection, post_goto, StudioClientError};
-use clap::{CommandFactory, FromArgMatches};
+use clap::CommandFactory;
 use http_body_util::BodyExt;
 use pptx_cli::{
     api,
-    cli::{Cli, UiFlags},
+    cli::{ui_flags, Cli},
     ops::PathScope,
     serve,
     session::{DeckSession, SaveOptions},
     studio::{
-        input::handle_event, live::StudioEvent, ActionId, DrawerKind, EditMode, StudioApp,
-        StudioHit, ViewMode,
+        clipboard::{paste_special, PasteMode},
+        input::handle_event,
+        live::StudioEvent,
+        ActionId, DrawerKind, EditMode, StudioApp, StudioHit, ViewMode,
     },
 };
 use ratatui::{
@@ -124,11 +126,13 @@ fn outside(path: &Path, edits: &[PptxEdit]) {
     other.save(SaveOptions::default()).unwrap();
 }
 
-/// The text view paints most hits of the pixel view, much faster in debug builds.
+/// Draw like the event loop does. The text view paints most hits of the pixel view, much faster in
+/// debug builds.
 fn frame(app: &mut StudioApp) {
     let backend = ratatui::backend::TestBackend::new(AREA.width, AREA.height);
     let mut terminal = ratatui::Terminal::new(backend).unwrap();
     terminal.draw(|f| app.draw_text(f).unwrap()).unwrap();
+    app.frame_drawn();
 }
 
 /// Comment pins, the zoom slider and font warnings exist only here.
@@ -270,9 +274,9 @@ impl Rig {
             if let Ok(ev) = self.events.recv_timeout(Duration::from_millis(5)) {
                 self.app.receive(ev);
                 self.app.settle();
+                frame(&mut self.app);
             }
         }
-        frame(&mut self.app);
         client.join().unwrap()
     }
 
@@ -526,6 +530,23 @@ fn a_cut_slide_waits_for_its_paste_but_a_copy_does_not() -> Result<()> {
     assert!(!r.app.has_active_interaction(), "{}", toast(&mut r.app));
     r.save();
     r.free("pasted slide");
+
+    // Pasting only its text, or other text, ends the move too.
+    let plain = |app: &mut StudioApp| paste_special(app, PasteMode::PlainText).unwrap();
+    let typed = |app: &mut StudioApp| {
+        handle_event(app, Event::Paste("Typed".into()), AREA);
+    };
+    for paste in [&plain as &dyn Fn(&mut StudioApp), &typed] {
+        let mut r = rig(true);
+        key(&mut r.app, Char('x'), Mods::CONTROL);
+        key(&mut r.app, PageDown, Mods::NONE);
+        assert!(r.app.has_active_interaction());
+        paste(&mut r.app);
+        assert_eq!(boxes(&r.app, 257).len(), 2);
+        r.save();
+        r.free("pasted text");
+        assert!(r.goto(json!({"slide_id":258})).is_ok());
+    }
 
     // Another document never inherits the move, even one with an equal slide.
     let mut app = StudioApp::blank(false, false)?;
@@ -818,6 +839,34 @@ fn undo_drops_picks_whose_comment_or_slide_is_gone() {
 }
 
 #[test]
+fn undo_keeps_the_picked_comment_when_its_row_moves() {
+    use StudioHit::*;
+    let mut r = rig(false);
+    outside(&r.path, &[comment(258, "E")]);
+    r.app.receive(StudioEvent::ExternalChange);
+    r.app.settle();
+    r.app.perform_action(ActionId::ToggleReviewDrawer);
+    frame(&mut r.app);
+    click(&mut r.app, CommentScopeToggle);
+    r.app.apply_deck_edits(&[comment(256, "X")], None).unwrap();
+    frame(&mut r.app);
+    // A, B, C, X, D, E: edit X, then pick D.
+    click(&mut r.app, CommentEdit(3));
+    key(&mut r.app, Char('x'), Mods::NONE);
+    click(&mut r.app, ModalItem(4));
+    assert_eq!(picked(&r.app), Some(4));
+    key(&mut r.app, Char('z'), Mods::CONTROL);
+    assert_eq!(comments(&r.app, 256), ["A", "B", "C"]);
+    assert_eq!(picked(&r.app), Some(3), "D moved up a row");
+    r.app.perform_action(ActionId::Redo);
+    assert_eq!(picked(&r.app), Some(4), "and down again");
+    r.app.perform_action(ActionId::Undo);
+    key(&mut r.app, Delete, Mods::CONTROL);
+    assert_eq!(comments(&r.app, 258), ["E"]);
+    assert_eq!(picked(&r.app), None, "D is gone");
+}
+
+#[test]
 fn the_wheel_picks_a_comment_only_when_it_moves_the_highlight() {
     let mut r = rig(true);
     let many: Vec<_> = (0..60)
@@ -1009,6 +1058,128 @@ fn the_bridge_reads_the_selection_and_moves_to_real_targets_only() -> Result<()>
 }
 
 #[test]
+fn goto_loads_a_version_dismissed_before_the_edits_were_undone() {
+    let mut r = rig(true);
+    r.app.apply_deck_edits(&[comment(256, "X")], None).unwrap();
+    outside(&r.path, &[PptxEdit::DeleteSlide { slide_id: 257 }]);
+    r.app.receive(StudioEvent::ExternalChange);
+    r.app.settle();
+    key(&mut r.app, Char('k'), Mods::NONE);
+    assert_eq!(r.goto(json!({"slide_id":257})), Err("dirty".into()));
+    r.app.perform_action(ActionId::Undo);
+    assert!(!r.app.dirty && !r.app.external_changed && !r.up_to_date());
+    assert_eq!(r.goto(json!({"slide_id":257})), Err("not_found".into()));
+    assert!(r.up_to_date());
+    assert_eq!(r.app.current_slide_id(), Some(256));
+    assert!(r.goto(json!({"slide_id":258})).is_ok());
+}
+
+#[test]
+fn goto_shows_the_shape_inside_a_group_or_moves_nothing() -> Result<()> {
+    const PT: i64 = 12700;
+    let mut r = rig(true);
+    let square = |x: i64, y: i64| {
+        json!({"op":"shape","action":"add","slide_id":257,"text":"S",
+            "xfrm":{"off_x":x * PT,"off_y":y * PT,"ext_cx":40 * PT,"ext_cy":40 * PT}})
+    };
+    let edits = json!([square(20, 20), square(820, 420), square(3000, 3000)]);
+    run(
+        r.dir.path(),
+        "edit",
+        json!({"path":"deck.pptx","edits":edits}),
+    );
+    let deck = DeckSession::open(&r.path)?;
+    let ids: Vec<u32> = (deck.deck().shapes(257)?.iter().rev().take(3))
+        .map(|s| s.id)
+        .collect();
+    let [off, far, near] = ids[..] else { panic!() };
+    // The group spans 20..860 by 20..460 and is halved, so its children keep their old numbers.
+    outside(
+        &r.path,
+        &[PptxEdit::GroupShapes {
+            slide_id: 257,
+            shape_ids: vec![near, far],
+        }],
+    );
+    let deck = DeckSession::open(&r.path)?;
+    let shapes = deck.deck().shapes(257)?;
+    let group = (shapes.iter())
+        .find(|s| matches!(s.kind, ShapeKind::Group { .. }))
+        .unwrap();
+    let mut xfrm = group.raw_xfrm.unwrap();
+    (xfrm.ext_cx, xfrm.ext_cy) = (420 * PT, 220 * PT);
+    outside(
+        &r.path,
+        &[PptxEdit::MoveResizeRotateShape {
+            slide_id: 257,
+            shape_id: group.id,
+            xfrm,
+        }],
+    );
+    r.app.ui.zoom_fit = false;
+    r.app.ui.zoom = 6.;
+    for (id, [left, top]) in [(far, [420., 220.]), (near, [20., 20.])] {
+        let payload = json!({"slide_id":257,"shape_id":id});
+        assert_eq!(r.goto(payload.clone()), Ok(payload));
+        let [cx, cy, cw, ch] = r.app.viewport.canvas_px;
+        for corner in [[left, top], [left + 20., top + 20.]] {
+            let [x, y] = r.app.viewport.pt_to_px(corner);
+            assert!(
+                (cx..=cx + cw).contains(&x) && (cy..=cy + ch).contains(&y),
+                "{id}: {corner:?} is at {x},{y}"
+            );
+        }
+        assert_eq!(r.app.ui.group_edit_id, Some(group.id));
+    }
+    // No pan reaches a shape this far off the slide.
+    r.app.select_slide(256);
+    let alpha = boxes(&r.app, 256)[0];
+    r.app.ui.selected_shape_id = Some(alpha);
+    let pan = r.app.ui.pan_pt;
+    let payload = json!({"slide_id":257,"shape_id":off});
+    assert_eq!(r.goto(payload), Err("not_visible".into()));
+    assert_eq!(r.app.current_slide_id(), Some(256));
+    assert_eq!(
+        (r.app.ui.selected_shape_id, r.app.ui.pan_pt),
+        (Some(alpha), pan)
+    );
+    Ok(())
+}
+
+#[test]
+fn each_goto_is_answered_by_its_own_frame() {
+    let mut r = rig(true);
+    let clients = [257, 258].map(|slide| {
+        let path = r.path.clone();
+        let client = thread::spawn(move || post_goto("pptx", &path, &json!({"slide_id":slide})));
+        loop {
+            let ev = r.events.recv_timeout(WAIT).unwrap();
+            let queued = matches!(ev, StudioEvent::Goto(_));
+            r.app.receive(ev);
+            if queued {
+                break client;
+            }
+        }
+    });
+    let [first, second] = clients;
+    for _ in 0..2 {
+        r.app.settle();
+        assert_eq!(r.app.current_slide_id(), Some(257));
+    }
+    thread::sleep(Duration::from_millis(100));
+    assert!(!first.is_finished(), "answered before its frame");
+    frame(&mut r.app);
+    assert_eq!(first.join().unwrap().unwrap()["slide_id"], 257);
+    assert_eq!(r.app.current_slide_id(), Some(257));
+    r.app.settle();
+    assert_eq!(r.app.current_slide_id(), Some(258));
+    thread::sleep(Duration::from_millis(100));
+    assert!(!second.is_finished(), "answered before its frame");
+    frame(&mut r.app);
+    assert_eq!(second.join().unwrap().unwrap()["slide_id"], 258);
+}
+
+#[test]
 fn the_bridge_follows_the_open_file() -> Result<()> {
     fn entry(path: &Path) -> Option<Value> {
         let dir = fs::read_dir(RUNTIME.path().join("bitefoundry")).ok()?;
@@ -1064,16 +1235,19 @@ fn the_bridge_follows_the_open_file() -> Result<()> {
     drop(r.app);
     assert_eq!(token(&r.path), None);
 
-    // Without the bridge the deck still reloads.
-    let mut r = rig(false);
-    assert!(!r.registered() && r.outside_note());
-    for args in [
-        &["pptx", "a.pptx", "--no-bridge"][..],
-        &["pptx", "open", "a.pptx", "--no-bridge"],
+    // Without the bridge the deck still reloads, wherever the flag stands.
+    for (args, bridge) in [
+        (&["pptx", "a.pptx"][..], true),
+        (&["pptx", "open", "a.pptx"], true),
+        (&["pptx", "--no-bridge", "a.pptx"], false),
+        (&["pptx", "a.pptx", "--no-bridge"], false),
+        (&["pptx", "--no-bridge", "open", "a.pptx"], false),
+        (&["pptx", "open", "--no-bridge", "a.pptx"], false),
     ] {
-        let m = Cli::command().try_get_matches_from(args)?;
-        let m = m.subcommand_matches("open").unwrap_or(&m);
-        assert!(UiFlags::from_arg_matches(m)?.no_bridge);
+        let flags = ui_flags(&Cli::command().try_get_matches_from(args)?)?;
+        let mut r = rig(!flags.no_bridge);
+        assert_eq!((r.registered(), entry(&r.path).is_some()), (bridge, bridge));
+        assert!(r.outside_note(), "{args:?}");
     }
     Ok(())
 }

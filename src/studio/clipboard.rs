@@ -519,7 +519,7 @@ impl<C: ClipboardIo> StudioClipboard<C> {
                                 return paste_image(app, &image);
                             }
                         }
-                        return paste_plain(app, &self.text);
+                        return paste_text_box(app, &self.text);
                     }
                 };
                 let before = deck.shapes(slide_id)?.len();
@@ -534,7 +534,7 @@ impl<C: ClipboardIo> StudioClipboard<C> {
 
     /// Keep source formatting, paste only the text, or only a copied bitmap.
     pub fn paste_special(&mut self, app: &mut StudioApp, mode: PasteMode) -> Result<()> {
-        match mode {
+        let pasted = match mode {
             PasteMode::KeepSource => self.perform_action(app, ActionId::Paste),
             PasteMode::PlainText => {
                 let text = self.read().to_owned();
@@ -542,7 +542,7 @@ impl<C: ClipboardIo> StudioClipboard<C> {
                     ensure!(!text.is_empty(), "Clipboard is empty");
                     canvas_edit::paste_into_draft(app, &text)
                 } else {
-                    paste_plain(app, &text)
+                    paste_text_box(app, &text)
                 }
             }
             PasteMode::Picture => {
@@ -552,7 +552,11 @@ impl<C: ClipboardIo> StudioClipboard<C> {
                     .context("The clipboard holds no picture")?;
                 paste_image(app, &image)
             }
+        };
+        if pasted.is_ok() {
+            self.moving_slide = false;
         }
+        pasted
     }
 }
 
@@ -701,7 +705,14 @@ pub fn paste_special(app: &mut StudioApp, mode: PasteMode) -> Result<()> {
     CLIP.with_borrow_mut(|clip| clip.paste_special(app, mode))
 }
 
+/// Text the terminal pasted. Like every paste, it ends a pending slide move.
 pub(super) fn paste_plain(app: &mut StudioApp, text: &str) -> Result<()> {
+    paste_text_box(app, text)?;
+    cancel_slide_move();
+    Ok(())
+}
+
+fn paste_text_box(app: &mut StudioApp, text: &str) -> Result<()> {
     ensure!(!text.is_empty(), "Clipboard is empty");
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     paste_body(app, super::text_body(&text, false))

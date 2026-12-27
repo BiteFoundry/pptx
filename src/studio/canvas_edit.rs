@@ -2559,23 +2559,51 @@ fn zoom_at(app: &mut StudioApp, px: Pt, factor: f32) {
     place(app);
 }
 
-/// Center a zoomed view on `shape` when its center is outside the canvas.
-pub(super) fn reveal(app: &mut StudioApp, shape: &ShapeNode) {
-    let Some(x) = transform(shape).filter(|_| !app.ui.zoom_fit) else {
-        return;
-    };
-    place(app);
+/// Where shape `id` is drawn on the slide, with the transforms of its groups.
+pub(super) fn drawn_bounds(app: &mut StudioApp, slide_id: u32, id: u32) -> Option<ShapeHitBounds> {
+    app.require_fonts().ok()?;
+    let scene = app.ensure_scene(slide_id).ok()?;
+    scene.hit_bounds.iter().find(|b| b.shape_id == id).cloned()
+}
+
+/// The part of the slide inside the canvas, less a pixel so that touching its edge is outside.
+fn canvas_bounds(app: &StudioApp) -> Option<Bounds> {
     let v = app.viewport;
-    let center = [
-        (x.off_x + x.ext_cx / 2) as f32 / EMU,
-        (x.off_y + x.ext_cy / 2) as f32 / EMU,
-    ];
-    let px = v.pt_to_px(center);
-    let inside = |i: usize| (v.canvas_px[i]..v.canvas_px[i] + v.canvas_px[i + 2]).contains(&px[i]);
-    if !(inside(0) && inside(1)) {
+    let [x, y, w, h] = v.canvas_px;
+    (v.scale_px_per_pt > 0. && w > 2. && h > 2.).then(|| {
+        Bounds::new(
+            v.px_to_pt([x + 1., y + 1.]),
+            v.px_to_pt([x + w - 1., y + h - 1.]),
+        )
+    })
+}
+
+/// Whether the canvas shows some of the shape drawn at `b`.
+pub(super) fn is_visible(app: &StudioApp, b: &ShapeHitBounds) -> bool {
+    canvas_bounds(app).is_some_and(|canvas| intersects(b, canvas))
+}
+
+/// Center a zoomed view on the shape drawn at `b` unless the canvas shows all of it. Returns
+/// false, with the view as it was, when no pan can show the shape.
+pub(super) fn reveal(app: &mut StudioApp, b: &ShapeHitBounds) -> bool {
+    let before = (app.ui.pan_pt, app.viewport);
+    place(app);
+    let [x, y, w, h] = b.local_rect_pt;
+    let at = |u: f32, v: f32| map(matrix(b.transform), [x + u * w, y + v * h]);
+    let whole = canvas_bounds(app).is_some_and(|c| {
+        let corners = [at(0., 0.), at(1., 0.), at(1., 1.), at(0., 1.)];
+        (corners.iter()).all(|p| (0..2).all(|i| (c.lo[i]..=c.hi[i]).contains(&p[i])))
+    });
+    if !whole && !app.ui.zoom_fit {
+        let (center, v) = (at(0.5, 0.5), app.viewport);
         app.ui.pan_pt = [center[0] - v.slide_w_pt / 2., center[1] - v.slide_h_pt / 2.];
         place(app);
     }
+    let visible = is_visible(app, b);
+    if !visible {
+        (app.ui.pan_pt, app.viewport) = before;
+    }
+    visible
 }
 
 fn pan_by(app: &mut StudioApp, axis: usize, d: f32) {

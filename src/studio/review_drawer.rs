@@ -465,21 +465,24 @@ pub(super) fn refocus(app: &mut StudioApp) {
     }
 }
 
-/// Drop a picked comment or animation row that the changed deck or slide no longer shows.
+/// Follow a picked comment to its row in the changed deck, and drop a comment or animation row
+/// that the deck or slide no longer shows.
 pub(super) fn recheck_row(app: &mut StudioApp, slide_changed: bool) {
     let Some(d) = app.right_drawer.as_ref().filter(|d| d.row_selected) else {
         return;
     };
     let deck = app.session.deck();
-    let mut comment = None;
+    let mut selected = d.selected;
     let keep = match d.kind {
         DrawerKind::Review if slide_changed && !app.ui.comment_deck_wide => false,
         DrawerKind::Review => {
             let rows = comment_rows(deck, &app.ui, app.current_slide_index()).unwrap_or_default();
-            comment = rows.get(d.selected).map(|r| r.comment.id.clone());
-            // A later row can move into the place of a vanished comment.
-            let edited = edited_comment(&app.ui).filter(|id| d.row_comment.as_deref() == Some(*id));
-            comment.is_some() && edited.is_none_or(|id| rows.iter().any(|r| r.comment.id == id))
+            // Slides can hold comments with equal IDs, so the nearest row wins.
+            let row = (0..rows.len())
+                .filter(|&i| d.row_comment.as_ref() == Some(&rows[i].comment.id))
+                .min_by_key(|i| i.abs_diff(d.selected));
+            selected = row.unwrap_or(selected);
+            row.is_some()
         }
         DrawerKind::Animations => {
             let list = deck.slide_animations(app.ui.selected_slide_id);
@@ -488,8 +491,9 @@ pub(super) fn recheck_row(app: &mut StudioApp, slide_changed: bool) {
         _ => true,
     };
     if let Some(d) = app.right_drawer.as_mut() {
+        d.selected = selected;
         d.row_selected = keep;
-        d.row_comment = comment;
+        d.row_comment = d.row_comment.take().filter(|_| keep);
     }
 }
 
