@@ -891,6 +891,77 @@ fn occlusion_follows_order_opacity_and_groups() {
 }
 
 #[test]
+fn occlusion_keeps_shapes_apart_after_flipped_text() {
+    let at = |y: i64| [1000000, y, 4000000, 800000];
+    let text = |y| add("Quarterly revenue overview", None, at(y));
+    // Two covered text boxes, then a panel on its own that nothing hides.
+    let edits = json!([
+        text(500000),
+        add("", Some("FF0000"), at(500000)),
+        text(2000000),
+        add("", Some("00FF00"), at(2000000)),
+        add("", Some("DDEEFF"), at(4000000)),
+    ]);
+    let flips = [[0, 0], [1, 0], [0, 1], [1, 1]];
+    for ([h, v], grouped) in flips.into_iter().flat_map(|f| [(f, false), (f, true)]) {
+        let d = decks(edits.clone());
+        let path = d.path().join("a.pptx");
+        patch(&path, &slide_part(&path), |xml| {
+            let id = xml.find("<p:cNvPr id=\"2\"").unwrap();
+            let start = xml[..id].rfind("<p:sp>").unwrap();
+            let end = id + xml[id..].find("</p:sp>").unwrap() + "</p:sp>".len();
+            let flips = format!("flipH=\"{h}\" flipV=\"{v}\"");
+            let shape = xml[start..end].replace("flipH=\"0\" flipV=\"0\"", &flips);
+            assert!(shape.contains(&flips));
+            let (open, close) = if grouped {
+                ("<p:grpSp><p:nvGrpSpPr><p:cNvPr id=\"90\" name=\"g\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"9000000\" cy=\"6000000\"/><a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"9000000\" cy=\"6000000\"/></a:xfrm></p:grpSpPr>", "</p:grpSp>")
+            } else {
+                ("", "")
+            };
+            format!("{}{open}{shape}{close}{}", &xml[..start], &xml[end..])
+        });
+        let report = call(d.path(), "audit", json!({"path":"a.pptx"}));
+        let found = extended(&report, "z_order_occlusion");
+        let found: Vec<_> = (found.iter())
+            .map(|f| {
+                let percent = f["message"].as_str().unwrap().split_once('%').unwrap().0;
+                json!([f["shape_id"], f["covered_by"], percent])
+            })
+            .collect();
+        assert_eq!(
+            json!(found),
+            json!([[2, [3], "100"], [4, [5], "100"]]),
+            "{h} {v} {grouped}"
+        );
+    }
+}
+
+#[test]
+fn occlusion_starts_at_exactly_a_fifth() {
+    const PT: i64 = 12700;
+    // The size of a shape and of the one over its corner, in points.
+    for (size, over, found) in [
+        ([100, 100], [44, 45], 0),
+        ([100, 100], [45, 45], 1),
+        ([100, 100], [20, 100], 1),
+        ([100, 100], [100, 20], 1),
+        ([100, 100], [199, 10], 0),
+        // A fifth of the short side of a flat shape.
+        ([370, 37], [74, 37], 1),
+        ([300, 15], [300, 3], 1),
+        ([35, 330], [7, 330], 1),
+    ] {
+        for [x, y] in [[0, 0], [1000000, 1000000], [1234567, 2345678]] {
+            let shape = |fill: &str, [w, h]: [i64; 2]| add("", Some(fill), [x, y, w * PT, h * PT]);
+            let d = decks(json!([shape("DDEEFF", size), shape("0000FF", over)]));
+            let report = call(d.path(), "audit", json!({"path":"a.pptx"}));
+            let all = extended(&report, "z_order_occlusion");
+            assert_eq!(all.len(), found, "{size:?} {over:?} {x} {y}: {all:?}");
+        }
+    }
+}
+
+#[test]
 fn charts_tables_and_pictures_hide_what_they_are_opaque_over() {
     let area = [1000000, 1000000, 4000000, 2000000];
     let xfrm = json!({"off_x":area[0],"off_y":area[1],"ext_cx":area[2],"ext_cy":area[3]});
