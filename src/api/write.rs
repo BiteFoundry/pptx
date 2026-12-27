@@ -6,14 +6,15 @@ use crate::{
     ops::{self, bad, PathScope, Result},
     session::{DeckSession, SaveOptions},
 };
+use base64::{engine::general_purpose::STANDARD, Engine};
 use bitefoundry_pptx::{
     media::{mime_for, sniff_image, sniff_media},
-    tables, AnimationClass, AnimationNode, AnimationTrigger, BulletSpec, ChartDataLabelSpec,
-    ChartEditPayload, ChartGrouping, ChartKind, ChartLegendSpec, ChartSeriesData, ColorSpec,
-    CommentAnchor, CropRect, EditOptions, FillSpec, HyperlinkAction, LineEndSpec, LineSpec,
-    MediaInput, MediaKind, PictureEffects, PptxDeck, PptxEdit, SectionInfo, ShapeGeom, ShapeKind,
-    ShapeLock, ShapeNode, SlideSize, TableCell, TableData, TableRow, TextAlign, TextAnchor,
-    TextBody, TextParagraph, TextRun, TextStyle, Transform2D,
+    tables, AddPart, AnimationClass, AnimationNode, AnimationTrigger, BulletSpec,
+    ChartDataLabelSpec, ChartEditPayload, ChartGrouping, ChartKind, ChartLegendSpec,
+    ChartSeriesData, ColorSpec, CommentAnchor, CropRect, EditOptions, FillSpec, HyperlinkAction,
+    LineEndSpec, LineSpec, MediaInput, MediaKind, PictureEffects, PptxDeck, PptxEdit, RawSet,
+    SectionInfo, ShapeGeom, ShapeKind, ShapeLock, ShapeNode, SlideSize, TableCell, TableData,
+    TableRow, TextAlign, TextAnchor, TextBody, TextParagraph, TextRun, TextStyle, Transform2D,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -1100,6 +1101,78 @@ fn plan(
     })
 }
 
+/// Edits and the index in `edits` of the op each comes from.
+type Batch = [(usize, PptxEdit)];
+
+/// The engine edit of a `raw-set` or `add-part` op that follows `batch`, where
+/// `attr_value_from_op` counts edits instead of ops.
+fn raw_edit(op: &str, a: &Value, batch: &Batch) -> Result<PptxEdit> {
+    if op == "add-part" {
+        let bytes = STANDARD.decode(get::<String>(a, "bytes_base64")?);
+        return Ok(PptxEdit::AddPart(AddPart {
+            parent_part: get(a, "parent_part")?,
+            part_path: get(a, "part_path")?,
+            content_type: get(a, "content_type")?,
+            rel_type: get(a, "rel_type")?,
+            bytes: bytes.map_err(|e| bad(format!("bytes_base64: {e}")))?,
+        }));
+    }
+    let mut raw: RawSet = serde_json::from_value(a.clone()).map_err(bad)?;
+    if let Some(from) = raw.attr_value_from_op {
+        let added = |(op, e): &(usize, _)| *op == from && matches!(e, PptxEdit::AddPart(_));
+        let why = || {
+            bad(format!(
+                "attr_value_from_op {from} is not an earlier add_part"
+            ))
+        };
+        raw.attr_value_from_op = Some(batch.iter().position(added).ok_or_else(why)?);
+    }
+    Ok(PptxEdit::RawSet(raw))
+}
+
+/// Applies `batch` as one engine batch, which is what ties `attr_value_from_op` to its part.
+/// It replaces the shorter batch `applied` says is the latest step of `session`. On failure
+/// `failed` gets the index of the op.
+fn run_batch(
+    session: &mut DeckSession,
+    batch: &Batch,
+    applied: &mut bool,
+    opts: &EditOptions,
+    failed: &mut Option<usize>,
+) -> Result<()> {
+    if std::mem::take(applied) {
+        session.undo()?;
+    }
+    let edits: Vec<_> = batch.iter().map(|(_, e)| e.clone()).collect();
+    let error = match session.apply_edits(&edits, opts) {
+        Ok(changed) => {
+            *applied = changed;
+            return Ok(());
+        }
+        Err(e) => e,
+    };
+    // The engine does not tell the edit: it ends the shortest batch that fails the same way.
+    let message = error.to_string();
+    let same = |n: &usize| {
+        let result = session.deck().apply_edits(&edits[..*n], opts);
+        result.is_err_and(|e| e.to_string() == message)
+    };
+    let last = (1..edits.len()).find(same).unwrap_or(edits.len()) - 1;
+    *failed = Some(batch[last].0);
+    if let PptxEdit::RawSet(RawSet {
+        attr_value_from_op: Some(from),
+        ..
+    }) = &edits[last]
+    {
+        let counted = format!("edit {last} (0-based): attr_value_from_op {from} ");
+        if message.contains(&counted) {
+            let named = format!("attr_value_from_op {} ", batch[*from].0);
+            return Err(bad(message.replace(&counted, &named)));
+        }
+    }
+    Err(error)
+}
+
 /// The only slide of `deck` when it is still exactly the one a new deck starts with. Shapes,
 /// background, transitions and visibility live in the slide part; layout, notes and comments in
 /// its relationships. The layout and master it shows must be the original ones too, since imported
@@ -1219,8 +1292,7 @@ pub fn run(
         strip_macros: a["strip_macros"] == true,
         force_unprotect: a["force_unprotect"] == true,
     };
-    let mut apply = |op: &str, item: &Value| -> Result<()> {
-        let deck = session.deck();
+    let plan_op = |deck: &PptxDeck, op: &str, item: &Value| -> Result<Vec<PptxEdit>> {
         let mut edits = match op {
             "align" => align(deck, item)?,
             "import-markdown" => {
@@ -1243,19 +1315,70 @@ pub fn run(
         if op == "picture" && item.get("shape_id").is_some() && item.get("xfrm").is_some() {
             edits.push(shape(scope, deck, "move", item)?);
         }
-        session.apply_edits(&edits, &opts)?;
-        Ok(())
+        Ok(edits)
     };
+    // The edits from the first raw op on, and whether `session` lacks the latest of them.
+    let (mut batch, mut pending, mut applied) = (Vec::new(), false, false);
     if name == "edit" {
         for (i, item) in a["edits"].as_array().unwrap().iter().enumerate() {
             extras.failed = Some(i);
-            apply(item["op"].as_str().unwrap(), item)?
+            let op = item["op"].as_str().unwrap();
+            if matches!(op, "raw-set" | "add-part") {
+                batch.push((i, raw_edit(op, item, &batch)?));
+                pending = true;
+                continue;
+            }
+            if std::mem::take(&mut pending) {
+                run_batch(
+                    &mut session,
+                    &batch,
+                    &mut applied,
+                    &opts,
+                    &mut extras.failed,
+                )?;
+            }
+            let edits = plan_op(session.deck(), op, item)?;
+            if batch.is_empty() {
+                session.apply_edits(&edits, &opts)?;
+            } else {
+                batch.extend(edits.into_iter().map(|e| (i, e)));
+                pending = true;
+            }
+        }
+        if pending {
+            run_batch(
+                &mut session,
+                &batch,
+                &mut applied,
+                &opts,
+                &mut extras.failed,
+            )?;
         }
     } else if name != "new" {
         extras.failed = Some(0);
-        apply(name, a)?
+        let edits = plan_op(session.deck(), name, a)?;
+        session.apply_edits(&edits, &opts)?;
     }
     extras.failed = None;
+    let added = if applied {
+        session.last_added_parts()
+    } else {
+        &[]
+    };
+    let added: Vec<Value> = (added.iter())
+        .map(|part| {
+            let adds = |e: &PptxEdit| match e {
+                PptxEdit::AddPart(a) => {
+                    let path = a.part_path.trim_start_matches('/');
+                    path.eq_ignore_ascii_case(&part.part_path)
+                }
+                _ => false,
+            };
+            let op = batch.iter().rev().find(|(_, e)| adds(e)).map(|(i, _)| i);
+            json!({"op_index":op,"parent_part":part.parent_part,"part_path":part.part_path,
+                "r_id":part.rel_id})
+        })
+        .collect();
     let target = a["output_path"]
         .as_str()
         .unwrap_or(a["path"].as_str().unwrap());
@@ -1274,5 +1397,9 @@ pub fn run(
             ..Default::default()
         },
     )?;
-    Ok(json!({"saved":true,"slide_count":session.deck().slides().len()}))
+    let mut out = json!({"saved":true,"slide_count":session.deck().slides().len()});
+    if !added.is_empty() {
+        out["added_parts"] = json!(added);
+    }
+    Ok(out)
 }

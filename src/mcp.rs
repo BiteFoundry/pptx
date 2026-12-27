@@ -138,6 +138,13 @@ impl PptxMcp {
                 flat.get("detail") == Some(&json!(true)),
             )
             .and_then(|v| ToolCallOutput::json_structured(&v).map_err(bad))
+        } else if matches!(spec.op.as_str(), "raw" | "validate") {
+            let path = args["path"].as_str().unwrap_or_default();
+            let value = match spec.op.as_str() {
+                "raw" => ops::raw(&self.scope, path, &json!(flat), self.max_output_chars),
+                _ => ops::validate(&self.scope, path),
+            };
+            value.and_then(|v| ToolCallOutput::json_structured(&v).map_err(bad))
         } else if spec.op == "selection" {
             self.selection(&args["path"])
         } else {

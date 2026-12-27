@@ -1,5 +1,7 @@
 use crate::ops::{OpsError, Result};
-use bitefoundry_pptx::{EditOptions, EditReplay, PackagePatch, PptxDeck, PptxEdit, PptxError};
+use bitefoundry_pptx::{
+    AddedPart, EditOptions, EditReplay, PackagePatch, PptxDeck, PptxEdit, PptxError,
+};
 use bitefoundry_runtime::{write_atomic_no_follow, FileStamp};
 use same_file::Handle;
 use std::{
@@ -129,6 +131,11 @@ impl DeckSession {
 
     pub(crate) fn last_delta_parts(&self) -> Option<&[String]> {
         self.last_delta_parts.as_deref()
+    }
+
+    /// What the `AddPart` edits of the latest undo step created and it did not delete again.
+    pub(crate) fn last_added_parts(&self) -> &[AddedPart] {
+        self.undo.back().map_or(&[], |(r, _)| &r.added_parts)
     }
 
     /// Drops the oldest undo steps past either budget, always keeping the latest one.
