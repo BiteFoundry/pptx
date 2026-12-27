@@ -127,6 +127,10 @@ pub struct RightDrawerState {
     pub query: String,
     pub file_hits: Vec<String>,
     pub selected: usize,
+    /// The user picked a row, so the next key acts on it. An opened drawer only highlights one.
+    pub row_selected: bool,
+    /// The comment in the picked Review row.
+    pub row_comment: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

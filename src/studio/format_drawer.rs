@@ -1673,7 +1673,7 @@ fn invoke(app: &mut StudioApp, action: Command) -> Result<()> {
         Command::Legend(pos) => popovers::set_chart_options(app, Some(pos), None)?,
         Command::DataLabels(on) => popovers::set_chart_options(app, None, Some(on))?,
         Command::Play(id) => super::theme_prefs::play_media_shape(app, id)?,
-        Command::Close => app.right_drawer = None,
+        Command::Close => app.close_drawer(),
         _ => {}
     }
     Ok(())
@@ -1772,7 +1772,7 @@ fn key(app: &mut StudioApp, k: KeyEvent) -> Option<InputOutcome> {
     }
     let items: Vec<Item> = fields(&app.frame_view()).into_iter().flatten().collect();
     match k.code {
-        Esc => app.right_drawer = None,
+        Esc => app.close_drawer(),
         Down | Tab => move_focus(app, &items, 1),
         Up | BackTab => move_focus(app, &items, -1),
         Left | Right => {
@@ -1810,7 +1810,7 @@ pub(super) fn handle_event(app: &mut StudioApp, ev: &Event) -> Option<InputOutco
     }
     match ev {
         Event::Key(k) if normal && app.drawer_focus => return key(app, *k),
-        Event::Key(k) if k.code == KeyCode::Esc && normal => app.right_drawer = None,
+        Event::Key(k) if k.code == KeyCode::Esc && normal => app.close_drawer(),
         Event::Mouse(m) if area(app.layout).contains((m.column, m.row).into()) => match m.kind {
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
                 let view = app.frame_view();

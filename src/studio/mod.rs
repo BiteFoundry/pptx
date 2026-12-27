@@ -14,6 +14,7 @@ pub mod geom;
 pub mod icons;
 pub mod input;
 pub mod layout;
+pub mod live;
 pub mod popovers;
 pub mod review_drawer;
 pub mod selection_pane;
@@ -53,7 +54,7 @@ use bitefoundry_pptx::{
     ShapeNode, SlideSize, TableCell, TableData, TableRow, TextAlign, TextBody, TextParagraph,
     TextRun, TextStyle, Transform2D, WorkingParts,
 };
-use bitefoundry_runtime::{sanitize_terminal_inline, FileStampTracker};
+use bitefoundry_runtime::sanitize_terminal_inline;
 use bitefoundry_theme::{builtin_theme, editorial_dark, SemanticStyles, ThemePickerState};
 use bitefoundry_tui_chrome::{
     event_invalidates_hitmap, is_safe_terminal_area, refresh_cell_px_paused, ConfirmSpec, Editor,
@@ -64,6 +65,7 @@ use bitefoundry_tui_mouse::{ClickTracker, HitMap};
 use dialogs::{DialogField, DialogKind, DialogOutcome, DialogState};
 use geom::{CanvasRasterCache, DirtySlots, PaintKey};
 use input::InputOutcome;
+use live::StudioEvent;
 use ratatui::{
     backend::CrosstermBackend,
     crossterm::{
@@ -79,7 +81,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        mpsc::RecvTimeoutError,
+        mpsc::{self, RecvError, RecvTimeoutError},
         Arc,
     },
     time::{Duration, Instant},
@@ -142,6 +144,16 @@ fn missing_glyphs_banner(scene: &SlideScene, ko: bool) -> Option<(String, ToastL
         format!("{count} characters have no font ({chars}) — install one or use --font-dir")
     };
     Some((message, ToastLevel::Warning))
+}
+
+/// What the status bar says while the file on disk holds an external version.
+fn external_change_banner(ko: bool) -> (String, ToastLevel) {
+    let message = if ko {
+        "디스크의 파일이 변경되었습니다 — [R] 다시 불러오기 · [K] 내 편집 유지"
+    } else {
+        "The file changed on disk — [R] Reload · [K] Keep my edits"
+    };
+    (message.into(), ToastLevel::Warning)
 }
 
 impl StudioFonts {
@@ -294,10 +306,9 @@ pub struct StudioApp {
     save_offset: Option<isize>,
     pending_confirm: Option<ActionId>,
     inline_target: Option<InlineTarget>,
-    /// Badge only. [`DeckSession`] alone decides whether a save may replace the file.
-    stamp_tracker: Option<FileStampTracker>,
+    /// Badge and banner only. [`DeckSession`] alone decides whether a save may replace the file.
     pub external_changed: bool,
-    last_stamp_poll: Instant,
+    live: live::Live,
     pub recent: RecentFiles,
     /// A save waiting for an overwrite, macro or signature decision.
     pending_save: Option<(Option<PathBuf>, SaveOptions)>,
@@ -393,6 +404,7 @@ macro_rules! frame_view {
                 .toasts
                 .current()
                 .map(|t| (sanitize_terminal_inline(&t.message).into_owned(), t.level))
+                .or_else(|| ($app.external_changed).then(|| external_change_banner($app.ui.ko)))
                 .or_else(|| {
                     // A hovered control's tooltip shares the place. Text view draws with the
                     // terminal's fonts.
@@ -512,9 +524,8 @@ impl StudioApp {
             save_offset: Some(0),
             pending_confirm: None,
             inline_target: None,
-            stamp_tracker: None,
             external_changed: false,
-            last_stamp_poll: Instant::now(),
+            live: Default::default(),
             recent: RecentFiles::default(),
             pending_save: None,
             pending_edits: None,
@@ -552,7 +563,7 @@ impl StudioApp {
             master_epoch: 0,
             temp_media_dir: None,
         };
-        app.watch_source();
+        app.watch_source(false);
         app
     }
 
@@ -588,7 +599,10 @@ impl StudioApp {
     }
 
     pub(super) fn set_view_mode(&mut self, mode: ViewMode) {
-        if matches!(mode, ViewMode::SlideSorter | ViewMode::SlideMaster) {
+        // Shape IDs of a master or layout mean other shapes on the slide.
+        if matches!(mode, ViewMode::SlideSorter | ViewMode::SlideMaster)
+            || self.ui.view_mode == ViewMode::SlideMaster
+        {
             canvas_edit::select(self, Vec::new());
         }
         if mode == ViewMode::SlideMaster {
@@ -699,7 +713,11 @@ impl StudioApp {
                 self.pending_confirm = None;
                 self.ui.edit_mode = EditMode::Normal;
             }
+            let changed = self.ui.selected_slide_id != slide.slide_id;
             self.ui.selected_slide_id = slide.slide_id;
+            if changed {
+                review_drawer::recheck_row(self, true);
+            }
             self.ui.table_cell = None;
             self.ui.notes_scroll = 0;
             self.reveal_slide(idx);
@@ -842,7 +860,9 @@ impl StudioApp {
         self.mark_dirty(DirtySlots::ALL);
         self.save_offset = save_offset;
         self.dirty = save_offset != Some(0);
+        let before = self.ui.selected_slide_id;
         self.ui.selected_slide_id = self.current_slide_id().unwrap_or(0);
+        review_drawer::recheck_row(self, before != self.ui.selected_slide_id);
         self.ui.selected_shape_id = None;
         self.manip = DirectManipState::default();
         self.ui.filmstrip_scroll = self
@@ -1005,7 +1025,8 @@ impl StudioApp {
     }
 
     fn replace_session(&mut self, session: DeckSession) {
-        self.right_drawer = None;
+        self.close_drawer();
+        clipboard::cancel_slide_move();
         self.ui.active_popover = None;
         self.ui.notes_scroll = 0;
         self.ui.pan_pt = [0.; 2];
@@ -1016,7 +1037,7 @@ impl StudioApp {
         self.ui.find = Default::default();
         self.reset_session_caches();
         self.deck_changed(Some(0));
-        self.watch_source();
+        self.watch_source(true);
     }
 
     /// Forget everything derived from the previous document.
@@ -1690,6 +1711,7 @@ impl StudioApp {
 
     fn toggle_drawer(&mut self, kind: DrawerKind) {
         let previous = self.right_drawer.take();
+        self.close_drawer();
         self.drawer_focus = true;
         if matches!(self.ui.edit_mode, EditMode::Normal) {
             self.editor = Editor::new(self.ui.ime_hangul);
@@ -1710,7 +1732,7 @@ impl StudioApp {
         self.dirty = false;
         self.save_offset = Some(0);
         self.pending_save = None;
-        self.watch_source();
+        self.watch_source(false);
         // The title, badges and the Files drawer's recent list can change.
         self.mark_dirty(DirtySlots::TOP | DirtySlots::STATUS | DirtySlots::RIGHT_DRAWER);
         self.toasts.success(if self.ui.ko {
@@ -1721,7 +1743,7 @@ impl StudioApp {
     }
 
     fn begin_input(&mut self, mode: EditMode, draft: String) {
-        self.drawer_focus = false;
+        self.leave_drawer();
         self.editor = Editor::new(self.ui.ime_hangul);
         self.editor.caret = draft.len();
         self.draft = draft;
@@ -2803,7 +2825,6 @@ pub(super) fn next_ui_deadline(
         frame,
         resize_probe_due,
         app.toasts.next_expiry(),
-        app.next_stamp_poll(),
         indexing,
         auditing,
         transition,
@@ -2816,22 +2837,18 @@ pub(super) fn next_ui_deadline(
     .min()
 }
 
-pub fn run_studio(
-    path: Option<&Path>,
-    protocol: ProtocolArg,
-    text_ui: bool,
-    ko: bool,
-) -> Result<()> {
-    run_scoped(
-        path,
-        UiFlags {
-            protocol,
-            text_ui,
-            ko,
-        },
-        PathScope::default(),
-        false,
-    )
+pub fn run_studio(path: Option<&Path>, flags: UiFlags) -> Result<()> {
+    run_scoped(path, flags, PathScope::default(), false)
+}
+
+/// Queue one event. Requests from outside wait for the input that arrived before them.
+fn queue_event(app: &mut StudioApp, backlog: &mut TermEventBacklog, ev: StudioEvent) -> Result<()> {
+    match ev {
+        StudioEvent::Terminal(ev) => backlog.push_interactive(ev, app.is_drag_active()),
+        StudioEvent::InputClosed => return Err(RecvError.into()),
+        ev => app.receive(ev),
+    }
+    Ok(())
 }
 
 pub(crate) fn run_scoped(
@@ -2865,7 +2882,10 @@ pub(crate) fn run_scoped(
     }
     let mut mouse_on = app.ui.mouse_capture;
     guard.set_mouse_capture(mouse_on)?;
-    let (events, reader) = EventReader::spawn_channel()?;
+    let (sender, reader) = mpsc::channel();
+    let input = live::InputSender(sender.clone());
+    let events = EventReader::spawn(move |ev| input.send(ev))?;
+    app.go_live(sender, !flags.no_bridge);
     let mut out = io::BufWriter::with_capacity(256 * 1024, io::stdout());
     struct AuditGuard;
     impl Drop for AuditGuard {
@@ -2913,8 +2933,12 @@ pub(crate) fn run_scoped(
                 app.mark_dirty(DirtySlots::STATUS);
                 damage = InputOutcome::Base;
             }
-            if app.poll_external_change(now) && live {
-                app.mark_dirty(DirtySlots::TOP | DirtySlots::STATUS);
+            if backlog.is_empty() {
+                while let Ok(ev) = reader.try_recv() {
+                    queue_event(&mut app, &mut backlog, ev)?;
+                }
+            }
+            if backlog.is_empty() && app.settle() && live {
                 damage = InputOutcome::Base;
             }
             if review_drawer::poll_index_result(&mut app) && live {
@@ -2978,12 +3002,12 @@ pub(crate) fn run_scoped(
                         }
                     }
                 };
-                backlog.push_interactive(ev, app.is_drag_active());
+                queue_event(&mut app, &mut backlog, ev)?;
             }
             let started = Instant::now();
             for _ in 0..BATCH_EVENT_CAP {
                 let Ok(ev) = reader.try_recv() else { break };
-                backlog.push_interactive(ev, app.is_drag_active());
+                queue_event(&mut app, &mut backlog, ev)?;
                 if started.elapsed() >= BATCH_TIME_CAP {
                     break;
                 }
@@ -3055,8 +3079,6 @@ pub(crate) fn run_scoped(
     result
 }
 
-const STAMP_POLL: Duration = Duration::from_secs(1);
-
 impl StudioApp {
     /// Shift+Space: the Hangul IME only, never the UI language.
     pub fn toggle_ime(&mut self) {
@@ -3065,45 +3087,40 @@ impl StudioApp {
         self.editor.hangul = self.ui.ime_hangul;
     }
 
-    /// Track the open file for the changed-on-disk badge and the recent list.
-    fn watch_source(&mut self) {
-        let path = self.session.path().map(Path::to_path_buf);
-        self.stamp_tracker = path.as_deref().map(FileStampTracker::from_path);
-        self.external_changed = false;
-        self.last_stamp_poll = Instant::now();
-        if let Some(path) = path {
-            self.recent.push(path);
-        }
-    }
-
-    /// Refresh the changed-on-disk badge at most once per [`STAMP_POLL`].
-    /// Returns true when the badge flipped. Saves never consult it.
-    pub(super) fn poll_external_change(&mut self, now: Instant) -> bool {
-        if now.saturating_duration_since(self.last_stamp_poll) < STAMP_POLL {
-            return false;
-        }
-        self.last_stamp_poll = now;
-        let changed = match (&self.stamp_tracker, self.session.path()) {
-            (Some(tracker), Some(path)) => tracker.changed(path),
-            _ => false,
-        };
-        std::mem::replace(&mut self.external_changed, changed) != changed
-    }
-
-    fn next_stamp_poll(&self) -> Option<Instant> {
-        self.stamp_tracker
-            .is_some()
-            .then_some(self.last_stamp_poll + STAMP_POLL)
-    }
-
+    /// Load the file again and keep the slide, zoom and panels. A failed open changes nothing.
     fn reload_deck(&mut self) -> Result<()> {
-        let index = self.current_slide_index();
+        let (index, slide_id) = (self.current_slide_index(), self.ui.selected_slide_id);
+        let (view, part) = (self.ui.view_mode, self.ui.master_part.clone());
+        let ids = canvas_edit::selection(self);
+        let notes_scroll = self.ui.notes_scroll;
         self.session.reload()?;
         self.reset_session_caches();
         self.deck_changed(Some(0));
-        let last = self.session.deck().slides().len().saturating_sub(1);
-        self.select_slide_by_index(index.min(last));
-        self.watch_source();
+        let deck = self.session.deck();
+        let kept = deck.slides().iter().position(|s| s.slide_id == slide_id);
+        let last = deck.slides().len().saturating_sub(1);
+        let has_part = filmstrip::master_parts(deck)
+            .iter()
+            .any(|p| Some(&p.part) == part.as_ref());
+        self.select_slide_by_index(kept.unwrap_or(index.min(last)));
+        if view != ViewMode::SlideMaster || has_part {
+            self.ui.view_mode = view;
+            self.ui.master_part = part;
+        }
+        if kept.is_some() {
+            self.ui.notes_scroll = notes_scroll;
+            if view != ViewMode::SlideMaster {
+                let shapes = self.session.deck().shapes(slide_id).unwrap_or_default();
+                canvas_edit::select(
+                    self,
+                    shapes.iter().map(|s| s.id).filter(|id| ids.contains(id)),
+                );
+            }
+        }
+        if self.ui.find.open {
+            self.find_refresh();
+        }
+        self.watch_source(false);
         self.toasts.success(if self.ui.ko {
             "다시 불러왔습니다"
         } else {
@@ -3191,7 +3208,7 @@ impl StudioApp {
     }
 
     pub(super) fn open_dialog(&mut self, state: DialogState) {
-        self.drawer_focus = false;
+        self.leave_drawer();
         self.ui.active_popover = None;
         self.editor = Editor::new(self.ui.ime_hangul);
         self.editor.caret = state.focused_len();

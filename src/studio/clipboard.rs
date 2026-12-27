@@ -193,6 +193,23 @@ fn slide_key(deck: &PptxDeck, slide_id: u32) -> Option<Vec<u8>> {
     Some(key)
 }
 
+/// A cut slide of `deck` waits for its paste. Always false while a clipboard command runs.
+pub(super) fn has_pending_slide_move(deck: &PptxDeck) -> bool {
+    CLIP.with(|clip| {
+        clip.try_borrow().is_ok_and(|clip| match clip.internal {
+            Some(InternalClip::Slide(id)) if clip.moving_slide => {
+                clip.slide_key.is_some() && slide_key(deck, id) == clip.slide_key
+            }
+            _ => false,
+        })
+    })
+}
+
+/// Forget that the copied slide was cut; a paste then duplicates it.
+pub(super) fn cancel_slide_move() {
+    CLIP.with_borrow_mut(|clip| clip.moving_slide = false);
+}
+
 fn text_of(s: &ShapeNode) -> Vec<&TextBody> {
     match &s.kind {
         ShapeKind::Shape {
@@ -203,7 +220,7 @@ fn text_of(s: &ShapeNode) -> Vec<&TextBody> {
     }
 }
 
-fn description(s: &ShapeNode) -> String {
+pub(super) fn description(s: &ShapeNode) -> String {
     match &s.kind {
         ShapeKind::Shape {
             text: Some(body), ..

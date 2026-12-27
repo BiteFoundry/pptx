@@ -76,6 +76,24 @@ Press `Ctrl+O` (or click **Files**) to open the Files drawer, type a filename or
 Quick Open combines fuzzy filename matching with SQLite FTS5 content search. Rerun `pptx index .` to refresh changed files.
 Set `PPTX_DATA_DIR` to override the default index directory. Read-only search returns no matches if the database is absent and never creates or modifies it. Use `find` to search one deck directly.
 
+## Live collaboration
+
+Studio watches the open file. When another program or an agent saves it, a deck without unsaved edits reloads at
+once and keeps the slide, zoom and panels. While you type, drag, or have an item of a drawer in focus, the reload
+waits until you finish. With unsaved edits the status bar asks instead: `R` reloads the file, after a question
+about the unsaved edits, and `K` keeps your edits. Saving still refuses to overwrite the newer file.
+
+Agents on the same machine can see what you selected and show you a slide or shape:
+
+```json
+{"op":"selection","path":"review.pptx"}
+{"path":"review.pptx","ops":[{"op":"goto","params":{"slide_id":257,"shape_id":4}}]}
+```
+
+The first is a `pptx_inspect` call and returns the slide ID, shape IDs and their text. The second is a `pptx_edit`
+call. It moves the view, saves nothing, and is refused while you edit or while the sorter, master or slideshow is open.
+Both need the deck open in Studio from a saved file. Start Studio with `--no-bridge` to turn them off. Reloading keeps working.
+
 ## Automation
 
 ```sh
@@ -118,7 +136,7 @@ single contact sheet with `"grid":"auto"` or a number of columns. It writes no f
 
 MCP names use snake_case, such as `list_layouts` and `z_order`. `search` and `index` take `dir`, and `fill` takes a `vars` object. A failed `pptx_edit` leaves the file unchanged and names the zero-based `op_index`.
 
-- `--root DIR` confines file arguments to `DIR`. `--read-only` exposes the 13 reads (`pptx_help`, `pptx_get` and `pptx_inspect` over MCP) and blocks writes.
+- `--root DIR` confines file arguments to `DIR`. `--read-only` exposes the 13 reads (`pptx_help`, `pptx_get` and `pptx_inspect` over MCP) and blocks writes and `goto`.
 - Printing, sanitizing and deleting a non-empty slide require `--confirm` or `"confirm": true`. An `edit` batch saves once.
 - Importing Markdown appends slides. It replaces the first slide of a deck that is still blank and unedited.
 - Edits check for external changes before replacing the source. Reopen the changed file or use `--output-path` for a new copy. Signed decks require a distinct destination and `--strip-signatures`. Saving macro-enabled content as `.pptx` requires `--allow-macro-loss` or `--strip-macros`.
@@ -129,6 +147,7 @@ MCP names use snake_case, such as `list_layouts` and `z_order`. `search` and `in
 - **Local-only execution**: `pptx` makes zero outbound network requests and sends no telemetry. All rendering, indexing, auditing, and PDF/PNG/HTML/SVG/Markdown exports run offline using local OS fonts and those in `--font-dir`.
 - **Local data & deletion**: Running `pptx index` stores a local SQLite FTS5 index at `$XDG_DATA_HOME/pptx-cli/index.db` (`~/.local/share/pptx-cli/index.db` on Linux, `~/Library/Application Support/pptx-cli/index.db` on macOS, `%LOCALAPPDATA%\pptx-cli\index.db` on Windows), and Studio saves UI preferences (such as theme, author, ruler/grid toggles, and default zoom) to `studio-preferences.json` in the same directory; both files are created with `0600` permissions on Unix (saved presentations and exported files also use `0600` permissions on Unix). Override the directory with `PPTX_DATA_DIR`, delete `index.db` (and any `index.db-wal`/`index.db-shm`) to wipe cached index data, or delete `studio-preferences.json` to reset Studio preferences.
 - **Loopback HTTP auth**: `pptx serve` binds `127.0.0.1` by default, enforces `Host`/`Origin` CSRF checks, and prints a freshly generated ephemeral bearer token to stderr (never written to disk).
+- **Studio bridge**: while a saved deck is open, Studio answers `GET /api/selection` and `POST /api/goto` on a random `127.0.0.1` port, with the same `Host`/`Origin` checks and a new bearer token per file. The port and token are in a `0600` file in a private per-user directory (`$XDG_RUNTIME_DIR/bitefoundry` if set), which Studio removes when it closes the deck. The bridge cannot read or write files. `--no-bridge` turns it off.
 - **Privacy sanitization**: `pptx sanitize deck.pptx --doc-props --comments --notes --hidden-slides --thumbnail --confirm` strips document properties (including embedded chart `.xlsx` metadata), comments, notes, hidden slides, and thumbnails on opt-in basis.
 
 ## Local verification

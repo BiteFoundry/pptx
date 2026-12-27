@@ -137,6 +137,7 @@ fn route(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome {
         app.manip.live_angle_deg = None;
         app.ui.notes_drag = None;
         app.ui.drag_reorder = None;
+        app.zoom_drag = false;
         app.ui.hover = None;
         app.clicks.reset();
         if matches!(ev, Event::Resize(..)) {
@@ -145,9 +146,15 @@ fn route(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome {
         }
         return Base;
     }
+    if matches!(ev, Event::FocusGained) {
+        app.mark_active();
+    }
     if let Event::Key(k) = ev {
         if !is_actionable_key(k) {
             return Ignored;
+        }
+        if banner_key(app, k) {
+            return Base;
         }
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
@@ -385,6 +392,24 @@ fn route(app: &mut StudioApp, ev: Event, area: Rect) -> InputOutcome {
     }
 }
 
+/// R and K answer the changed-on-disk banner, unless something else takes the key.
+fn banner_key(app: &mut StudioApp, k: KeyEvent) -> bool {
+    // An empty comment or search field takes its first letter.
+    let typing = app.drawer_focus
+        && (app.right_drawer.as_ref())
+            .is_some_and(|d| matches!(d.kind, DrawerKind::Review | DrawerKind::Files));
+    let command = (k.modifiers).intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    if !app.external_changed || typing || command || app.has_active_interaction() {
+        return false;
+    }
+    match k.code {
+        KeyCode::Char('r' | 'R') => app.perform_action(ActionId::ReloadDeck),
+        KeyCode::Char('k' | 'K') => app.keep_my_edits(),
+        _ => return false,
+    }
+    true
+}
+
 fn draft_damage(app: &StudioApp) -> InputOutcome {
     if matches!(
         app.ui.edit_mode,
@@ -585,6 +610,7 @@ fn shortcut(app: &mut StudioApp, k: KeyEvent) -> InputOutcome {
                 app.manip = Default::default();
                 app.ui.drag_reorder = None;
                 app.ui.notes_drag = None;
+                super::clipboard::cancel_slide_move();
                 return Base;
             }
             _ => return Ignored,
@@ -698,7 +724,15 @@ fn pointer(app: &mut StudioApp, m: MouseEvent) -> Option<InputOutcome> {
         open_comment(app, i);
         return Some(Base);
     }
-    app.drawer_focus = drawer;
+    if drawer {
+        let returned = !app.drawer_focus || hit == Some(ModalInput);
+        app.drawer_focus = true;
+        if returned {
+            super::review_drawer::refocus(app);
+        }
+    } else {
+        app.leave_drawer();
+    }
     app.ui.find.focused = matches!(
         hit,
         Some(
@@ -747,8 +781,17 @@ fn open_comment(app: &mut StudioApp, i: usize) {
     {
         app.perform_action(ActionId::ToggleReviewDrawer);
     }
+    app.ui.find.focused = false;
+    if let Some(row) = row {
+        app.drawer_focus = true;
+        super::review_drawer::pick_row(app, row);
+        return;
+    }
+    // A filter hides this comment. Delete must not reach the first row or an earlier shape.
+    app.leave_drawer();
+    super::canvas_edit::select(app, []);
     if let Some(d) = app.right_drawer.as_mut() {
-        d.selected = row.unwrap_or(0);
+        d.selected = 0;
     }
 }
 
