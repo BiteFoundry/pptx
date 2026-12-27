@@ -9,13 +9,15 @@ use crate::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bitefoundry_pptx::{
     media::{mime_for, sniff_image, sniff_media},
-    tables, AddPart, AddedPart, AnimationClass, AnimationNode, AnimationTrigger, BulletSpec,
+    tables,
+    xml_util::{self, Element, NS_PML, NS_REL, REL_SLIDE},
+    AddPart, AddedPart, AnimationClass, AnimationNode, AnimationTrigger, BulletSpec,
     ChartDataLabelSpec, ChartEditPayload, ChartGrouping, ChartKind, ChartLegendSpec,
     ChartSeriesData, ColorSpec, CommentAnchor, CropRect, EditOptions, FillSpec, HyperlinkAction,
-    LineEndSpec, LineSpec, MediaInput, MediaKind, PictureEffects, PptxDeck, PptxEdit, PptxError,
-    RawAction, RawSet, SectionInfo, ShapeGeom, ShapeKind, ShapeLock, ShapeNode, SlideSize,
-    TableCell, TableData, TableRow, TextAlign, TextAnchor, TextBody, TextParagraph, TextRun,
-    TextStyle, Transform2D, WorkingParts,
+    LineEndSpec, LineSpec, MediaInput, MediaKind, PictureEffects, PptxDeck, PptxEdit, RawAction,
+    RawSet, SectionInfo, ShapeGeom, ShapeKind, ShapeLock, ShapeNode, SlideSize, TableCell,
+    TableData, TableRow, TextAlign, TextAnchor, TextBody, TextParagraph, TextRun, TextStyle,
+    Transform2D, WorkingParts,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -1131,38 +1133,39 @@ fn raw_edit(op: &str, a: &Value, batch: &Batch) -> Result<PptxEdit> {
     Ok(PptxEdit::RawSet(raw))
 }
 
-/// The edit, `from` or later, since which the first slide list entry that leads to no slide after
-/// `edits` has been broken. The engine words that failure alike for every such entry, so an edit
-/// put after the batch asks about one: the engine refuses to change the ID of any entry, naming
-/// it, and the relationship of an entry that does lead to a slide.
-fn broken_entry_since(
-    deck: &PptxDeck,
-    edits: &[PptxEdit],
-    opts: &EditOptions,
-    from: usize,
-) -> Option<usize> {
-    let ask = |count: usize, entry: &str, attr: &str| {
-        let xpath = format!("/p:presentation/p:sldIdLst/p:sldId[{entry}]");
-        let mut raw = RawSet::new(deck.main_part(), &xpath, RawAction::SetAttr);
-        raw.attr_name = Some(attr.into());
-        raw.attr_value = Some("?".into());
-        let mut asked = edits[..count].to_vec();
-        asked.push(PptxEdit::RawSet(raw));
-        deck.apply_edits(&asked, opts).err()
+/// The edit since which the first slide list entry that leads to no slide after `edits` has been
+/// broken. The engine words that failure alike for every such entry and refuses the batch, but it
+/// reads only the first slide list: with an empty one put before it, the batch passes and shows
+/// every entry and relationship as the edits left them.
+fn broken_entry_since(deck: &PptxDeck, edits: &[PptxEdit], opts: &EditOptions) -> Option<usize> {
+    let main = deck.main_part();
+    let broken = |count: usize| -> Option<Vec<Option<String>>> {
+        let list = "/p:presentation/p:sldIdLst";
+        let mut raw = RawSet::new(main, list, RawAction::InsertBefore);
+        raw.xml_fragment = Some("<p:sldIdLst/>".into());
+        let asked = [&edits[..count], &[PptxEdit::RawSet(raw)]].concat();
+        let (patch, _) = deck.apply_edits(&asked, opts).ok()?;
+        let package = deck.package().apply_patch_in_memory(&patch).ok()?;
+        let w = WorkingParts::new(&package);
+        let rels = w.read_rels(main).ok()?;
+        let leads = |entry: &Element| {
+            let id = entry.attr_ns(NS_REL, "id").unwrap_or_default();
+            rels.iter().any(|r| {
+                (r.id == id && r.rel_type == REL_SLIDE && !r.is_external())
+                    && w.has_part(&resolve_part(main, &r.target))
+            })
+        };
+        let root = xml_util::parse(&w.read_utf8(main).ok()?).ok()?;
+        let lists = root.children.iter().filter(|e| e.is(NS_PML, "sldIdLst"));
+        let entries = lists.flat_map(|l| l.children.iter().filter(|e| e.is(NS_PML, "sldId")));
+        let lost = entries.filter(|e| !leads(e));
+        Some(lost.map(|e| e.attr("id").map(str::to_owned)).collect())
     };
-    let all = edits.len();
-    let leads = |n: &usize| {
-        let refused = ask(all, &n.to_string(), "r:id");
-        matches!(refused, Some(PptxError::Unsupported(_)))
-    };
-    let first = (1..).find(|n| !leads(n))?;
-    let Some(PptxError::Unsupported(why)) = ask(all, &first.to_string(), "id") else {
-        return None;
-    };
-    let id = why.split_once("detach slide ")?.1.split(';').next()?;
-    let entry = format!("@id='{id}'");
-    let broken = |n: &usize| matches!(ask(*n, &entry, "r:id"), Some(PptxError::NotFound(_)));
-    let since = (from + 1..=all).rev().take_while(broken).last()?;
+    let first = broken(edits.len())?.into_iter().next()?;
+    let since = (1..=edits.len())
+        .rev()
+        .take_while(|n| broken(*n).is_some_and(|ids| ids.contains(&first)))
+        .last()?;
     Some(since - 1)
 }
 
@@ -1199,7 +1202,7 @@ fn run_batch(
         }
     }
     if matches!(error, OpsError::NotFound(_)) {
-        last = broken_entry_since(session.deck(), &edits, opts, last).unwrap_or(last);
+        last = broken_entry_since(session.deck(), &edits, opts).unwrap_or(last);
     }
     *failed = Some(batch[last].0);
     if let PptxEdit::RawSet(RawSet {

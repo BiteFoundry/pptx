@@ -49,8 +49,9 @@ pub struct DeckSession {
     /// Parts the latest edit, undo or redo touched; `None` after a load or a
     /// save that changed content.
     last_delta_parts: Option<Vec<String>>,
-    /// Parts that edits added since the last load or save that changed content.
-    added: Vec<String>,
+    /// Parts that edits added since the last load or save that changed content, and whether as
+    /// macro parts.
+    added: Vec<(String, bool)>,
 }
 
 fn load(bytes: Vec<u8>) -> Result<PptxDeck> {
@@ -89,14 +90,22 @@ fn stream_matches(mut reader: impl Read, expected: &[u8]) -> io::Result<bool> {
     }
 }
 
+fn is_vba(kind: &str) -> bool {
+    kind.to_ascii_lowercase().contains("vba")
+}
+
+fn is_vba_rel(rel_type: &str) -> bool {
+    is_vba(rel_type.rsplit('/').next().unwrap_or_default())
+}
+
 /// `deck` without its macro parts, every relationship to them and their content types; `None` when
 /// it has none of these. Edits may have unlinked or retyped a macro part, or the engine may have
 /// removed it already and left links to it, so `base`, the deck before the edits, and `added`, the
-/// parts edits added, name them too.
+/// parts edits added and whether as macro parts, name them too.
 fn strip_macros(
     base: &PptxDeck,
     deck: &PptxDeck,
-    added: &[String],
+    added: &[(String, bool)],
     strip_signatures: bool,
 ) -> Result<Option<PptxDeck>> {
     let strip = EditOptions {
@@ -105,14 +114,14 @@ fn strip_macros(
         force_unprotect: true,
     };
     let mut macros = base.apply_edits(&[], &strip)?.0.removed;
-    let is_vba = |kind: &str| kind.to_ascii_lowercase().contains("vba");
     let mut w = WorkingParts::new(deck.package());
-    macros.extend(added.iter().filter(|p| !w.has_part(p)).cloned());
+    let gone = added.iter().filter(|(p, vba)| *vba || !w.has_part(p));
+    macros.extend(gone.map(|(p, _)| p.clone()));
     let names = w.part_names();
     let mut links = Vec::new();
     for source in names.iter().map(String::as_str).chain([""]) {
         for rel in w.read_rels(source)? {
-            let vba = is_vba(rel.rel_type.rsplit('/').next().unwrap_or_default());
+            let vba = is_vba_rel(&rel.rel_type);
             let part = (!rel.is_external()).then(|| resolve_part(source, &rel.target));
             links.push((source, rel.id, part.unwrap_or_default(), vba));
         }
@@ -281,7 +290,10 @@ impl DeckSession {
         let (patch, replay) = self.deck.apply_edits(edits, opts)?;
         let changed = self.apply_patch(patch, replay, label)?;
         self.added.extend(edits.iter().filter_map(|e| match e {
-            PptxEdit::AddPart(a) => Some(a.part_path.trim_start_matches('/').to_owned()),
+            PptxEdit::AddPart(a) => Some((
+                a.part_path.trim_start_matches('/').to_owned(),
+                is_vba(&a.content_type) || is_vba_rel(&a.rel_type),
+            )),
             _ => None,
         }));
         Ok(changed)
