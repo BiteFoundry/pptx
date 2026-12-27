@@ -159,7 +159,7 @@ impl StudioFonts {
         if self.system_loaded {
             return false;
         }
-        self.fonts = cosmic_text::FontSystem::new();
+        self.fonts = crate::render::fonts::font_system();
         self.system_loaded = true;
         self.embedded_loaded = false;
         self.embedded_for = None;
@@ -180,7 +180,7 @@ impl StudioFonts {
             return false;
         }
         self.fonts = if self.system_loaded {
-            cosmic_text::FontSystem::new()
+            crate::render::fonts::font_system()
         } else {
             empty_font_system()
         };
@@ -210,7 +210,7 @@ struct InlineTarget {
 
 impl Default for StudioFonts {
     fn default() -> Self {
-        Self::with_fonts(cosmic_text::FontSystem::new(), true)
+        Self::with_fonts(crate::render::fonts::font_system(), true)
     }
 }
 
@@ -321,6 +321,8 @@ pub struct StudioApp {
     find_corpus: Option<FindCorpus>,
     f6_locked: bool,
     ko_font_checked: bool,
+    /// Whether this deck's missing glyphs were announced.
+    missing_glyphs_shown: bool,
     pub theme_picker: Option<ThemePickerState>,
     /// The master view's part, keyed by `master_epoch`.
     pub(super) master_scene: Option<(u64, String, SlideScene)>,
@@ -518,6 +520,7 @@ impl StudioApp {
             find_corpus: None,
             f6_locked: false,
             ko_font_checked: false,
+            missing_glyphs_shown: false,
             theme_picker: None,
             master_scene: None,
             master_shapes_cache: None,
@@ -772,6 +775,7 @@ impl StudioApp {
             )?;
             self.set_scene(slide_id, scene);
         }
+        self.warn_missing_glyphs();
         Ok(&self.scene.as_ref().unwrap().2)
     }
 
@@ -1004,6 +1008,7 @@ impl StudioApp {
         self.fonts.reset_embedded_if_loaded();
         self.fonts.trim_swash();
         self.ko_font_checked = false;
+        self.missing_glyphs_shown = false;
         self.media_epoch = self.media_epoch.wrapping_add(1);
         self.next_slide_epoch += 1;
         self.slide_epoch_base = self.next_slide_epoch;
@@ -2412,6 +2417,26 @@ impl StudioApp {
         }
     }
 
+    /// Say once per deck that text on the canvas shows as empty boxes. Any other message goes
+    /// first: this one waits for a frame without one.
+    fn warn_missing_glyphs(&mut self) {
+        if self.missing_glyphs_shown || self.text_ui || self.toasts.current().is_some() {
+            return;
+        }
+        let Some((.., scene)) = &self.scene else {
+            return;
+        };
+        if let Some(w) = scene.missing_glyphs.warnings().first() {
+            let (count, chars) = (w.count, &w.sample_chars);
+            self.toasts.warn(if self.ui.ko {
+                format!("글꼴에 없는 글자 {count}개 ({chars}) — 글꼴을 설치하거나 --font-dir를 지정하세요")
+            } else {
+                format!("{count} characters have no font ({chars}) — install one or use --font-dir")
+            });
+            self.missing_glyphs_shown = true;
+        }
+    }
+
     /// Warn once when no installed font can shape Hangul.
     fn check_korean_font(&mut self) {
         if !self.ui.ko || self.ko_font_checked || !self.fonts.is_system_loaded() {
@@ -2419,6 +2444,7 @@ impl StudioApp {
         }
         self.ko_font_checked = true;
         if !shapes_hangul(&mut self.fonts.fonts) {
+            self.missing_glyphs_shown = true;
             self.toasts
                 .warn("No Korean font found — install fonts-noto-cjk or press F6 for Text View");
         }
@@ -4752,6 +4778,41 @@ mod tests {
         assert!(!app.fonts.is_system_loaded() && !app.f6_locked);
         app.perform_action(ToggleTextUi);
         assert!(!app.text_ui);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_glyphs_are_announced_once_and_after_other_messages() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let scope = PathScope::new(Some(dir.path()))?;
+        for (op, args) in [
+            ("new", serde_json::json!({"path":"a.pptx"})),
+            (
+                "shape",
+                serde_json::json!({"path":"a.pptx","action":"add","slide_id":256,"text":"\u{378}"}),
+            ),
+        ] {
+            crate::api::execute(&scope, op, &args, 32000)?;
+        }
+        let open = || DeckSession::open(dir.path().join("a.pptx"));
+        let mut app = StudioApp::new(open()?, false, false);
+        app.toasts.error("File changed on disk");
+        app.ensure_scene(256)?;
+        assert_eq!(
+            app.toasts.current().unwrap().message,
+            "File changed on disk"
+        );
+        app.toasts = Default::default();
+        app.ensure_scene(256)?;
+        assert!(app.toasts.current().unwrap().message.contains("--font-dir"));
+        app.toasts = Default::default();
+        app.clear_scene();
+        app.ensure_scene(256)?;
+        assert!(app.toasts.current().is_none());
+        // Text view draws with the terminal's fonts.
+        let mut app = StudioApp::new(open()?, false, true);
+        app.ensure_scene(256)?;
+        assert!(app.toasts.current().is_none());
         Ok(())
     }
 

@@ -2113,8 +2113,8 @@ async fn mcp_help_instructions_and_strict_arguments() {
         ),
         (
             "pptx_export",
-            json!({"path":"a.pptx","format":"png","output_path":"x","grid":2}),
-            "unknown field grid",
+            json!({"path":"a.pptx","format":"png","output_path":"x","columns":2}),
+            "unknown field columns",
         ),
         ("pptx_print", json!({"path":"a.pptx"}), "confirm"),
     ] {

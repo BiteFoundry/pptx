@@ -1,7 +1,13 @@
+mod extended;
+
+pub(crate) use extended::package_findings;
+pub use extended::{ExtendedFinding, Extent, PackageFinding};
+
 use crate::render::{
-    decode,
+    fonts::{font_system, MissingGlyphs, RenderWarning},
+    geom_paths::shape_geom,
     text_layout::{load_and_inspect_embedded_fonts, script},
-    vector_media, EmbeddedFontStatus, SlideScene,
+    EmbeddedFontStatus, SlideScene,
 };
 use bitefoundry_pptx::{
     inherit::PlaceholderProps,
@@ -15,6 +21,7 @@ use bitefoundry_pptx::{
     SlideInfo, SlideSize, TableData, TextBody, TextStyle, TextStyleCascade, WorkingParts,
 };
 use cosmic_text::FontSystem;
+use extended::{image_info, Drawn, ImageInfo};
 use serde::Serialize;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -41,6 +48,8 @@ const FIDELITY_CHECKS: [&str; 4] = [
 /// The stock Office faces [PptxDeck::blank] gives every new deck. Hosts without
 /// Office lack them, so reporting them would flag every new deck.
 const STOCK_FACES: [&str; 2] = ["Calibri", "Calibri Light"];
+/// A panel hidden at least this much is reported even if all that hides it lies within it.
+const STRICT_COVER: f32 = 0.9;
 const WHITE: RgbaColor = RgbaColor {
     r: 255,
     g: 255,
@@ -60,19 +69,27 @@ pub struct Finding {
     pub contrast_ratio: Option<f64>,
 }
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Debug, Default)]
 pub struct Summary {
     pub slides: usize,
     pub warnings: usize,
     pub info: usize,
 }
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Debug, Default)]
 pub struct AuditReport {
     pub checks_run: Vec<String>,
     pub fidelity_checks_run: Vec<String>,
     pub summary: Summary,
     pub findings: Vec<Finding>,
+    /// Broken part references. The `audit` op fills this from the package, before it reads
+    /// the slides.
+    pub package_findings: Vec<PackageFinding>,
+    /// `z_order_occlusion`, `picture_aspect_distorted` and `preset_adjust_refused`, which
+    /// `summary` does not count.
+    pub extended_findings: Vec<ExtendedFinding>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<RenderWarning>,
 }
 
 pub(crate) fn plain(body: &TextBody) -> String {
@@ -182,8 +199,9 @@ pub struct SlideAudit<'a> {
     inherit: &'a Inheritance,
     styles: &'a TableStyleSet,
     findings: &'a mut Vec<Finding>,
-    /// Whether the scene can draw an image part, by part, for the whole deck.
-    readable: &'a mut HashMap<String, bool>,
+    extended: &'a mut Vec<ExtendedFinding>,
+    /// Image parts for the whole deck, None for those the scene cannot draw.
+    images: &'a mut HashMap<String, Option<ImageInfo>>,
     content: bool,
     /// Shape `lstStyle` cascades by shape ID.
     lists: HashMap<u32, TextStyleCascade>,
@@ -191,12 +209,12 @@ pub struct SlideAudit<'a> {
     cards: Vec<([f64; 4], Option<RgbaColor>)>,
     /// Font families visible text asks for, with the first shape asking.
     families: Vec<(String, u32)>,
+    drawn: Vec<Drawn>,
 }
 
 impl SlideAudit<'_> {
     pub fn run(deck: &PptxDeck) -> Result<AuditReport> {
-        Self::run_with_fonts(deck, &mut FontSystem::new(), None)
-            .map(|r| r.expect("uncancelled audit"))
+        Self::run_with_fonts(deck, &mut font_system(), None).map(|r| r.expect("uncancelled audit"))
     }
 
     /// [SlideAudit::run] with the caller's fonts. None once `cancel` returns true.
@@ -219,7 +237,9 @@ impl SlideAudit<'_> {
             .collect();
         let styles = deck.table_styles()?.unwrap_or_default();
         let mut checked = HashSet::new();
-        let mut readable = HashMap::new();
+        let mut images = HashMap::new();
+        let mut extended = vec![];
+        let mut missing = MissingGlyphs::default();
         for slide in deck.slides() {
             if cancelled() {
                 return Ok(None);
@@ -232,11 +252,13 @@ impl SlideAudit<'_> {
                 inherit: &inherit,
                 styles: &styles,
                 findings: &mut findings,
-                readable: &mut readable,
+                extended: &mut extended,
+                images: &mut images,
                 content: false,
                 lists: HashMap::new(),
                 cards: vec![],
                 families: vec![],
+                drawn: vec![],
             };
             let links = audit.slide_xml()?;
             for shape in &shapes {
@@ -247,6 +269,8 @@ impl SlideAudit<'_> {
             }
             let scene =
                 SlideScene::from_parts_no_fonts(deck, slide.slide_id, fonts, &inherit, &shapes)?;
+            missing.merge(&scene.missing_glyphs);
+            audit.occlusion(&scene);
             for overflow in scene.overflows {
                 audit.add(
                     Some(overflow.shape_id),
@@ -335,6 +359,9 @@ impl SlideAudit<'_> {
                 info,
             },
             findings,
+            package_findings: vec![],
+            extended_findings: extended,
+            warnings: missing.warnings(),
         }))
     }
 
@@ -457,7 +484,7 @@ impl SlideAudit<'_> {
             let m = Affine2D::from_shape_xfrm(&t).then(&parent);
             let upright =
                 m.b.abs() < 1e-9 && m.c.abs() < 1e-9 || m.a.abs() < 1e-9 && m.d.abs() < 1e-9;
-            (bounds(&m, t.ext_cx, t.ext_cy), upright)
+            (bounds(&m, t.ext_cx, t.ext_cy), upright, m, t)
         });
         let area = frame.map(|f| f.0);
         if let Some(b) = area {
@@ -467,6 +494,7 @@ impl SlideAudit<'_> {
             self.add(Some(s.id), "fallback_element", &why, None)
         }
         let upright = frame.is_some_and(|f| f.1);
+        let placed = frame.map(|(.., m, t)| (m, [t.ext_cx, t.ext_cy].map(|v| v as f32 / 12700.)));
         match &s.kind {
             ShapeKind::Shape {
                 geom,
@@ -485,6 +513,16 @@ impl SlideAudit<'_> {
                 let filled = !matches!(fill, FillSpec::None | FillSpec::Inherit | FillSpec::Group);
                 let own_line = line.as_deref().or(ph.and_then(|p| p.line.as_ref()));
                 self.content |= filled || self.has_line(own_line, style);
+                if let Some((m, [w, h])) = placed {
+                    let ph_geom = ph.and_then(|p| p.geom.clone());
+                    let ph_geom = ph_geom.map(|name| ShapeGeom::Preset {
+                        name,
+                        av_lst: vec![],
+                    });
+                    let g = shape_geom(geom.as_ref().or(ph_geom.as_ref()), "rect", w, h);
+                    self.drawn(s.id, &g.outline(), &m, self.fill_alpha(&fill), false);
+                }
+                self.adjusts(s.id, geom.as_ref());
                 if let Some(body) = text {
                     let bg = if filled {
                         self.solid(&fill)
@@ -515,13 +553,37 @@ impl SlideAudit<'_> {
                     self.cards.push((b, self.solid(&fill)))
                 }
             }
-            ShapeKind::Picture { .. } => {
+            ShapeKind::Picture {
+                part_path,
+                svg_part_path,
+                crop,
+                geom,
+                effects,
+                ..
+            } => {
                 self.content = true;
+                self.adjusts(s.id, geom.as_ref());
+                if let Some((m, [w, h])) = placed {
+                    let part = svg_part_path.as_deref().unwrap_or(part_path);
+                    let alpha = self.picture_alpha(part, effects);
+                    let path = shape_geom(geom.as_ref(), "rect", w, h).outline();
+                    self.drawn(s.id, &path, &m, alpha, true);
+                    let ext = frame.map(|f| f.3).unwrap_or_default();
+                    let ext = Extent {
+                        width: ext.ext_cx,
+                        height: ext.ext_cy,
+                    };
+                    let scale = [m.a.hypot(m.b), m.c.hypot(m.d)];
+                    self.aspect(s.id, part, *crop, effects, ext, scale);
+                }
                 if let (Some(b), true) = (area, upright) {
                     self.cards.push((b, None))
                 }
             }
-            ShapeKind::Connector { .. } => self.content = true,
+            ShapeKind::Connector { geom, .. } => {
+                self.content = true;
+                self.adjusts(s.id, geom.as_ref());
+            }
             ShapeKind::Ink { strokes, .. } => self.content |= !strokes.is_empty(),
             ShapeKind::Group {
                 children,
@@ -538,10 +600,12 @@ impl SlideAudit<'_> {
             }
             ShapeKind::GraphicFrame(GraphicFrameKind::Table(t)) => {
                 self.content = true;
+                self.frame(s.id, placed);
                 self.table(s.id, t, area)
             }
             ShapeKind::GraphicFrame(GraphicFrameKind::Chart(c)) => {
                 self.content = true;
+                self.frame(s.id, placed);
                 let labels = c
                     .title
                     .iter()
@@ -641,14 +705,13 @@ impl SlideAudit<'_> {
     /// Whether the scene can draw an image part: a vector part it converts, or a
     /// raster the renderer decodes.
     fn readable(&mut self, part: &str) -> bool {
+        self.image(part).is_some()
+    }
+
+    fn image(&mut self, part: &str) -> Option<&ImageInfo> {
         let deck = self.deck;
-        *self.readable.entry(part.into()).or_insert_with(|| {
-            vector_media(deck, part).is_some()
-                || deck
-                    .package()
-                    .read_part(part)
-                    .is_ok_and(|b| decode(&b).is_some())
-        })
+        let image = self.images.entry(part.into());
+        image.or_insert_with(|| image_info(deck, part)).as_ref()
     }
 
     /// The fill a shape draws: its own, its placeholder's, then `p:style`'s.

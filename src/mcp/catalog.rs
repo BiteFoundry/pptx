@@ -24,7 +24,7 @@ const READS: &[(&str, &str, &str, &str)] = &[
     ("diff", "deck", "Changes from path to the deck at other; detail lists every change", "other detail?"),
     ("find", "search", "Literal text matches in one deck or slide with byte offsets", "query case-sensitive? slide-id? offset? limit?"),
     ("search", "search", "Matches across the decks under dir, from the index built by the index edit op", "query offset? limit?"),
-    ("slide_preview", "slides", "Pixel bounds and text excerpts of the shapes on one slide", "slide-id dpi? offset? limit?"),
+    ("slide_preview", "slides", "Pixel bounds and text excerpts of the shapes at slide_id. inline_image also returns a PNG per slide; grid returns one contact sheet PNG with that many columns, or auto. Pass slide_ids in display order for several slides without shape lists, or only grid for the whole deck; dpi defaults to 150", "slide-id?+ slide-ids? dpi? offset? limit? inline-image? grid?"),
     ("list_layouts", "design", "Masters, layouts and placeholders with their part paths", ""),
     ("list_themes", "design", "Theme names, colors, fonts and master paths", ""),
     ("list_comments", "review", "Comment IDs, authors and replies", "slide-id?"),
@@ -182,6 +182,10 @@ fn params(op: &str, action: &str, fields: &'static str) -> (Value, Value) {
         ("picture", _) | (_, "picture") => {
             schema["anyOf"] = json!([needs("picture_path"), needs("shape_id")])
         }
+        ("slide_preview", _) => {
+            schema["anyOf"] = json!([needs("slide_id"), needs("slide_ids"), needs("grid")]);
+            schema["not"] = json!({"required":["slide_id","slide_ids"]});
+        }
         (_, "animation") => schema["anyOf"] = json!([needs("shape_id"), needs("ctn_id")]),
         _ => {}
     }
@@ -258,6 +262,11 @@ pub static TOOLS: LazyLock<Vec<McpToolDef>> = LazyLock::new(|| {
         tool.expect("operation").input_schema.clone()
     };
     let text = json!({"type":"string"});
+    let mut export = flat("pptx_export");
+    let extra = object(["grid?", "inline-image?"].into_iter(), "");
+    for (key, field) in extra["properties"].as_object().unwrap() {
+        export["properties"][key] = field.clone();
+    }
     let help = json!({"type":"object","additionalProperties":false,"properties":{"op":text,"action":text}});
     let mut inspect = object("path? dir?".split_whitespace(), "");
     inspect["properties"]["op"] = ops(true);
@@ -312,8 +321,8 @@ pub static TOOLS: LazyLock<Vec<McpToolDef>> = LazyLock::new(|| {
         ),
         destructive(
             "pptx_export",
-            "Export slides to PDF, PNG, SVG, HTML or Markdown. output_path is a file for PDF, HTML and Markdown and a directory for PNG and SVG; only Markdown can omit it to return the text. Replacing existing files needs overwrite: true, and the source deck is never overwritten.",
-            flat("pptx_export"),
+            "Export slides to PDF, PNG, SVG, HTML or Markdown. output_path is a file for PDF, HTML and Markdown and a directory for PNG and SVG; grid (columns or auto) writes one PNG contact sheet file instead, and inline_image also returns the PNGs. Only Markdown can omit it to return the text. Replacing existing files needs overwrite: true, and the source deck is never overwritten.",
+            export,
         ),
         destructive(
             "pptx_print",

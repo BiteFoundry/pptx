@@ -8,6 +8,7 @@ use super::{
 };
 use crate::{
     ops::{bad, Result},
+    render::fonts::{MissingGlyphs, RenderWarning},
     render::{self, Color, ImageEffects, PathCmd, SceneFill, SceneOp, ShapedTextRun, SlideScene},
     render::{StrokeCap, StrokeJoin},
 };
@@ -24,6 +25,8 @@ use std::{
 #[derive(Debug, Clone, Serialize)]
 pub struct SvgExportResult {
     pub files: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<RenderWarning>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -31,10 +34,12 @@ pub struct HtmlExportResult {
     pub output_path: PathBuf,
     pub slides: usize,
     pub bytes: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<RenderWarning>,
 }
 
 /// RFC 4648 base64 with padding.
-fn base64(bytes: &[u8]) -> String {
+pub(crate) fn base64(bytes: &[u8]) -> String {
     const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -210,12 +215,14 @@ fn link_target(target: &HyperlinkAction, pos: usize, slides: &[&SlideInfo]) -> O
     }
 }
 
-/// Image data URIs by part and effects, and the raster state of filtered groups.
+/// Image data URIs by part and effects, the raster state of filtered groups, and the text no
+/// font can draw.
 #[derive(Default)]
 struct Images {
     uris: HashMap<String, Option<(String, [u32; 2])>>,
     media: render::MediaCache,
     swash: Option<cosmic_text::SwashCache>,
+    missing: MissingGlyphs,
 }
 
 /// One slide's SVG markup, with element ids that start with `prefix`.
@@ -589,6 +596,7 @@ fn slide_svg(
     let inherit = deck.slide_resolved(id)?.slide;
     let shapes = deck.shapes(id)?;
     let scene = SlideScene::from_parts(deck, id, fonts, &inherit, &shapes)?;
+    images.missing.merge(&scene.missing_glyphs);
     let alts = figure_alts(&scene, &shapes);
     let mut svg = SvgSlide {
         deck,
@@ -676,7 +684,7 @@ pub fn export_svg_slides(
             }
         })
         .collect();
-    let mut fonts = FontSystem::new();
+    let mut fonts = render::fonts::font_system();
     let mut images = Images::default();
     write_batch(&files, options.overwrite, !single, |i, tmp| {
         let href = |target: &HyperlinkAction| match link_target(target, i, &slides)? {
@@ -696,7 +704,10 @@ pub fn export_svg_slides(
         tmp.write_all(svg.as_bytes())?;
         Ok(())
     })?;
-    Ok(SvgExportResult { files })
+    Ok(SvgExportResult {
+        files,
+        warnings: images.missing.warnings(),
+    })
 }
 
 fn notes_html(body: &TextBody) -> String {
@@ -801,7 +812,7 @@ pub fn export_html_deck(
         esc(&title),
         slides.len()
     );
-    let mut fonts = FontSystem::new();
+    let mut fonts = render::fonts::font_system();
     let mut images = Images::default();
     for (i, slide) in slides.iter().enumerate() {
         let n = slide.index + 1;
@@ -836,6 +847,7 @@ pub fn export_html_deck(
         output_path: output.into(),
         slides: slides.len(),
         bytes: html.len(),
+        warnings: images.missing.warnings(),
     })
 }
 

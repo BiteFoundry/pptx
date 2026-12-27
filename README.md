@@ -55,6 +55,14 @@ Markdown export includes slide text, inline formatting, tables, chart data table
 The seven structural audit checks cover missing alternative text, unresolved tokens, empty slides,
 missing notes, off-slide shapes, low text contrast and text overflow; four fidelity checks also report
 `unsupported_embedded_font`, `missing_font`, `broken_link` and `fallback_element`.
+Two more lists stay out of the `summary` counts. `package_findings` names broken part references
+(`broken_part_ref`), even when they keep the slides from opening. `extended_findings` reports content
+hidden by later shapes (`z_order_occlusion`), stretched pictures with a `recommended` size
+(`picture_aspect_distorted`) and preset adjustments outside their range (`preset_adjust_refused`).
+
+Rendering uses the installed fonts. Pass `--font-dir DIR` or set `BITEFOUNDRY_FONT_DIR` to load the
+fonts in a directory as well. Characters that no font has are drawn as empty boxes, and the result
+says so once in `warnings` (`missing_glyphs`). Without any font, rendering text fails.
 
 ## Quick Open and search
 
@@ -104,6 +112,10 @@ Streamable HTTP at `POST /mcp` and stdio via `pptx mcp` expose the operations th
 | `pptx_edit` | Apply `ops` in order and save once: `{"path":"deck.pptx","ops":[{"op":"notes","action":"set","params":{"slide_id":256,"text":"Forecast"}}]}` |
 | `pptx_export`, `pptx_print` | Export to files, or print with `confirm` |
 
+Over MCP, `slide_preview` returns PNGs with `"inline_image":true`, one per slide of `slide_id` or `slide_ids`, or a
+single contact sheet with `"grid":"auto"` or a number of columns. It writes no files. `pptx_export` with
+`"format":"png"` takes the same `grid`, which saves one sheet at `output_path`, and `inline_image`.
+
 MCP names use snake_case, such as `list_layouts` and `z_order`. `search` and `index` take `dir`, and `fill` takes a `vars` object. A failed `pptx_edit` leaves the file unchanged and names the zero-based `op_index`.
 
 - `--root DIR` confines file arguments to `DIR`. `--read-only` exposes the 13 reads (`pptx_help`, `pptx_get` and `pptx_inspect` over MCP) and blocks writes.
@@ -114,7 +126,7 @@ MCP names use snake_case, such as `list_layouts` and `z_order`. `search` and `in
 
 ## Security & Privacy
 
-- **Local-only execution**: `pptx` makes zero outbound network requests and sends no telemetry. All rendering, indexing, auditing, and PDF/PNG/HTML/SVG/Markdown exports run offline using local OS fonts.
+- **Local-only execution**: `pptx` makes zero outbound network requests and sends no telemetry. All rendering, indexing, auditing, and PDF/PNG/HTML/SVG/Markdown exports run offline using local OS fonts and those in `--font-dir`.
 - **Local data & deletion**: Running `pptx index` stores a local SQLite FTS5 index at `$XDG_DATA_HOME/pptx-cli/index.db` (`~/.local/share/pptx-cli/index.db` on Linux, `~/Library/Application Support/pptx-cli/index.db` on macOS, `%LOCALAPPDATA%\pptx-cli\index.db` on Windows), and Studio saves UI preferences (such as theme, author, ruler/grid toggles, and default zoom) to `studio-preferences.json` in the same directory; both files are created with `0600` permissions on Unix (saved presentations and exported files also use `0600` permissions on Unix). Override the directory with `PPTX_DATA_DIR`, delete `index.db` (and any `index.db-wal`/`index.db-shm`) to wipe cached index data, or delete `studio-preferences.json` to reset Studio preferences.
 - **Loopback HTTP auth**: `pptx serve` binds `127.0.0.1` by default, enforces `Host`/`Origin` CSRF checks, and prints a freshly generated ephemeral bearer token to stderr (never written to disk).
 - **Privacy sanitization**: `pptx sanitize deck.pptx --doc-props --comments --notes --hidden-slides --thumbnail --confirm` strips document properties (including embedded chart `.xlsx` metadata), comments, notes, hidden slides, and thumbnails on opt-in basis.

@@ -1,3 +1,4 @@
+use super::Extras;
 use crate::{
     audit::plain,
     export::{self, ExportOptions},
@@ -1133,13 +1134,13 @@ fn untouched_blank_slide(deck: &PptxDeck) -> Result<Option<u32>> {
     Ok(Some(slide.slide_id))
 }
 
-/// Runs a write op. `failed` holds the index of the edit being applied until all are in.
+/// Runs a write op. `extras.failed` holds the index of the edit being applied until all are in.
 pub fn run(
     scope: &PathScope,
     path: &Path,
     name: &str,
     a: &Value,
-    failed: &mut Option<usize>,
+    extras: &mut Extras,
 ) -> Result<Value> {
     if matches!(name, "sanitize" | "print") && a["confirm"] != true {
         return Err(bad(format!("{name} requires confirm: true")));
@@ -1168,8 +1169,12 @@ pub fn run(
         };
         let deck = session.deck();
         if name == "print" {
-            export::print_deck_pdf(deck, &options)?;
-            return Ok(json!({"printed":true}));
+            let pdf = export::print_deck_pdf(deck, &options)?;
+            let mut out = json!({"printed":true});
+            if !pdf.warnings.is_empty() {
+                out["warnings"] = json!(pdf.warnings);
+            }
+            return Ok(out);
         }
         let out = a["output_path"]
             .as_str()
@@ -1181,7 +1186,25 @@ pub fn run(
         let dest = || out.as_deref().ok_or_else(|| bad("missing output_path"));
         return match a["format"].as_str() {
             Some("pdf") => Ok(json!(export::export_pdf(deck, dest()?, &options)?)),
-            Some("png") => Ok(json!(export::export_pngs(deck, dest()?, &options)?)),
+            Some("png") => {
+                let mut images = Vec::new();
+                let result = match extras.grid {
+                    Some(grid) => {
+                        let (result, png) =
+                            export::export_contact_sheet(deck, dest()?, &options, grid)?;
+                        images.push(png);
+                        result
+                    }
+                    None => {
+                        let images = extras.inline_image.then_some(&mut images);
+                        export::export_pngs_with(deck, dest()?, &options, images)?
+                    }
+                };
+                if extras.inline_image {
+                    extras.images = images;
+                }
+                Ok(json!(result))
+            }
             Some("html") => Ok(json!(export::export_html_deck(deck, dest()?, &options)?)),
             Some("svg") => Ok(json!(export::export_svg_slides(deck, dest()?, &options)?)),
             _ => Ok(json!(export::export_markdown(
@@ -1225,14 +1248,14 @@ pub fn run(
     };
     if name == "edit" {
         for (i, item) in a["edits"].as_array().unwrap().iter().enumerate() {
-            *failed = Some(i);
+            extras.failed = Some(i);
             apply(item["op"].as_str().unwrap(), item)?
         }
     } else if name != "new" {
-        *failed = Some(0);
+        extras.failed = Some(0);
         apply(name, a)?
     }
-    *failed = None;
+    extras.failed = None;
     let target = a["output_path"]
         .as_str()
         .unwrap_or(a["path"].as_str().unwrap());
