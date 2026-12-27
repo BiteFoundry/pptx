@@ -283,11 +283,13 @@ pub(crate) fn preview_images(
 ) -> Result<Value> {
     let session = DeckSession::open(path)?;
     let deck = session.deck();
-    let id = a["slide_id"].as_u64();
+    let id = (a["slide_id"].as_u64())
+        .map(|id| u32::try_from(id).map_err(|_| OpsError::NotFound("slide not found".into())))
+        .transpose()?;
     let options = ExportOptions {
         dpi: a["dpi"].as_u64().map_or(150, |n| n as u32),
         slide_ids: match id {
-            Some(id) => Some(vec![id as u32]),
+            Some(id) => Some(vec![id]),
             None => serde_json::from_value(a["slide_ids"].clone()).map_err(bad)?,
         },
         ..Default::default()
@@ -308,8 +310,17 @@ pub(crate) fn preview_images(
     let (offset, limit) = (page_arg(a, "offset", 0), page_arg(a, "limit", 50));
     let dpi = u64::from(options.dpi);
     let mut out = if id.is_some() {
-        let max = max.saturating_sub(extra.to_string().chars().count());
-        preview(deck, slides[0], dpi, offset, limit, max)?
+        let left = max.saturating_sub(extra.to_string().chars().count());
+        match preview(deck, slides[0], dpi, offset, limit, left) {
+            // Not even one shape fits, which is no reason to lose the PNG.
+            Err(_) if !drawn.is_empty() => {
+                let mut page = preview(deck, slides[0], dpi, offset, 0, left)?;
+                page.as_object_mut().unwrap().remove("next_offset");
+                page["truncated"] = json!(true);
+                page
+            }
+            page => page?,
+        }
     } else {
         let mut out = json!({"dpi":dpi,"slides":[]});
         for slide in slides {
@@ -331,8 +342,32 @@ pub(crate) fn preview_images(
     out.as_object_mut()
         .unwrap()
         .append(extra.as_object_mut().unwrap());
+    if !drawn.is_empty() {
+        out = fit(out, max);
+    }
     *images = drawn;
     Ok(out)
+}
+
+/// Cuts the metadata of drawn slides down to `max` characters: slides from the end, then all
+/// but the warnings, then those.
+fn fit(mut out: Value, max: usize) -> Value {
+    let over = |v: &Value| v.to_string().chars().count() > max;
+    while over(&out) {
+        let slides = out.get_mut("slides").and_then(Value::as_array_mut);
+        if slides.and_then(|s| s.pop()).is_none() {
+            let mut cut = json!({"truncated":true});
+            if let Some(warnings) = out.get("warnings") {
+                cut["warnings"] = warnings.clone();
+                if over(&cut) {
+                    cut.as_object_mut().unwrap().remove("warnings");
+                }
+            }
+            return cut;
+        }
+        out["truncated"] = json!(true);
+    }
+    out
 }
 
 fn page_arg(a: &Value, key: &str, default: usize) -> usize {

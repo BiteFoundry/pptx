@@ -302,6 +302,35 @@ fn startup_font_dir_supplies_the_only_fonts() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("font directory not found"));
 }
 
+/// The studio in a pseudo terminal whose host has no fonts.
+#[cfg(target_os = "linux")]
+#[test]
+fn studio_without_fonts_exits_with_advice() {
+    let d = decks(json!([]));
+    let home = tempdir().unwrap();
+    let conf = no_fonts(home.path());
+    for deck in ["a.pptx", "kr.pptx"] {
+        let run = format!("timeout 60 {BIN} open --protocol kitty --ko {deck}");
+        let out = Command::new("script")
+            .args(["-qec", &run, "/dev/null"])
+            .current_dir(d.path())
+            .env("FONTCONFIG_FILE", &conf)
+            .env("TERM", "xterm-kitty")
+            .env_remove("NO_COLOR")
+            .env("PPTX_DATA_DIR", home.path())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(!text.contains("panicked"), "{text}");
+        assert!(
+            text.contains("Install a font") && text.contains("--font-dir"),
+            "{text}"
+        );
+        assert_eq!(out.status.code(), Some(1), "{text}");
+    }
+}
+
 #[tokio::test]
 async fn slide_preview_returns_pngs_without_writing() {
     let d = decks(json!([]));
@@ -369,6 +398,66 @@ async fn slide_preview_returns_pngs_without_writing() {
     let result = stdio(root, &["--read-only"], &[("TMPDIR", tmp.path())], &grid);
     assert_eq!(images(&result).len(), 1);
     assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn drawn_slides_keep_their_pngs_and_warnings_in_a_tight_budget() {
+    let long = "long shape text ".repeat(20);
+    let d = decks(json!([
+        add(UNKNOWN, None, [0, 0, 5000000, 900000]),
+        add(&long, None, [0, 2000000, 5000000, 900000]),
+        {"op":"slide","action":"add"}
+    ]));
+    for params in [
+        json!({"slide_id":256,"inline_image":true,"dpi":40}),
+        json!({"slide_ids":[256,257],"inline_image":true,"dpi":40}),
+        json!({"grid":2,"dpi":40}),
+    ] {
+        let msg = message("pptx_inspect", inspect("slide_preview", "a.pptx", params));
+        let preview = |max: usize| {
+            let max = max.to_string();
+            let result = stdio(d.path(), &["--max-output-chars", &max], &[], &msg);
+            assert_eq!(result["isError"], false, "{result}");
+            (images(&result), result["structuredContent"].clone())
+        };
+        let (pngs, full) = preview(DEFAULT_MAX_OUTPUT_CHARS);
+        assert!(!pngs.is_empty() && full.get("truncated").is_none());
+        let least = json!({"truncated":true,"warnings":full["warnings"]});
+        let size = |v: &Value| v.to_string().chars().count();
+        assert!(size(&least) < size(&full));
+        for max in size(&least)..size(&full) {
+            // Every process start costs time, so step through the sizes.
+            if max != size(&least) && max % 60 != 0 {
+                continue;
+            }
+            let (cut_pngs, cut) = preview(max);
+            assert_eq!(cut_pngs, pngs);
+            assert_eq!(cut["warnings"], full["warnings"], "{max}: {cut}");
+            assert!(size(&cut) <= max, "{max}: {cut}");
+            assert!(
+                cut["truncated"] == true || cut["next_offset"].is_u64(),
+                "{cut}"
+            );
+        }
+        assert_eq!(preview(size(&least)).1, least);
+        let (cut_pngs, cut) = preview(size(&least) - 1);
+        assert_eq!((cut_pngs, cut), (pngs, json!({"truncated":true})));
+    }
+}
+
+#[tokio::test]
+async fn slide_ids_beyond_32_bits_name_no_slide() {
+    let d = decks(json!([]));
+    for inline in [true, false] {
+        // 256 and 2 to the 32nd.
+        let params = json!({"slide_id":4294967552u64,"inline_image":inline});
+        let args = inspect("slide_preview", "kr.pptx", params);
+        let result = mcp(d.path(), true, "pptx_inspect", args).await;
+        assert_eq!(result["isError"], true, "{result}");
+        assert!(images(&result).is_empty());
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("not found"), "{text}");
+    }
 }
 
 #[tokio::test]
@@ -681,7 +770,16 @@ fn aspect_follows_crop_tiles_and_groups() {
     patch(&path, &slide, |xml| {
         xml.replace("sy=\"50000\"", "sy=\"70000\"")
     });
-    assert_eq!(ids(&audit()), [5]);
+    let report = audit();
+    assert_eq!(ids(&report), [5]);
+    // One image stretched over this size would look right.
+    let tiled = &extended(&report, "picture_aspect_distorted")[0];
+    assert_eq!(
+        tiled["recommended"],
+        json!({"width":1000000,"height":500000})
+    );
+    let advice = tiled["message"].as_str().unwrap();
+    assert!(advice.contains("sy to 50000"), "{advice}");
 
     // A group that stretches its children to twice their width.
     patch(&path, &slide, |xml| {
@@ -696,6 +794,33 @@ fn aspect_follows_crop_tiles_and_groups() {
         )
     });
     assert_eq!(ids(&audit()), [2, 5]);
+
+    // The same group around equal tiles, then around tiles that make up for it.
+    let tile = |sx: u32, sy: u32| {
+        patch(&path, &slide, |xml| {
+            let start = xml.find("<a:stretch").unwrap();
+            let end = xml.find("</a:stretch>").unwrap() + "</a:stretch>".len();
+            format!(
+                "{}<a:tile tx=\"0\" ty=\"0\" sx=\"{sx}\" sy=\"{sy}\" flip=\"none\" algn=\"tl\"/>{}",
+                &xml[..start],
+                &xml[end..]
+            )
+        })
+    };
+    tile(40000, 40000);
+    let report = audit();
+    assert_eq!(ids(&report), [2, 5]);
+    let grouped = &extended(&report, "picture_aspect_distorted")[0];
+    assert_eq!(
+        grouped["recommended"],
+        json!({"width":1000000,"height":1000000})
+    );
+    let advice = grouped["message"].as_str().unwrap();
+    assert!(advice.contains("sy to 80000"), "{advice}");
+    patch(&path, &slide, |xml| {
+        xml.replace("sy=\"40000\"", "sy=\"80000\"")
+    });
+    assert_eq!(ids(&audit()), [5]);
 }
 
 #[test]
@@ -747,15 +872,94 @@ fn occlusion_follows_order_opacity_and_groups() {
         audit(json!([label(), add("", Some("FF0000"), beside)]), &grouped).len(),
         1
     );
-    // Content on a card is no occlusion; a shape across its edge is, from a fifth of it.
+    // A card is hidden from a fifth of it, whether the shape over it crosses its edge or not.
     let card = || add("", Some("DDEEFF"), [1000000, 1000000, 4000000, 2000000]);
     let over = |x: i64, w: i64| add("", Some("0000FF"), [x, 1000000, w, 2000000]);
-    assert!(audit(json!([card(), over(1500000, 2000000)]), &same).is_empty());
-    assert!(audit(json!([card(), over(4400000, 2000000)]), &same).is_empty());
+    for (x, w, found) in [
+        (1500000, 2000000, 1),
+        (1500000, 700000, 0),
+        (4400000, 2000000, 0),
+        (4200000, 2000000, 1),
+        (4000000, 2000000, 1),
+    ] {
+        assert_eq!(audit(json!([card(), over(x, w)]), &same).len(), found);
+    }
+    // So is a slide-wide backdrop.
+    let backdrop = add("", Some("DDEEFF"), [0, 0, 12192000, 6858000]);
+    let half = add("", Some("0000FF"), [0, 0, 6096000, 6858000]);
+    assert_eq!(audit(json!([backdrop, half]), &same).len(), 1);
+}
+
+#[test]
+fn charts_tables_and_pictures_hide_what_they_are_opaque_over() {
+    let area = [1000000, 1000000, 4000000, 2000000];
+    let xfrm = json!({"off_x":area[0],"off_y":area[1],"ext_cx":area[2],"ext_cy":area[3]});
+    let d = decks(json!([
+        add("", Some("DDEEFF"), area),
+        {"op":"chart","action":"upsert","slide_id":256,"kind":"line","title":"T","xfrm":xfrm,
+         "series":[{"name":"S","categories":["a","b"],"values":[1,2]}]},
+    ]));
+    let hidden = |d: &TempDir| {
+        let report = call(d.path(), "audit", json!({"path":"a.pptx"}));
+        let found = extended(&report, "z_order_occlusion");
+        found.first().map(|f| {
+            assert_eq!((&f["shape_id"], &f["covered_by"]), (&json!(2), &json!([3])));
+            let percent = f["message"].as_str().unwrap().split_once('%').unwrap().0;
+            percent.parse::<u32>().unwrap()
+        })
+    };
+    // Lines alone hide little; the chart's own background hides all.
+    assert_eq!(hidden(&d), None);
+    let path = d.path().join("a.pptx");
+    let deck = PptxDeck::open(&path).unwrap();
+    let names = deck.package().entry_names();
+    let chart = (names.iter().find(|n| n.starts_with("ppt/charts/chart"))).unwrap();
+    let background = |alpha: u32| {
+        format!("</c:chart><c:spPr><a:solidFill xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><a:srgbClr val=\"FFFFFF\"><a:alpha val=\"{alpha}\"/></a:srgbClr></a:solidFill></c:spPr>")
+    };
+    patch(&path, chart, |xml| {
+        xml.replace("</c:chart>", &background(100000))
+    });
+    assert_eq!(hidden(&d), Some(100));
+    patch(&path, chart, |xml| {
+        xml.replace("val=\"100000\"", "val=\"10000\"")
+    });
+    assert_eq!(hidden(&d), None);
+
+    let table = |style: &str| {
+        let mut op = json!({"op":"table","slide_id":256,"rows":[["a","b"],["c","d"]],"xfrm":xfrm});
+        op["style_id"] = json!(style);
+        decks(json!([add("", Some("DDEEFF"), area), op]))
+    };
+    // Medium Style 2 fills its cells, No Style, No Grid leaves them clear.
+    let filled = hidden(&table("{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}"));
+    assert!(filled >= Some(99), "{filled:?}");
     assert_eq!(
-        audit(json!([card(), over(4000000, 2000000)]), &same).len(),
-        1
+        hidden(&table("{2D5ABB26-0587-4C30-8999-92F81FD0307C}")),
+        None
     );
+
+    // Opaque left of `edge`, clear right of it.
+    let picture = |edge: u32, crop: Value| {
+        let d = decks(json!([add("", Some("DDEEFF"), area)]));
+        let png = image::RgbaImage::from_fn(200, 100, |x, _| {
+            image::Rgba([9, 9, 9, if x < edge { 255 } else { 0 }])
+        });
+        png.save(d.path().join("art.png")).unwrap();
+        let edits = json!([
+            {"op":"shape","slide_id":256,"action":"picture","picture_path":"art.png","xfrm":xfrm},
+            {"op":"picture","slide_id":256,"shape_id":3,"crop":crop},
+        ]);
+        call(d.path(), "edit", json!({"path":"a.pptx","edits":edits}));
+        d
+    };
+    let whole = json!({"left":0});
+    assert_eq!(hidden(&picture(200, whole.clone())), Some(100));
+    let half = hidden(&picture(100, whole.clone())).unwrap();
+    assert!((49..=51).contains(&half), "{half}");
+    assert_eq!(hidden(&picture(30, whole)), None);
+    // The crop shows the clear half only.
+    assert_eq!(hidden(&picture(100, json!({"left":50000}))), None);
 }
 
 #[test]
@@ -779,8 +983,12 @@ fn adjusts_outside_the_documented_range_are_reported() {
         ("roundRect", "adj", 50001, 1),
         ("roundRect", "adj", -1, 1),
         ("rightArrow", "adj1", 100001, 1),
-        // The head length is limited by the arrow's own size.
-        ("rightArrow", "adj2", 900000, 0),
+        // The head length is limited by the arrow's own size: twice as wide as it is high.
+        ("rightArrow", "adj2", 200000, 0),
+        ("rightArrow", "adj2", 200001, 1),
+        ("rightArrow", "adj2", 900000, 1),
+        ("downArrow", "adj2", 100000, 0),
+        ("downArrow", "adj2", 100001, 1),
         ("rightArrow", "adj2", -1, 1),
         ("rect", "adj", 900000, 0),
         // Callout tips may lie anywhere.

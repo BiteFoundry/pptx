@@ -204,8 +204,11 @@ pub struct SlideScene {
     pub shape_op_ranges: HashMap<u32, Range<usize>>,
     /// Shapes with `p:cNvPr/@hidden`: no ops, an empty op range and no hit bounds.
     pub hidden_shapes: BTreeSet<u32>,
-    /// Text of the final layout that is drawn as empty boxes.
+    /// Text of the final layout that is drawn as empty boxes: the sum of `shape_glyphs`.
     pub missing_glyphs: MissingGlyphs,
+    /// The missing glyphs of each top-level shape in drawing order, after those of the master
+    /// and layout decorations under ID 0.
+    pub shape_glyphs: Vec<(u32, MissingGlyphs)>,
 }
 
 pub(super) fn pt(v: i64) -> f32 {
@@ -361,13 +364,16 @@ impl SlideScene {
             }
         }
         for shape in shapes {
-            let start = b.scene.ops.len();
-            b.shape(shape, Affine2D::identity(), &inherit.part_path);
-            b.scene
-                .shape_op_ranges
-                .insert(shape.id, start..b.scene.ops.len());
+            b.top_shape(shape, &inherit.part_path);
         }
         b.finish()
+    }
+
+    fn sum_glyphs(&mut self) {
+        self.missing_glyphs = MissingGlyphs::default();
+        for (_, own) in &self.shape_glyphs {
+            self.missing_glyphs.merge(own);
+        }
     }
 
     /// Rebuild the ops of top-level `shape` in place, as a full build would draw it
@@ -448,7 +454,10 @@ impl SlideScene {
         };
         let at = self.overflows.iter().take_while(|o| z(o) < Some(i)).count();
         self.overflows.splice(at..at, new.overflows);
-        self.missing_glyphs.merge(&new.missing_glyphs);
+        if let Some((_, own)) = self.shape_glyphs.iter_mut().find(|g| g.0 == id) {
+            *own = new.missing_glyphs;
+        }
+        self.sum_glyphs();
         Ok(true)
     }
 
@@ -496,11 +505,7 @@ impl SlideScene {
                     rect_pt: [t.off_x, t.off_y, t.ext_cx, t.ext_cy].map(pt),
                 });
             }
-            let start = b.scene.ops.len();
-            b.shape(shape, Affine2D::identity(), part_path);
-            b.scene
-                .shape_op_ranges
-                .insert(shape.id, start..b.scene.ops.len());
+            b.top_shape(shape, part_path);
         }
         b.finish()
     }
@@ -638,7 +643,10 @@ pub(super) struct Builder<'a> {
 
 impl Builder<'_> {
     /// The scene, unless it had text and there is no font to draw it with.
-    fn finish(self) -> Result<SlideScene> {
+    fn finish(mut self) -> Result<SlideScene> {
+        let decorations = std::mem::take(&mut self.scene.missing_glyphs);
+        self.scene.shape_glyphs.insert(0, (0, decorations));
+        self.scene.sum_glyphs();
         if self.scene.missing_glyphs.no_fonts {
             return Err(PptxError::Unsupported(NO_FONTS.into()));
         }
@@ -1121,6 +1129,17 @@ impl Builder<'_> {
         self.solid(icon, [255; 4]);
     }
 
+    /// A shape of the slide's own tree, with its ops and missing glyphs kept apart.
+    fn top_shape(&mut self, node: &ShapeNode, owner: &str) {
+        let start = self.scene.ops.len();
+        let others = std::mem::take(&mut self.scene.missing_glyphs);
+        self.shape(node, Affine2D::identity(), owner);
+        let own = std::mem::replace(&mut self.scene.missing_glyphs, others);
+        self.scene.shape_glyphs.push((node.id, own));
+        let ops = start..self.scene.ops.len();
+        self.scene.shape_op_ranges.insert(node.id, ops);
+    }
+
     fn shape(&mut self, node: &ShapeNode, parent: Affine2D, owner: &str) {
         let x = node
             .raw_xfrm
@@ -1599,6 +1618,32 @@ pub(super) mod tests {
         assert_eq!(snapshot(&scene), snapshot(&full));
         assert!(full.shape_op_ranges[&3].start > moved.start);
         assert!(fonts.db().is_empty() || full.overflows.len() == 2);
+    }
+
+    #[test]
+    fn rebuilt_shapes_replace_their_missing_glyphs() {
+        let mut fonts = FontSystem::new();
+        let slide = |first: &str| {
+            let first = sp(2, 457200, "", "<a:bodyPr/>", first);
+            let second = sp(3, 4572000, "", "<a:bodyPr/>", "\u{380}");
+            deck(&(first + &second), |_| {})
+        };
+        let mut scene = SlideScene::build(&slide("\u{378}\u{379}"), 256, &mut fonts).unwrap();
+        let mut edit = |text: &str| {
+            let d = slide(text);
+            let (shapes, inherit) = d.shapes_with_inheritance(256).unwrap();
+            let first = shapes.iter().find(|s| s.id == 2).unwrap();
+            assert!(scene
+                .rebuild_shape(&d, &mut fonts, &inherit, first)
+                .unwrap());
+            let w = scene.missing_glyphs.warnings().remove(0);
+            (w.count, w.sample_chars)
+        };
+        for _ in 0..3 {
+            assert_eq!(edit("\u{378}\u{379}"), (3, "\u{378}\u{379}\u{380}".into()));
+        }
+        assert_eq!(edit("\u{378}"), (2, "\u{378}\u{380}".into()));
+        assert_eq!(edit("fixed"), (1, "\u{380}".into()));
     }
 
     #[test]
