@@ -217,7 +217,7 @@ dependencies = [
 [[package]]
 name = "bitefoundry-opc"
 version = "0.22.0"
-source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.22.0#77d08890f70b47807e4747821edc67919937f0cd"
+source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.22.0#982d03ce79f448cbe8139dbc484b2573af9957bb"
 dependencies = [
  "quick-xml",
  "serde",
@@ -243,7 +243,7 @@ dependencies = [
 [[package]]
 name = "bitefoundry-pptx"
 version = "0.22.0"
-source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.22.0#77d08890f70b47807e4747821edc67919937f0cd"
+source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.22.0#982d03ce79f448cbe8139dbc484b2573af9957bb"
 dependencies = [
  "bitefoundry-opc",
  "quick-xml",
@@ -336,7 +336,7 @@ dependencies = [
 [[package]]
 name = "bitefoundry-xlsx"
 version = "0.22.0"
-source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.22.0#77d08890f70b47807e4747821edc67919937f0cd"
+source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.22.0#982d03ce79f448cbe8139dbc484b2573af9957bb"
 dependencies = [
  "bitefoundry-opc",
  "flate2",
