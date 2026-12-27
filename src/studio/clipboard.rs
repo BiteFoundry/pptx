@@ -705,14 +705,7 @@ pub fn paste_special(app: &mut StudioApp, mode: PasteMode) -> Result<()> {
     CLIP.with_borrow_mut(|clip| clip.paste_special(app, mode))
 }
 
-/// Text the terminal pasted. Like every paste, it ends a pending slide move.
-pub(super) fn paste_plain(app: &mut StudioApp, text: &str) -> Result<()> {
-    paste_text_box(app, text)?;
-    cancel_slide_move();
-    Ok(())
-}
-
-fn paste_text_box(app: &mut StudioApp, text: &str) -> Result<()> {
+pub(super) fn paste_text_box(app: &mut StudioApp, text: &str) -> Result<()> {
     ensure!(!text.is_empty(), "Clipboard is empty");
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     paste_body(app, super::text_body(&text, false))
@@ -807,8 +800,13 @@ pub(super) fn copy_text(text: String) -> Result<()> {
     CLIP.with_borrow_mut(|clip| clip.write(text, None, None))
 }
 
+/// The text to paste into an open editor. Like every paste, it ends a pending slide move.
 pub(super) fn paste_text() -> String {
-    CLIP.with_borrow_mut(|clip| clip.read().to_owned())
+    CLIP.with_borrow_mut(|clip| {
+        let text = clip.read().to_owned();
+        clip.moving_slide &= text.is_empty();
+        text
+    })
 }
 
 fn escape(s: &str) -> String {
