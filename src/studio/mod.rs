@@ -2761,6 +2761,7 @@ fn draw_frame(
     out.flush()?;
     sync.finish()?;
     pacer.mark_rendered(Instant::now());
+    app.frame_drawn();
     let damage = if app.dirty_slots.is_empty() {
         InputOutcome::Ignored
     } else {
@@ -2941,6 +2942,8 @@ pub(crate) fn run_scoped(
             if backlog.is_empty() && app.settle() && live {
                 damage = InputOutcome::Base;
             }
+            // Input must not move the view between a goto and its frame.
+            force_draw_for_hits |= app.awaits_frame();
             if review_drawer::poll_index_result(&mut app) && live {
                 app.mark_dirty(DirtySlots::RIGHT_DRAWER | DirtySlots::STATUS);
                 damage = InputOutcome::Base;
@@ -2981,7 +2984,7 @@ pub(crate) fn run_scoped(
                     draw_frame(&mut app, &mut display, &mut out, area, damage, &mut pacer)?;
                 force_draw_for_hits = false;
             }
-            if backlog.is_empty() {
+            if backlog.is_empty() && !app.has_queued_goto() {
                 let now = Instant::now();
                 let frame = if damage != InputOutcome::Ignored || !app.dirty_slots.is_empty() {
                     pacer.next_render_deadline(now)

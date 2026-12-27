@@ -315,6 +315,14 @@ impl CommandFactory for Cli {
     }
 }
 
+/// The Studio flags of `pptx [FILE]` or `pptx open [FILE]`. `--no-bridge` counts on either side
+/// of `open`.
+pub fn ui_flags(cli: &ArgMatches) -> Result<UiFlags> {
+    let mut flags = UiFlags::from_arg_matches(cli.subcommand_matches("open").unwrap_or(cli))?;
+    flags.no_bridge |= cli.get_flag("no_bridge");
+    Ok(flags)
+}
+
 pub async fn run(cli: ArgMatches) -> Result<()> {
     if cli.subcommand().is_some() && cli.contains_id("file") {
         bail!("use a file or a subcommand")
@@ -332,7 +340,7 @@ pub async fn run(cli: ArgMatches) -> Result<()> {
     let (name, m) = match cli.subcommand() {
         None | Some(("open", _)) => {
             let args = cli.subcommand_matches("open").unwrap_or(&cli);
-            let flags = UiFlags::from_arg_matches(args)?;
+            let flags = ui_flags(&cli)?;
             let scope = PathScope::new(root)?;
             let file = args
                 .get_one::<String>("file")
