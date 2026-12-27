@@ -123,7 +123,7 @@ static BATCH_OP_SCHEMAS: LazyLock<HashMap<&'static str, Value>> = LazyLock::new(
         .collect()
 });
 
-fn object(fields: impl Iterator<Item = &'static str>, actions: &str) -> Value {
+pub(crate) fn object(fields: impl Iterator<Item = &'static str>, actions: &str) -> Value {
     let mut schema =
         json!({"type":"object","additionalProperties":false,"properties":{},"required":[]});
     for field in fields {
@@ -148,7 +148,7 @@ fn object(fields: impl Iterator<Item = &'static str>, actions: &str) -> Value {
             | "strip_signatures" | "strip_macros" | "allow_macro_loss" | "force_unprotect"
             | "flip_h" | "flip_v" | "advance_on_click" | "italic" | "underline" | "strike"
             | "lock" | "grayscale" | "header_row" | "band_rows" | "slide_number"
-            | "skip_hidden" | "landscape" | "data_labels" => {
+            | "skip_hidden" | "landscape" | "data_labels" | "detail" => {
                 json!({"type":"boolean"})
             }
             "level" => json!({"type":"integer","minimum":0,"maximum":8}),
@@ -182,6 +182,7 @@ fn object(fields: impl Iterator<Item = &'static str>, actions: &str) -> Value {
             "rows" => json!({"type":"array","items":{"type":"array","items":{"type":"string"}}}),
             "categories" => json!({"type":"array","items":{"type":"string"}}),
             "x_values" | "bubble_sizes" => numbers(),
+            "vars" => json!({"type":"object","additionalProperties":{"type":"string"}}),
             "values" if actions == "series" => numbers(),
             "values" => json!({"type":"array","items":object("key value".split_whitespace(),"")}),
             "series" => {
@@ -207,8 +208,9 @@ fn object(fields: impl Iterator<Item = &'static str>, actions: &str) -> Value {
         };
         let description = match key.as_str() {
             "path" => "Deck file or directory",
+            "dir" => "Directory of decks",
             "output_path" => "Destination path",
-            "slide_id" => "ID from pptx_outline",
+            "slide_id" => "ID from outline",
             "shape_id" => "ID from pptx_get",
             "confirm" => "Approve this action",
             "strip_signatures" => "Remove signatures on copy",
@@ -257,7 +259,7 @@ fn is_u32(key: &str) -> bool {
 }
 
 fn numbers() -> Value {
-    json!({"type":"array","items":{"type":["number","null"]}})
+    json!({"type":"array","items":{"anyOf":[{"type":"number"},{"type":"null"}]}})
 }
 
 pub fn tools() -> Vec<McpToolDef> {
@@ -276,6 +278,15 @@ pub fn tools() -> Vec<McpToolDef> {
             }
         })
         .collect()
+}
+
+/// Checks one item of `edits` against the schema of its op.
+pub(crate) fn validate_edit(item: &Value) -> Result<()> {
+    let op_schema = item["op"]
+        .as_str()
+        .and_then(|op| BATCH_OP_SCHEMAS.get(op))
+        .ok_or_else(|| bad("unknown or non-internal edit op"))?;
+    validate("edit", item, op_schema)
 }
 
 pub fn validate(key: &str, v: &Value, s: &Value) -> Result<()> {
@@ -306,11 +317,7 @@ pub fn validate(key: &str, v: &Value, s: &Value) -> Result<()> {
                 .ok_or_else(|| bad(format!("{key} must be an array")))?;
             for value in list {
                 if key == "edits" {
-                    let op_schema = value["op"]
-                        .as_str()
-                        .and_then(|op| BATCH_OP_SCHEMAS.get(op))
-                        .ok_or_else(|| bad("unknown or non-internal edit op"))?;
-                    validate("edit", value, op_schema)?
+                    validate_edit(value)?
                 } else {
                     validate(key, value, &s["items"])?
                 }

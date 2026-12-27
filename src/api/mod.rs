@@ -19,6 +19,18 @@ pub(crate) fn parse_field(schema: &Value, key: &str, raw: &str) -> Result<Value>
 const MIN_WRITE_RESPONSE_CHARS: usize = r#"{"ok":true,"truncated":true}"#.len();
 
 pub fn execute(scope: &PathScope, name: &str, a: &Value, max: usize) -> Result<ToolCallOutput> {
+    execute_tracked(scope, name, a, max, &mut None)
+}
+
+/// [`execute`], leaving the 0-based index of the edit that failed in `failed`. Errors from
+/// opening or saving the deck leave it `None`.
+pub(crate) fn execute_tracked(
+    scope: &PathScope,
+    name: &str,
+    a: &Value,
+    max: usize,
+    failed: &mut Option<usize>,
+) -> Result<ToolCallOutput> {
     let i = schemas::SPECS
         .iter()
         .position(|s| s.name == name)
@@ -38,7 +50,7 @@ pub fn execute(scope: &PathScope, name: &str, a: &Value, max: usize) -> Result<T
         )));
     }
     let value = if write {
-        write::run(scope, &path, name, a)?
+        write::run(scope, &path, name, a, failed)?
     } else {
         read::run(&path, name, a, max)?
     };

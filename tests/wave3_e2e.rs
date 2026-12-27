@@ -341,9 +341,14 @@ async fn scenario_c_agent_audit_fix_and_scoped_exports() -> Result<()> {
                 json!({"markdown":"## Outlook\n- Review renewals\n> Call the team"}),
             )
             .await;
-        assert_eq!(imported["slide_count"], 2);
-        api.run("chart",json!({"action":"upsert","slide_id":257,"kind":"line","series":[{"name":"Units","categories":["Q3","Q4"],"values":[40,50]}]})).await;
-        api.run("shape",json!({"action":"add","slide_id":256,"text":"Revenue rose by twenty percent","size_pt":16,"fill":"FFFFFF","color":"888888","xfrm":{"ext_cx":900000,"ext_cy":200000}})).await;
+        assert_eq!(imported["slide_count"], 1);
+        let added = api.run("slide", json!({"action":"add","index":0})).await;
+        assert_eq!(added["slide_count"], 2);
+        let outline = ro.run("outline", json!({})).await;
+        let [cover, outlook] = [0, 1].map(|i| outline["slides"][i]["slide_id"].clone());
+        assert_eq!(outline["slides"][1]["title"], "Outlook");
+        api.run("chart",json!({"action":"upsert","slide_id":outlook,"kind":"line","series":[{"name":"Units","categories":["Q3","Q4"],"values":[40,50]}]})).await;
+        api.run("shape",json!({"action":"add","slide_id":cover,"text":"Revenue rose by twenty percent","size_pt":16,"fill":"FFFFFF","color":"888888","xfrm":{"ext_cx":900000,"ext_cy":200000}})).await;
         let audit = ro.run("audit", json!({})).await;
         assert_eq!(
             audit["checks_run"],
@@ -367,14 +372,14 @@ async fn scenario_c_agent_audit_fix_and_scoped_exports() -> Result<()> {
         assert!(findings
             .iter()
             .any(|f| f["check"] == "text_overflow" && f["shape_id"] == *id));
-        api.run("shape",json!({"action":"update","slide_id":256,"shape_id":id,"text":"Revenue rose by twenty percent","size_pt":16,"color":"102640","xfrm":{"ext_cx":8000000,"ext_cy":1500000}})).await;
+        api.run("shape",json!({"action":"update","slide_id":cover,"shape_id":id,"text":"Revenue rose by twenty percent","size_pt":16,"color":"102640","xfrm":{"ext_cx":8000000,"ext_cy":1500000}})).await;
         let fixed = ro.run("audit", json!({})).await;
         assert!(
             !fixed["findings"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|f| f["slide_id"] == 256 && f["shape_id"] == *id),
+                .any(|f| f["slide_id"] == cover && f["shape_id"] == *id),
             "{fixed}"
         );
         for (format, path) in [
@@ -410,14 +415,14 @@ async fn scenario_c_agent_audit_fix_and_scoped_exports() -> Result<()> {
         for (op, args) in [
             ("print", json!({})),
             ("sanitize", json!({"notes":true})),
-            ("slide", json!({"action":"delete","slide_id":257})),
+            ("slide", json!({"action":"delete","slide_id":outlook})),
         ] {
             api.reject(op, args, "confirm").await;
         }
         ro.reject("index", json!({"path":"."}), "read-only").await;
         ro.reject(
             "slide",
-            json!({"action":"delete","slide_id":257,"confirm":true}),
+            json!({"action":"delete","slide_id":outlook,"confirm":true}),
             "read-only",
         )
         .await;
@@ -430,11 +435,11 @@ async fn scenario_c_agent_audit_fix_and_scoped_exports() -> Result<()> {
         assert_eq!(fs::read(root.join("a.pptx"))?, saved);
         api.run("sanitize", json!({"notes":true,"confirm":true}))
             .await;
-        assert!(ro.run("get", json!({"slide_id":257})).await["slides"][0]["notes"].is_null());
+        assert!(ro.run("get", json!({"slide_id":outlook})).await["slides"][0]["notes"].is_null());
         let deleted = api
             .run(
                 "slide",
-                json!({"action":"delete","slide_id":257,"confirm":true}),
+                json!({"action":"delete","slide_id":outlook,"confirm":true}),
             )
             .await;
         assert_eq!(deleted["slide_count"], 1);

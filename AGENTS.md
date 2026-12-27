@@ -4,6 +4,7 @@ Describe pptx v0.6.0 as an ISO/IEC 29500 terminal presentation studio for `.pptx
 Keep third-party brands out of titles and descriptions.
 
 - Keep the 37 operations (13 reads and 24 writes) in `src/api/schemas.rs`. Require strict root and nested schemas. Exercise CLI, HTTP, stdio MCP and Streamable HTTP MCP in `tests/app_contract.rs`.
+- MCP publishes 7 tools. Keep their ops, one per action, in `src/mcp/catalog.rs`, use snake_case names, and keep `tools/list` within 6,500 characters.
 - Resolve file arguments through `ops::PathScope`. Keep save policy, external change detection and part-delta history in `DeckSession`. Use the pinned presentation and workbook engines for package edits.
 - Check the shared kit before adding runtime or transport code. Keep the theme dependency unified, a single `resvg`, `usvg` and `tiny-skia` version (the one `krilla-svg` uses), and the runtime tree free of `ironcalc`.
 - Exercise direct edits, F5 playback, F6 view switches, review and PDF, PNG and Markdown exports in the integration suite. Use a private `PPTX_DATA_DIR` for SQLite FTS5 and Quick Open tests. Read-only operations must never create `index.db`.
