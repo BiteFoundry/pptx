@@ -120,10 +120,10 @@ pub(super) struct Drawn {
     content: Content,
 }
 
-/// Samples along the longer side of the area a check looks at.
-const SAMPLES: f32 = 100.;
-/// Hidden share from which a shape is reported, less what sampling may miss.
-const MIN_HIDDEN: f32 = 0.2 - 0.002;
+/// Samples along each side of the area a check looks at, so a fifth of either is whole samples.
+const SAMPLES: u32 = 100;
+/// Hidden share from which a shape is reported.
+const MIN_HIDDEN: f64 = 0.2;
 
 fn transformed(path: &[PathCmd], m: SceneAffine) -> Option<Path> {
     to_tiny_skia_path(path)?.transform(affine(m))
@@ -136,39 +136,23 @@ fn affine([a, b, c, d, tx, ty]: SceneAffine) -> Transform {
 /// What each shape of the slide draws apart from text and shadows, in slide points and drawing
 /// order.
 fn layers(scene: &SlideScene) -> Vec<(u32, Vec<SceneOp>)> {
-    let own = scene.shape_op_ranges.values().map(|r| r.start).min();
-    let mut ops = scene.ops[own.unwrap_or(scene.ops.len())..].iter();
-    let mut groups = vec![];
+    // The groups around a shape: where the ops of each end, and its transform.
+    let mut groups: Vec<(usize, &SceneOp)> = vec![];
     let mut layers = vec![];
-    // Every shape with hit bounds opens one transform; that of a group closes after its children.
     for hit in &scene.hit_bounds {
-        let local = loop {
-            match ops.next() {
-                Some(SceneOp::PushTransform(m)) => break affine(*m),
-                Some(SceneOp::PopTransform) => drop(groups.pop()),
-                Some(_) => {}
-                None => return layers,
-            }
-        };
-        let group: Transform = groups.last().copied().unwrap_or_default();
-        let m = group.pre_concat(local);
+        groups.retain(|(end, _)| *end > hit.ops.start);
+        let ops = &scene.ops[hit.ops.clone()];
         if hit.is_group {
-            groups.push(m);
+            groups.extend(ops.first().map(|transform| (hit.ops.end, transform)));
             continue;
         }
-        let mut layer = vec![SceneOp::PushTransform([m.sx, m.ky, m.kx, m.sy, m.tx, m.ty])];
-        let mut depth = 1;
-        while depth > 0 {
-            let Some(op) = ops.next() else { break };
-            match op {
-                SceneOp::PushTransform(_) => depth += 1,
-                SceneOp::PopTransform => depth -= 1,
-                _ => {}
-            }
-            if !matches!(op, SceneOp::DrawText { .. } | SceneOp::EffectLayer { .. }) {
-                layer.push(op.clone());
-            }
-        }
+        let own = (ops.iter())
+            .filter(|op| !matches!(op, SceneOp::DrawText { .. } | SceneOp::EffectLayer { .. }));
+        let layer = (groups.iter().map(|(_, transform)| *transform))
+            .chain(own)
+            .cloned()
+            .chain(groups.iter().map(|_| SceneOp::PopTransform))
+            .collect();
         layers.push((hit.shape_id, layer));
     }
     layers
@@ -184,23 +168,24 @@ struct Painter<'a> {
 
 impl Painter<'_> {
     /// The share of `area` hidden by `over`, and the shapes that hide some of it.
-    fn hidden(&mut self, area: &Path, over: &[(u32, &[SceneOp])]) -> (f32, Vec<u32>) {
+    fn hidden(&mut self, area: &Path, over: &[(u32, &[SceneOp])]) -> (f64, Vec<u32>) {
         let b = area.bounds();
-        let scale = SAMPLES / b.width().max(b.height()).max(0.01);
-        let [w, h] = [b.width(), b.height()].map(|v| (v * scale).ceil().max(1.) as u32);
-        let to_grid = Transform::from_translate(-b.x(), -b.y()).post_scale(scale, scale);
+        let (w, h) = (SAMPLES, SAMPLES);
+        let [width_pt, height_pt] = [b.width(), b.height()].map(|v| v.max(0.01));
+        let to_grid = Transform::from_translate(-b.x(), -b.y())
+            .post_scale(w as f32 / width_pt, h as f32 / height_pt);
         let Some(mut seen) = Mask::new(w, h).filter(|_| !over.is_empty()) else {
             return (0., vec![]);
         };
         seen.fill_path(area, FillRule::Winding, true, to_grid);
-        let mut left: Vec<f32> = seen.data().iter().map(|&v| v.into()).collect();
-        let total: f32 = left.iter().sum();
+        let mut left: Vec<f64> = seen.data().iter().map(|&v| v.into()).collect();
+        let total: f64 = left.iter().sum();
+        let mut hidden = 0.;
         let mut by = vec![];
         for (id, layer) in over {
             let mut ops = vec![SceneOp::PushTransform([1., 0., 0., 1., -b.x(), -b.y()])];
             ops.extend_from_slice(layer);
             ops.push(SceneOp::PopTransform);
-            let [width_pt, height_pt] = [w, h].map(|v| v as f32 / scale);
             let scene = SlideScene {
                 width_pt,
                 height_pt,
@@ -222,16 +207,17 @@ impl Painter<'_> {
             );
             let mut hides = 0.;
             for (l, p) in left.iter_mut().zip(pix.pixels()) {
-                let part = *l * f32::from(p.alpha()) / 255.;
+                let part = *l * f64::from(p.alpha()) / 255.;
                 *l -= part;
                 hides += part;
             }
             if hides > 0. {
                 by.push(*id);
+                hidden += hides;
             }
         }
         if total > 0. {
-            (1. - left.iter().sum::<f32>() / total, by)
+            (hidden / total, by)
         } else {
             (0., vec![])
         }

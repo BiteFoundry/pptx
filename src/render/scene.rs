@@ -165,6 +165,8 @@ pub struct ShapeHitBounds {
     pub z_index: usize,
     pub is_text: bool,
     pub is_group: bool,
+    /// Its ops in the scene, from its transform on; a group's hold those of its children.
+    pub ops: Range<usize>,
 }
 #[derive(Clone, Debug)]
 pub struct TextOverflowInfo {
@@ -434,16 +436,14 @@ impl SlideScene {
         }
         let end = old.start + new.ops.len();
         self.ops.splice(old.clone(), new.ops);
-        for r in self
-            .shape_op_ranges
-            .values_mut()
-            .filter(|r| r.start >= old.end)
-        {
+        let hits = self.hit_bounds.iter_mut().map(|h| &mut h.ops);
+        for r in (self.shape_op_ranges.values_mut().chain(hits)).filter(|r| r.start >= old.end) {
             *r = r.start - old.end + end..r.end - old.end + end;
         }
         self.shape_op_ranges.insert(id, old.start..end);
         let mut hit = new.hit_bounds[0].clone();
         hit.z_index = self.hit_bounds[i].z_index;
+        hit.ops = old.start..end;
         self.hit_bounds[i] = hit;
         // Overflows stay in drawing order.
         self.overflows.retain(|o| o.shape_id != id);
@@ -1140,7 +1140,17 @@ impl Builder<'_> {
         self.scene.shape_op_ranges.insert(node.id, ops);
     }
 
+    /// Draw a shape, and note which ops are its own if it can be hit.
     fn shape(&mut self, node: &ShapeNode, parent: Affine2D, owner: &str) {
+        let (hit, start) = (self.scene.hit_bounds.len(), self.scene.ops.len());
+        self.draw_shape(node, parent, owner);
+        let end = self.scene.ops.len();
+        if let Some(hit) = self.scene.hit_bounds.get_mut(hit) {
+            hit.ops = start..end;
+        }
+    }
+
+    fn draw_shape(&mut self, node: &ShapeNode, parent: Affine2D, owner: &str) {
         let x = node
             .raw_xfrm
             .or(node.effective_xfrm)
@@ -1179,6 +1189,7 @@ impl Builder<'_> {
                 z_index: self.scene.hit_bounds.len(),
                 is_text: matches!(node.kind, ShapeKind::Shape { text: Some(_), .. }),
                 is_group: matches!(node.kind, ShapeKind::Group { .. }),
+                ops: 0..0,
             });
         }
         if let ShapeKind::Group {
