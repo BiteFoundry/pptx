@@ -1,7 +1,10 @@
 //! The 7 published MCP tools and the op catalog behind `pptx_help`, `pptx_inspect` and
 //! `pptx_edit`.
 
-use crate::api::{self, schemas::object};
+use crate::api::{
+    self,
+    schemas::{object, RAW_ACTIONS},
+};
 use bitefoundry_mcp::{McpToolDef, OpCatalog, OpMode, OpSpec, ToolAnnotations};
 use serde_json::{json, Value};
 use std::sync::LazyLock;
@@ -31,6 +34,8 @@ const READS: &[(&str, &str, &str, &str)] = &[
     ("list_charts", "objects", "Charts with slide_id, shape_id, kind, title and series", "slide-id?"),
     ("list_media", "objects", "Embedded media with MIME type, size and referencing slides", ""),
     ("list_sections", "slides", "Sections and custom shows with their slide IDs", ""),
+    ("raw", "package", "XML of a package part, or of the elements xpath selects such as //p:sp[2] or //p:sldId[@id='256']; resume at next_offset", "part-path xpath?+ offset? limit?"),
+    ("validate", "package", "Structural errors by part and code, also for a file that does not open", ""),
     ("selection", "studio", "Slide and shapes the user has selected in the open Studio; dirty means unsaved edits are on screen", ""),
 ];
 
@@ -106,6 +111,8 @@ const EDITS: &[(&str, &str, &str, &str, &str)] = &[
     ("theme", "", "design", "Apply DrawingML theme XML to the slides of a master_part from list_themes", "master-part theme-xml"),
     ("sanitize", "", "deck", "Remove the selected properties, thumbnail, comments, notes or hidden slides", "confirm doc-props?+ thumbnail? comments?+ notes? hidden-slides?"),
     ("index", "", "search", "Build or refresh the local search index of the decks under dir", ""),
+    ("add_part", "", "package", "Add a part and its relationship from parent_part; the result lists its r_id in added_parts", "parent-part part-path content-type rel-type bytes-base64"),
+    ("raw_set", "", "package", "Change the one element xpath selects. set_attr takes attr_name with attr_value, or with attr_value_from_op, the 0-based index in ops of an earlier add_part whose relationship ID to write; the other actions except remove take xml_fragment", "part-path xpath action xml-fragment? attr-name? attr-value? attr-value-from-op?"),
     ("goto", "", "studio", "Show a slide, and select shape_id, in the open Studio. Saves nothing; refused while the user is editing", "slide-id shape-id?+"),
 ];
 
@@ -152,6 +159,8 @@ fn sample(op: &str, key: &str) -> Value {
         (_, "other") => json!("revised.pptx"),
         (_, "author") => json!("Alex"),
         (_, "id" | "model_id") => json!("1"),
+        (_, "part_path") => json!("ppt/slides/slide1.xml"),
+        (_, "xpath") => json!("/p:sld/p:cSld/p:spTree"),
         (_, "find") => json!("Q3"),
         (_, "replace") => json!("Q4"),
         _ => json!("Revenue"),
@@ -171,7 +180,8 @@ fn params(op: &str, action: &str, fields: &'static str) -> (Value, Value) {
             .split_whitespace()
         })
     };
-    let mut schema = object(fields().map(|f| f.trim_end_matches('+')), "");
+    let actions = if op == "raw_set" { RAW_ACTIONS } else { "" };
+    let mut schema = object(fields().map(|f| f.trim_end_matches('+')), actions);
     let needs = |key: &str| json!({"required":[key]});
     match (op, action) {
         ("sanitize", _) => schema["properties"]["confirm"]["const"] = json!(true),
@@ -198,6 +208,20 @@ fn params(op: &str, action: &str, fields: &'static str) -> (Value, Value) {
         .map(|key| (key.clone(), sample(name, &key)))
         .collect();
     (schema, Value::Object(example))
+}
+
+/// Puts a 1x1 PNG on the first slide: the picture gets the relationship ID of the added part.
+fn raw_example() -> Value {
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const PIC: &str = r#"<p:pic><p:nvPicPr><p:cNvPr id="90" name="Logo"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="914400" y="914400"/><a:ext cx="914400" cy="914400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>"#;
+    const SLIDE: &str = "ppt/slides/slide1.xml";
+    json!([
+        {"op":"add_part","params":{"parent_part":SLIDE,"part_path":"ppt/media/image9.png","content_type":"image/png",
+            "rel_type":"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image","bytes_base64":PNG}},
+        {"op":"raw_set","params":{"part_path":SLIDE,"xpath":"/p:sld/p:cSld/p:spTree","action":"append","xml_fragment":PIC}},
+        {"op":"raw_set","params":{"part_path":SLIDE,"xpath":"//p:pic[1]/p:blipFill/a:blip","action":"set_attr",
+            "attr_name":"r:embed","attr_value_from_op":0}}
+    ])
 }
 
 /// Every op of `pptx_inspect` and `pptx_edit`, one spec per action.
@@ -238,7 +262,11 @@ pub static CATALOG: LazyLock<OpCatalog> = LazyLock::new(|| {
                     "sanitize" => StandaloneEdit,
                     _ => BatchEdit,
                 };
-                let example = json!({"path":"deck.pptx","ops":[item]});
+                let ops = match op {
+                    "add_part" | "raw_set" => raw_example(),
+                    _ => json!([item]),
+                };
+                let example = json!({"path":"deck.pptx","ops":ops});
                 (mode, object(fields, ""), example)
             };
             let spec = OpSpec::new(op, category, summary, mode, root, schema, example);

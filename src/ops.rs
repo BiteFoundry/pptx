@@ -201,6 +201,46 @@ pub fn diff(scope: &PathScope, path: &str, other: &str, detail: bool) -> Result<
     })
 }
 
+/// The XML of a part, or of the elements `xpath` selects in it, as far as it fits `max` characters
+/// of JSON. `next_offset` resumes it.
+pub fn raw(scope: &PathScope, path: &str, a: &Value, max: usize) -> Result<Value> {
+    let session = DeckSession::open(scope.resolve(path)?)?;
+    let number = |key: &str| a[key].as_u64().map(|n| n as usize);
+    let (offset, part) = (
+        number("offset"),
+        a["part_path"].as_str().unwrap_or_default(),
+    );
+    let raw = (session.deck()).raw_xml(part, a["xpath"].as_str(), offset, number("limit"))?;
+    let chars: Vec<char> = raw.xml.chars().collect();
+    let page = |n: usize| {
+        let next = match n < chars.len() {
+            true => Some(offset.unwrap_or(0) + n),
+            false => raw.next_offset,
+        };
+        json!({"xml":chars[..n].iter().collect::<String>(),"matches":raw.matches,
+            "total_chars":raw.total_chars,"next_offset":next})
+    };
+    let (mut lo, mut hi) = (0, chars.len().min(max));
+    while lo < hi {
+        let n = (lo + hi).div_ceil(2);
+        if page(n).to_string().chars().count() <= max {
+            lo = n
+        } else {
+            hi = n - 1
+        }
+    }
+    if lo == 0 && !chars.is_empty() {
+        return Err(bad("raise --max-output-chars for this response"));
+    }
+    Ok(page(lo))
+}
+
+/// What is wrong with the file, read without opening it as a deck, so a broken one reports too.
+pub fn validate(scope: &PathScope, path: &str) -> Result<Value> {
+    let bytes = fs::read(scope.resolve(path)?)?;
+    Ok(json!(bitefoundry_pptx::validate(&bytes)))
+}
+
 /// Read document properties, or set the fields `patch` holds and keep the rest.
 pub fn core_properties(
     scope: &PathScope,

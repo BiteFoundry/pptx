@@ -2038,13 +2038,15 @@ fn mcp_maps_all_operations_without_losing_fields() {
     }
     // Only MCP has these: `diff` is a package command on the CLI, the others talk to a Studio.
     ops.extend(["diff", "selection", "goto"].map(String::from));
+    // Package-level ops: the batch ones have no operation of their own.
+    ops.extend(["raw", "validate", "raw_set", "add_part"].map(String::from));
     let listed: BTreeSet<_> = CATALOG.specs().iter().map(|s| s.op.clone()).collect();
     assert_eq!(listed, ops);
     let reads = CATALOG
         .specs()
         .iter()
         .filter(|s| s.mode == OpMode::ReadOnly);
-    assert_eq!(reads.count(), 14);
+    assert_eq!(reads.count(), 16);
 }
 
 #[tokio::test]

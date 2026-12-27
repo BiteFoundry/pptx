@@ -74,6 +74,27 @@ pub const SPECS: &[Spec] = &[
     spec(Write, "index", "Build or refresh the local FTS5 index of .pptx and .pptm files under a directory for pptx_search.", "", ""),
 ];
 
+/// [bitefoundry_pptx::RawAction] names.
+pub const RAW_ACTIONS: &str = "append prepend insert_before insert_after replace remove set_attr";
+
+/// Package-level batch ops of `pptx_edit`. `edit` runs them, but its schema lists only [SPECS].
+const RAW_SPECS: &[Spec] = &[
+    spec(
+        Write,
+        "raw-set",
+        "",
+        "part-path xpath xml-fragment? attr-name? attr-value? attr-value-from-op?",
+        RAW_ACTIONS,
+    ),
+    spec(
+        Write,
+        "add-part",
+        "",
+        "parent-part part-path content-type rel-type bytes-base64",
+        "",
+    ),
+];
+
 /// Chart families the chart tool writes, in [chart_kind] order.
 pub const CHART_KINDS: &str = "col bar line area pie doughnut scatter bubble radar stock of-pie bar3d line3d area3d pie3d waterfall treemap sunburst funnel histogram box-whisker";
 
@@ -114,6 +135,7 @@ fn batch_specs() -> impl Iterator<Item = &'static Spec> {
 
 static BATCH_OP_SCHEMAS: LazyLock<HashMap<&'static str, Value>> = LazyLock::new(|| {
     batch_specs()
+        .chain(RAW_SPECS)
         .map(|s| {
             let fields = action(s).into_iter().chain(s.params.split_whitespace());
             let mut item = object(fields.chain(["op"]), s.actions);
@@ -254,6 +276,7 @@ fn is_u32(key: &str) -> bool {
             | "duration_ms"
             | "advance_ms"
             | "ctn_id"
+            | "attr_value_from_op"
             | "slide_ids"
             | "shape_ids"
     )
